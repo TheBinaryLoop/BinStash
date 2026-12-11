@@ -842,6 +842,15 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         ctx.Progress.PacksDeleted += purge.PacksDeleted;
         ctx.Progress.PackBytesDeleted += purge.BytesFreed;
 
+        // A degraded bucket's index is known to be incomplete, so the handler refused to purge it.
+        // Say so on the run: the space it holds stays occupied until an index rebuild clears it.
+        foreach (var bucket in purge.RefusedBuckets)
+        {
+            var warning = $"{bucket}: pack purge refused because the bucket is degraded (index incomplete); run a chunk-store rebuild";
+            _logger.LogError("GC job {JobId}: {Warning}", ctx.Job.Id, warning);
+            warnings.Add(warning);
+        }
+
         // A completed run that could not rewrite some packs is still a success — but silently
         // succeeding while freeing nothing is exactly how a broken store stays broken.
         if (warnings.Count > 0)

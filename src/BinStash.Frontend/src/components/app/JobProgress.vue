@@ -87,9 +87,9 @@ const counters = computed(() => {
   }
 
   const buckets = {
-    processed: liveData?.processedBuckets ?? props.job.rebuildProgress?.processedBuckets ?? 0,
-    total: liveData?.totalBuckets ?? props.job.rebuildProgress?.totalBuckets ?? 0,
-    failed: liveData?.failedBuckets ?? props.job.rebuildProgress?.failedBuckets ?? 0,
+    processed: liveData?.processedBuckets ?? props.job.rebuildProgress?.processedBuckets ?? props.job.verifyProgress?.processedBuckets ?? 0,
+    total: liveData?.totalBuckets ?? props.job.rebuildProgress?.totalBuckets ?? props.job.verifyProgress?.totalBuckets ?? 0,
+    failed: liveData?.failedBuckets ?? props.job.rebuildProgress?.failedBuckets ?? props.job.verifyProgress?.bucketsWithFindings ?? 0,
   }
   const releases = {
     processed: liveData?.processedReleases ?? props.job.upgradeProgress?.processedReleases ?? 0,

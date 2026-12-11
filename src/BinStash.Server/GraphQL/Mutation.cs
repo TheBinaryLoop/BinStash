@@ -59,6 +59,9 @@ public sealed class Mutation
     
     public Task<BackgroundJobGql> RebuildChunkStore(Guid chunkStoreId, [Service] ChunkStoreMutationService service, CancellationToken cancellationToken)
         => service.RebuildChunkStoreAsync(chunkStoreId, cancellationToken);
+
+    public Task<BackgroundJobGql> VerifyChunkStore(Guid chunkStoreId, [Service] ChunkStoreMutationService service, CancellationToken cancellationToken)
+        => service.VerifyChunkStoreAsync(chunkStoreId, cancellationToken);
     
     public Task<BackgroundJobGql> UpgradeChunkStore(Guid chunkStoreId, [Service] ChunkStoreMutationService service, CancellationToken cancellationToken)
         => service.UpgradeChunkStoreAsync(chunkStoreId, cancellationToken);

@@ -41,6 +41,7 @@ public sealed class ChunkStoreMutationService
     private readonly IOptions<StorageSettings> _storageOptions;
     private readonly RebuildJobChannel _rebuildJobChannel;
     private readonly GcJobChannel _gcJobChannel;
+    private readonly VerifyJobChannel _verifyJobChannel;
     private readonly Channel<Guid> _upgradeJobChannel;
     private readonly IAuditLogWriter _audit;
     private readonly IChunkStoreStorageFactory _storageFactory;
@@ -54,7 +55,8 @@ public sealed class ChunkStoreMutationService
         GcJobChannel gcJobChannel,
         Channel<Guid> upgradeJobChannel,
         IAuditLogWriter audit,
-        IChunkStoreStorageFactory storageFactory)
+        IChunkStoreStorageFactory storageFactory,
+        VerifyJobChannel verifyJobChannel)
     {
         _db = db;
         _httpContextAccessor = httpContextAccessor;
@@ -65,6 +67,7 @@ public sealed class ChunkStoreMutationService
         _upgradeJobChannel = upgradeJobChannel;
         _audit = audit;
         _storageFactory = storageFactory;
+        _verifyJobChannel = verifyJobChannel;
     }
 
     public async Task<ChunkStoreGql> CreateChunkStoreAsync(CreateChunkStoreInput input, CancellationToken ct)
@@ -240,6 +243,57 @@ public sealed class ChunkStoreMutationService
         await _audit.WriteAsync(new AuditEntryDraft
         {
             Action = AuditActions.ChunkStoreRebuildStarted,
+            InstanceScoped = true,
+            TargetType = nameof(ChunkStore),
+            TargetId = chunkStoreId.ToString(),
+            TargetName = store.Name,
+            Metadata = new Dictionary<string, object?> { ["jobId"] = job.Id }
+        }, ct);
+
+        return MapJobToGql(job, chunkStoreId);
+    }
+
+    /// <summary>
+    /// Queues a read-only integrity verification of a chunk store (see <c>ChunkStoreVerifyService</c>).
+    /// Refused while a GC or rebuild job is active: both rewrite the indexes and packs it reads,
+    /// which would show up as spurious findings.
+    /// </summary>
+    public async Task<BackgroundJobGql> VerifyChunkStoreAsync(Guid chunkStoreId, CancellationToken ct)
+    {
+        var user = _httpContextAccessor.HttpContext?.User ?? throw new GraphQLException("No user context.");
+        await GraphQlAuth.EnsureInstancePermissionAsync(user, _authorizationService, InstancePermission.Admin);
+
+        var store = await _db.ChunkStores.FindAsync(new object[] { chunkStoreId }, ct);
+        if (store is null)
+            throw new GraphQLException($"Chunk store '{chunkStoreId}' not found.");
+
+        var verifyActive = await _db.BackgroundJobs
+            .AsNoTracking()
+            .ForChunkStore(BackgroundJobTypes.ChunkStoreVerify, chunkStoreId)
+            .AnyAsync(j => j.Status == BackgroundJobStatus.Pending || j.Status == BackgroundJobStatus.Running, ct);
+        if (verifyActive)
+            throw new GraphQLException("A verify job is already running or pending for this chunk store.");
+
+        if (await ChunkStoreJobQueries.HasActiveMaintenanceJobAsync(_db, chunkStoreId, ct))
+            throw new GraphQLException("A garbage-collection or rebuild job is running or pending for this chunk store; verify after it finishes.");
+
+        var job = new BackgroundJob
+        {
+            Id = Guid.NewGuid(),
+            JobType = BackgroundJobTypes.ChunkStoreVerify,
+            Status = BackgroundJobStatus.Pending,
+            JobData = JsonSerializer.Serialize(new ChunkStoreVerifyJobData { ChunkStoreId = chunkStoreId }),
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+
+        _db.BackgroundJobs.Add(job);
+        await _db.SaveChangesAsync(ct);
+
+        await _verifyJobChannel.Channel.Writer.WriteAsync(job.Id, ct);
+
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = AuditActions.ChunkStoreVerifyStarted,
             InstanceScoped = true,
             TargetType = nameof(ChunkStore),
             TargetId = chunkStoreId.ToString(),

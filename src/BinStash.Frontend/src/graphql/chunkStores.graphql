@@ -108,6 +108,20 @@ fragment BackgroundJobSummary on BackgroundJobGql {
     resurrectedObjects
     dryRun
   }
+  verifyProgress {
+    phase
+    totalBuckets
+    processedBuckets
+    bucketsWithFindings
+    entriesVerified
+    bytesVerified
+    findings
+    badObjects
+    totalReleases
+    checkedReleases
+    affectedReleases
+    missingChunks
+  }
 }
 
 query BackgroundJobs($first: Int, $after: String, $jobType: String, $chunkStoreId: UUID) {
@@ -134,6 +148,10 @@ mutation CreateChunkStore($input: CreateChunkStoreInput!) {
 
 mutation RebuildChunkStore($chunkStoreId: UUID!) {
   rebuildChunkStore(chunkStoreId: $chunkStoreId) { ...BackgroundJobSummary }
+}
+
+mutation VerifyChunkStore($chunkStoreId: UUID!) {
+  verifyChunkStore(chunkStoreId: $chunkStoreId) { ...BackgroundJobSummary }
 }
 
 mutation UpgradeChunkStore($chunkStoreId: UUID!) {

@@ -51,6 +51,9 @@ public interface IChunkStoreService
     /// </summary>
     IReadOnlyList<string> GetLastRebuildFailures(ChunkStore store) => Array.Empty<string>();
 
+    /// <summary>Damaged pack ranges the most recent rebuild of <paramref name="store"/> skipped.</summary>
+    IReadOnlyList<string> GetLastRebuildSkippedEntries(ChunkStore store) => Array.Empty<string>();
+
     Task<Dictionary<string, byte[]>> RetrieveFileDefinitionsAsync(ChunkStore store, IReadOnlyCollection<string> fileHashes);
     Task<Dictionary<string, byte[]>> RetrieveReleasePackagesAsync(ChunkStore store, IReadOnlyCollection<string> packageIds);
     Task<ChunkStorePhysicalStats> GetPhysicalStatsAsync(ChunkStore store);

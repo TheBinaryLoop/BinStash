@@ -9,6 +9,7 @@
 const JOB_TYPE_LABELS: Record<string, string> = {
   ChunkStoreGc: 'Garbage collection',
   ChunkStoreRebuild: 'Index rebuild',
+  ChunkStoreVerify: 'Integrity verify',
   ReleaseUpgrade: 'Release upgrade',
 }
 

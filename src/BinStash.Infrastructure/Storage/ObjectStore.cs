@@ -26,6 +26,7 @@ using BinStash.Infrastructure.Storage.Indexing;
 using BinStash.Infrastructure.Storage.Packing;
 using BinStash.Infrastructure.Storage.Stats;
 using Blake3;
+using Microsoft.Extensions.Logging;
 
 namespace BinStash.Infrastructure.Storage;
 
@@ -50,6 +51,21 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     /// why it failed. Empty when the last rebuild succeeded.
     /// </summary>
     public IReadOnlyList<string> RebuildFailures => _rebuildFailures.ToArray();
+
+    private readonly ConcurrentBag<string> _rebuildSkipped = new();
+
+    /// <summary>
+    /// Damaged pack ranges the most recent rebuild skipped (<c>category/prefix: pack@offset+length: reason</c>).
+    /// The rebuild indexed every valid entry around them; objects whose bytes lay in a skipped
+    /// range are unreadable and must be re-uploaded.
+    /// </summary>
+    public IReadOnlyList<string> RebuildSkippedEntries => _rebuildSkipped.ToArray();
+
+    /// <summary>
+    /// Degraded buckets and crash repairs reported by this store's bucket handlers. A degraded
+    /// bucket refuses GC purge and compaction until an index rebuild of it succeeds.
+    /// </summary>
+    public StoreIntegrityMonitor Integrity { get; } = new(StoreDiagnostics.CreateLogger<ObjectStore>());
 
     /// <param name="basePath">Root directory of the store.</param>
     /// <param name="maxOpenHandlers">Upper bound on simultaneously open bucket handlers.</param>
@@ -105,9 +121,9 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     {
         return key.Category switch
         {
-            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash),
+            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash, Integrity),
 
-            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash),
+            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash, Integrity),
 
             _ => throw new NotSupportedException($"Unknown handler category '{key.Category}'.")
         };
@@ -174,6 +190,7 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     public async Task<bool> RebuildStorageAsync()
     {
         _rebuildFailures.Clear();
+        _rebuildSkipped.Clear();
 
         // Phase 1: relocate any file-def entries that are in the wrong prefix bucket
         // (can happen when upgrading from the old StorageKey-keyed store to FileHash-keyed).
@@ -193,9 +210,57 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         return results.All(static x => x);
     }
     
+    /// <summary>
+    /// Read-only verification of every bucket (see <see cref="IndexedPackFileHandler.VerifyAsync"/>),
+    /// one report per bucket in prefix order, chunks first. Buckets without data report empty.
+    /// </summary>
+    public async Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+
+        foreach (var category in new[] { GcObjectCategory.Chunk, GcObjectCategory.FileDefinition })
+        {
+            foreach (var prefix in Prefixes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var bucket = new GcBucketId(category, prefix);
+                var name = $"{CategoryName(category)}/{prefix}";
+
+                if (!BucketHasData(bucket))
+                {
+                    progress.Report(new StoreVerifyBucketReport(name, 0, 0, []));
+                    continue;
+                }
+
+                StoreVerifyBucketReport report;
+                try
+                {
+                    using var lease = await AcquireGcHandlerAsync(bucket, cancellationToken).ConfigureAwait(false);
+                    report = await lease.Handler.VerifyAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    report = new StoreVerifyBucketReport(name, 0, 0,
+                        [new StoreVerifyFinding(name, StoreVerifyFindingKinds.UnreadableBucket, null, null, $"{ex.GetType().Name}: {ex.Message}")]);
+                }
+
+                progress.Report(report);
+            }
+        }
+    }
+
+    /// <summary>Whether the chunk index resolves <paramref name="hashHex"/>; reads no pack bytes.</summary>
+    public async Task<bool> ContainsChunkAsync(string hashHex)
+    {
+        using var lease = await AcquireChunkHandlerAsync(hashHex[..3]).ConfigureAwait(false);
+        return await lease.Handler.ContainsAsync(Hash32.FromHexString(hashHex)).ConfigureAwait(false);
+    }
+
     public async Task<bool> RebuildStorageWithProgressAsync(IProgress<bool> progress, CancellationToken cancellationToken)
     {
         _rebuildFailures.Clear();
+        _rebuildSkipped.Clear();
 
         // Phase 1: relocate any file-def entries that are in the wrong prefix bucket.
         // Progress is not reported for this phase (it is a prerequisite scan, not a per-bucket step).
@@ -296,16 +361,16 @@ public class ObjectStore : IDisposable, IAsyncDisposable
 
                 foreach (var packFile in packFiles)
                 {
-                    await using var fs = new FileStream(
-                        packFile,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.Read,
-                        bufferSize: 128 * 1024,
-                        options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    // Tolerant scan: a torn tail or a rotted entry in one FileDef pack must not
+                    // abort the whole store rebuild before any bucket has been re-indexed.
+                    using var handle = File.OpenHandle(packFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+                    var packLength = RandomAccess.GetLength(handle);
 
-                    await foreach (var entry in PackFileEntry.ReadAllEntriesAsync(fs, ignoreChecks: true, cancellationToken).ConfigureAwait(false))
+                    await foreach (var entry in PackFileEntry.ScanAsync(handle, 0, packLength, decompress: true, cancellationToken).ConfigureAwait(false))
                     {
+                        if (!entry.IsValid)
+                            continue; // reported by the bucket's own index rebuild
+
                         Hash32 fileHash;
                         try
                         {
@@ -369,7 +434,12 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         try
         {
             using var lease = await _handlerCache.AcquireAsync(new HandlerCacheKey(category, prefix)).ConfigureAwait(false);
-            if (await lease.Handler.RebuildIndexFile().ConfigureAwait(false))
+            var ok = await lease.Handler.RebuildIndexFile().ConfigureAwait(false);
+
+            foreach (var skipped in lease.Handler.LastRebuildSkipped)
+                _rebuildSkipped.Add($"{category}/{prefix}: {skipped}");
+
+            if (ok)
                 return true;
 
             _rebuildFailures.Add(DescribeRebuildFailure(category, prefix, lease.Handler.LastRebuildError));

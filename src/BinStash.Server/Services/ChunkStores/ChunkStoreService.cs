@@ -118,6 +118,12 @@ public sealed class ChunkStoreService : IChunkStoreService
         return storage.LastRebuildFailures;
     }
 
+    public IReadOnlyList<string> GetLastRebuildSkippedEntries(ChunkStore store)
+    {
+        var storage = _storageFactory.Create(store);
+        return storage.LastRebuildSkippedEntries;
+    }
+
     public Task<Dictionary<string, byte[]>> RetrieveFileDefinitionsAsync(ChunkStore store, IReadOnlyCollection<string> fileHashes)
     {
         var storage = _storageFactory.Create(store);

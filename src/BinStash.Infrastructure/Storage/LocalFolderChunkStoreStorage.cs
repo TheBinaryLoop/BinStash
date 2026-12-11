@@ -51,6 +51,19 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
     public IReadOnlyList<string> LastRebuildFailures => _objectStore.RebuildFailures;
 
     /// <inheritdoc/>
+    public IReadOnlyList<string> LastRebuildSkippedEntries => _objectStore.RebuildSkippedEntries;
+
+    /// <inheritdoc/>
+    public IReadOnlyDictionary<string, string> DegradedBuckets => _objectStore.Integrity.DegradedBuckets;
+
+    /// <inheritdoc/>
+    public Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+        => _objectStore.VerifyAsync(progress, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<bool> ContainsChunkAsync(string hashHex) => _objectStore.ContainsChunkAsync(hashHex);
+
+    /// <inheritdoc/>
     public IChunkStoreGarbageCollector? GarbageCollector => _objectStore.GarbageCollector;
     
     public async Task<(bool Success, bool WasNew, int BytesWritten)> StoreChunkAsync(string key, ReadOnlyMemory<byte> data)

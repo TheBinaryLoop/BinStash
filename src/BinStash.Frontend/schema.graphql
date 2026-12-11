@@ -248,6 +248,9 @@ type Mutation {
   rebuildChunkStore(chunkStoreId: UUID!): BackgroundJobGql
     @authorize
     @cost(weight: "10")
+  verifyChunkStore(chunkStoreId: UUID!): BackgroundJobGql
+    @authorize
+    @cost(weight: "10")
   upgradeChunkStore(chunkStoreId: UUID!): BackgroundJobGql
     @authorize
     @cost(weight: "10")
@@ -392,6 +395,7 @@ type BackgroundJobGql {
   rebuildProgress: RebuildJobProgressGql
   upgradeProgress: UpgradeJobProgressGql
   gcProgress: GcJobProgressGql
+  verifyProgress: VerifyJobProgressGql
 }
 
 type BackgroundJobProgressDto {
@@ -1008,6 +1012,21 @@ type UsersEdge {
   node: UserGql!
 }
 
+type VerifyJobProgressGql {
+  phase: String!
+  totalBuckets: Int!
+  processedBuckets: Int!
+  bucketsWithFindings: Int!
+  entriesVerified: Long!
+  bytesVerified: Long!
+  findings: Int!
+  badObjects: Int!
+  totalReleases: Int!
+  checkedReleases: Int!
+  affectedReleases: Int!
+  missingChunks: Int!
+}
+
 input AddUserToTenantInput {
   userId: UUID!
   tenantId: UUID!
@@ -1074,6 +1093,7 @@ input BackgroundJobGqlSortInput {
   rebuildProgress: RebuildJobProgressGqlSortInput @cost(weight: "10")
   upgradeProgress: UpgradeJobProgressGqlSortInput @cost(weight: "10")
   gcProgress: GcJobProgressGqlSortInput @cost(weight: "10")
+  verifyProgress: VerifyJobProgressGqlSortInput @cost(weight: "10")
 }
 
 input BooleanOperationFilterInput {
@@ -1506,6 +1526,21 @@ input UuidOperationFilterInput {
   nlt: UUID @cost(weight: "10")
   lte: UUID @cost(weight: "10")
   nlte: UUID @cost(weight: "10")
+}
+
+input VerifyJobProgressGqlSortInput {
+  phase: SortEnumType @cost(weight: "10")
+  totalBuckets: SortEnumType @cost(weight: "10")
+  processedBuckets: SortEnumType @cost(weight: "10")
+  bucketsWithFindings: SortEnumType @cost(weight: "10")
+  entriesVerified: SortEnumType @cost(weight: "10")
+  bytesVerified: SortEnumType @cost(weight: "10")
+  findings: SortEnumType @cost(weight: "10")
+  badObjects: SortEnumType @cost(weight: "10")
+  totalReleases: SortEnumType @cost(weight: "10")
+  checkedReleases: SortEnumType @cost(weight: "10")
+  affectedReleases: SortEnumType @cost(weight: "10")
+  missingChunks: SortEnumType @cost(weight: "10")
 }
 
 "Defines when a policy shall be executed."

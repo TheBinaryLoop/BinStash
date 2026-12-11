@@ -356,6 +356,11 @@ public static class Program
         builder.Services.AddScoped<IChunkStoreRebuildService, ChunkStoreRebuildService>();
         builder.Services.AddHostedService<ChunkStoreRebuildBackgroundService>();
 
+        // Chunk-store verify pipeline (read-only integrity scan): VerifyJobChannel → ChunkStoreVerifyBackgroundService → ChunkStoreVerifyService
+        builder.Services.AddSingleton<VerifyJobChannel>();
+        builder.Services.AddScoped<ChunkStoreVerifyService>();
+        builder.Services.AddHostedService<ChunkStoreVerifyBackgroundService>();
+
         // Chunk-store garbage collection: GcJobChannel → ChunkStoreGcBackgroundService → ChunkStoreGcService.
         // GcQuarantineService is on the ingest hot path too — it is what lets an ingest that was
         // told "you already have this" recover an object collection has since quarantined.
@@ -408,6 +413,10 @@ public static class Program
         builder.Services.AddOpenApi();
 
         var app = builder.Build();
+
+        // Chunk stores live in a static cache outside DI; route their crash-repair and
+        // degraded-bucket logging into the host's logging pipeline.
+        StoreDiagnostics.LoggerFactory = app.Services.GetRequiredService<ILoggerFactory>();
 
         // `--export-schema <path>` writes the GraphQL SDL and exits. The frontend's typed codegen
         // runs against a committed schema.graphql so it works offline and in CI, where no server

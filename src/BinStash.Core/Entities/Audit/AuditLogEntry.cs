@@ -218,6 +218,7 @@ public static class AuditActions
 
     public const string ChunkStoreCreated = "chunk_store.created";
     public const string ChunkStoreRebuildStarted = "chunk_store.rebuild.started";
+    public const string ChunkStoreVerifyStarted = "chunk_store.verify.started";
     public const string ChunkStoreGcStarted = "chunk_store.gc.started";
     public const string ChunkStoreUpgradeStarted = "chunk_store.upgrade.started";
 

@@ -77,6 +77,31 @@ public interface IChunkStoreStorage
     /// </summary>
     IReadOnlyList<string> LastRebuildFailures { get; }
 
+    /// <summary>
+    /// Damaged pack ranges the most recent rebuild skipped while re-indexing every valid entry
+    /// around them. Empty when no damage was found.
+    /// </summary>
+    IReadOnlyList<string> LastRebuildSkippedEntries => [];
+
+    /// <summary>
+    /// Buckets whose index is known to be incomplete (<c>category/prefix</c> → reason). Reads in
+    /// such a bucket still serve what the loaded index resolves, but GC purge and compaction are
+    /// refused for it until an index rebuild succeeds. Empty for a healthy store.
+    /// </summary>
+    IReadOnlyDictionary<string, string> DegradedBuckets => new Dictionary<string, string>();
+
+    /// <summary>
+    /// Read-only integrity scan of every pack entry: checksum, decompression, BLAKE3 of the content
+    /// against its key, and index ↔ pack consistency. Reports one <see cref="StoreVerifyBucketReport"/>
+    /// per bucket (empty buckets included, so progress can count to 8192). Never modifies the store.
+    /// </summary>
+    Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+        => throw new NotSupportedException("This chunk-store backend does not support verification.");
+
+    /// <summary>Whether the index resolves <paramref name="hashHex"/> (no bytes are read).</summary>
+    Task<bool> ContainsChunkAsync(string hashHex)
+        => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
+
     Task<Dictionary<string, object>> GetStorageStatsAsync();
 
     /// <summary>

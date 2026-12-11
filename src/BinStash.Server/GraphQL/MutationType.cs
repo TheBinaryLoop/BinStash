@@ -83,6 +83,11 @@ public sealed class MutationType : ObjectType<Mutation>
             .Field(x => x.RebuildChunkStore(Guid.Empty, null!, CancellationToken.None))
             .Type<ObjectType<BackgroundJobGql>>()
             .Authorize();
+
+        descriptor
+            .Field(x => x.VerifyChunkStore(Guid.Empty, null!, CancellationToken.None))
+            .Type<ObjectType<BackgroundJobGql>>()
+            .Authorize();
         
         descriptor
             .Field(x => x.UpgradeChunkStore(Guid.Empty, null!, CancellationToken.None))
