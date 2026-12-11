@@ -29,8 +29,30 @@ namespace BinStash.Cli;
 
 public static class Program
 {
-    public static async Task<int> Main() =>
-        await new CommandLineApplicationBuilder()
+    public static async Task<int> Main()
+    {
+        var app = BuildApplication();
+
+        try
+        {
+            return await app.RunAsync();
+        }
+        catch (FormatException ex) when (IsCliFxStackTraceParseFailure(ex))
+        {
+            // CliFx renders unhandled exceptions as "ERROR", then the exception type and message,
+            // and only then parses the stack trace. Its parser does not understand the NativeAOT
+            // frame format ("at Type.Method(Args) + 0x1f"), so it throws after the message has
+            // already been written to stderr. Treat it as the failure it reports instead of
+            // letting it escape and crash the process.
+            return 1;
+        }
+    }
+
+    private static bool IsCliFxStackTraceParseFailure(FormatException ex) =>
+        ex.Message.StartsWith("Failed to parse stacktrace", StringComparison.Ordinal);
+
+    private static CommandLineApplication BuildApplication() =>
+        new CommandLineApplicationBuilder()
             .AddCommandsFromThisAssembly()
             .UseTypeInstantiator(_ =>
             {
@@ -95,6 +117,5 @@ public static class Program
 #if DEBUG
             .AllowDebugMode()
 #endif
-            .Build()
-            .RunAsync();
+            .Build();
 }

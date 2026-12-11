@@ -14,6 +14,7 @@
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using BinStash.Cli.Clients;
+using BinStash.Cli.Converters;
 using BinStash.Contracts.ChunkStore;
 using BinStash.Core.Entities;
 using CliFx;
@@ -57,13 +58,13 @@ public partial class ChunkStoreAddCommand : AuthenticatedCommandBase
     [CommandOption("name", 'n', Description = "Name of the chunk store")]
     public required string Name { get; set; } = string.Empty;
     
-    [CommandOption("type", 't', Description = "Type of the chunk store (Local, S3)")]
+    [CommandOption("type", 't', Description = "Type of the chunk store. Only Local (a folder on the server) is currently supported.", Converter = typeof(EnumConverter<ChunkStoreType>))]
     public required ChunkStoreType ChunkStoreType { get; set; }
 
     [CommandOption("local-path", 'p', Description = "Local path for the chunk store (required for Local type)")]
     public string ChunkStoreLocalPath { get; set; } = string.Empty;
     
-    [CommandOption("chunker-type", 'c', Description = "Type of the chunker (FastCdc)")]
+    [CommandOption("chunker-type", 'c', Description = "Type of the chunker (FastCdc)", Converter = typeof(NullableEnumConverter<ChunkerType>))]
     public ChunkerType? ChunkerType { get; set; }
     
     [CommandOption("min-chunk-size", 'm', Description = "Minimum chunk size in bytes")]
