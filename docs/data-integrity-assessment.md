@@ -1,0 +1,403 @@
+# BinStash data-integrity assessment
+
+Audit date: 2026-12-10 · Code base: `master` at `576ec64` · Scope: everything between an ingest
+request and the bytes a download returns. That covers the store format, its durability, its index,
+GC, the DB-to-store ordering, detection, recovery, upgrade and operations.
+
+This is an audit. No production code was changed. Experiments were run against real on-disk stores
+in temp directories, using `ObjectStore` directly
+(`docs/data-integrity-experiments/DataIntegrityExperiments.cs`, see [Experiments](#experiments)).
+PostgreSQL was not needed, and no server instance was started.
+
+Evidence labels:
+- **[EXP]**: experimentally confirmed (test id `E#`).
+- **[CODE]**: code-verified by reading the cited lines.
+- **[SUSP]**: suspected; plausible from the code but not demonstrated.
+
+Part of the code reading was delegated to two read-only sub-audits (ingest/DB ordering and GC
+reachability). Every critical or high row was re-opened and traced by the author. The following
+details come from those sub-audits and were **not independently verified**:
+- `AddReleaseVariants.Down` behaviour;
+- "a V5 package aborts GC";
+- chunk-store sharing across tenants via storage-class default mappings
+  (`TenantMutationService.cs:125-131`);
+- tenant delete returning NOT_IMPLEMENTED;
+- instance-Admin authorization on GC, rebuild and upgrade triggers
+  (`ChunkStoreMutationService.cs:246-284`, `:327`).
+
+All paths are relative to `src/` unless noted.
+
+---
+
+## 1. Executive summary (pilot decision)
+
+**Verdict: pilot it, but not as the system of record.** BinStash can run alongside SVN, with SVN
+staying authoritative for the whole pilot and the precautions below in force. It is not yet safe to
+be the only copy of a release.
+
+**What is sound.**
+- The pack format checksums every entry (xxHash3 over the compressed bytes). Random bit rot inside a
+  pack is detected on read, never served silently (E1, E2).
+- Pack appends and index-log appends are fsync'd before ingest acknowledges.
+- Pack files are append-only, and compaction is copy-forward.
+- The GC mark phase aborts instead of guessing when a release or file definition is unreadable.
+- Scheduled GC is off by default.
+- There is no API that deletes releases, repositories, tenants or stores. Accidental deletion
+  through the product is therefore not a realistic path.
+
+**What makes it unsafe as the sole copy today.**
+
+0. **`.zip` files in a release are not stored faithfully, by design** (F26). The CLI routes every
+   `.zip` other than `.jar`/`.apk`/`.nupkg` through semantic extraction:
+   - Only members ≤ 16 MiB with non-zero length are stored. Larger members are **silently
+     dropped**.
+   - The original archive bytes are not kept.
+   - No reconstruction code exists anywhere.
+   - The download endpoint answers 400 for any release that contains such an artifact.
+
+   For release packages that ship zips this is data loss at ingest, and it applies whatever the
+   crash behaviour. **This alone rules out using BinStash as the system of record** until zips are
+   stored opaque.
+1. **Silent-loss paths exist.** Three were reproduced (E4, E3/E13, E6); the rdef one is
+   code-verified.
+   - A torn index-log record makes later chunks vanish from the index after a second restart (E4).
+   - A torn pack tail makes the bucket impossible to re-index with the shipped tooling. With the log
+     also lost, intact bytes become unrecoverable (E3, E13).
+   - A single unloadable index segment plus a GC purge permanently deleted live pack files. Only 3 of
+     9 chunks survived (E6).
+   - `.rdef` release definitions are written without fsync or atomic rename, immediately before the
+     DB commit. A power loss right after a release is accepted leaves a committed release with no
+     (or a zero-length) definition [CODE].
+2. **GC, once enabled, has three independent ways to destroy objects a committed release needs**
+   (F07–F09).
+   - One was demonstrated as far as exposure (E10b): a single seal and one compaction is enough to
+     make writes that happen during a GC run eligible for collection.
+   - The headline race (a release committed during the mark phase, whose objects are quarantined and
+     later reclaimed) is code-verified but not reproduced end-to-end.
+3. **Detection is weak.**
+   - No end-to-end content verification exists anywhere on the download path. Neither the server nor
+     the CLI checks BLAKE3, and wrong bytes are served without error when an index entry is wrong
+     (E7).
+   - `.rdef` files carry no checksum: 367 of 402 single-bit flips parsed into a *different* release
+     definition without any error (E8).
+   - No scrub or verify job exists. The health check only writes a probe file.
+   - Because of dedup, one bad chunk silently affects every release that contains it. Nothing in the
+     DB maps a chunk to the releases that use it, so finding the affected releases means walking
+     every release.
+4. **Recovery tooling is partial.** Index rebuild exists, but it fails the whole bucket on one bad or
+   torn entry (E3, E11). Re-uploading the same content does not repair a rotted chunk (E11). There
+   is no reconcile between the DB catalogue and the store.
+
+**Precautions that make a pilot acceptable** (detail in [§4.2](#42-during-the-pilot-operational-precautions)):
+- SVN stays the system of record.
+- Do not ingest releases containing `.zip` until fix #0 is in.
+- Leave GC **off**. It is off by default, and with no delete API there is almost no garbage to
+  collect anyway.
+- Run one server instance on a local disk (not SMB/NFS), with antivirus exclusions and a UPS or
+  controller cache with battery.
+- Ingest only with the official CLI.
+- Restrict Write to CI service accounts.
+- Do not run the release-upgrade job or a rebuild unattended.
+- Run a weekly download-and-compare against SVN as the integrity check.
+- Take backups as described in [§6](#6-notes-for-the-backuprestore-procedure).
+
+Also land the small "before the pilot" fixes in [§4.1](#41-before-the-pilot). Most are a few hours
+each.
+
+---
+
+## 2. Findings
+
+Severity is rated against "silently losing or corrupting a stored release".
+
+Likelihood is rated for a single-instance pilot on local disk, with occasional crashes and power
+events. "GC" means the risk applies only when garbage collection runs, either scheduled or
+triggered manually by an admin.
+
+| ID | Area | Finding | Severity | Likelihood | Evidence |
+|----|------|---------|----------|------------|----------|
+| F26 | Ingest semantics | The CLI registers `ZipFormatHandler` unconditionally (`Cli/Program.cs:55`). Every `.zip` except `.jar`/`.apk`/`.nupkg` is stored as extracted members with `ReconstructionKind.Semantic` (`Core/Ingestion/Formats/Zip/ZipReconstructionPlanner.cs:31-70`). Members that are directories, zero-length or **> 16 MiB** are not selected (`ZipMemberSelectionPolicy.cs`), so their content is never stored. The "recipe" holds entry names only (`ZipRecipeBuilder.cs`). No reconstruction code exists in the repository (grep `RecipePayload`), and the download endpoint rejects any release that contains a reconstructed artifact with HTTP 400 (`Server/Endpoints/ReleaseEndpoints.cs:126-131`). Ingest reports success. | Critical | High if releases contain `.zip` | [CODE] |
+| F01 | Durability / DB ordering | `.rdef` is written with plain `File.WriteAllBytesAsync`: no temp file plus rename, no fsync (`Infrastructure/Storage/ObjectStore.cs:433-440`). Finalize writes it at `Server/Endpoints/IngestSessionEndpoints.cs:649` and commits the release row at `:792`. A power loss within the OS write-back window leaves a durable release row pointing at a missing or zero-length rdef. The download fails, and every later GC run aborts store-wide (`Server/Services/Reachability/ReleaseReachabilityWalker.cs:98-102`). | Critical | Low–Medium | [CODE] |
+| F02 | Durability / upgrade | The release-upgrade job writes the new rdef (no fsync, `Server/Services/ReleaseUpgrade/ReleaseUpgradeService.cs:254`), commits the DB (`:281`), then deletes the old rdef (`:289`). On power loss, the unlink can be durable while the new file's data is not, losing **both** copies. The job rewrites every old-format release in one go. It is admin-triggered and auto-resumed on restart. | Critical | Low | [CODE] |
+| F03 | Durability / index log | Crash or ENOSPC during an index-log append leaves a torn record. On open, the log is parsed up to the tear (`Infrastructure/Storage/Indexing/IndexedPackFileHandler.cs:286-302`). New records are then appended **after** the torn bytes (`:318`, `FileMode.Append`). After the next restart the parse is misaligned: every later entry in that bucket's log disappears, and garbage entries appear (one pointed at a non-existent `-773720.pack`). Nothing detects this. A manual rebuild recovers it (E4). | High | Medium | [EXP] E4 |
+| F04 | Durability / pack | Crash, ENOSPC or power-loss zero-fill leaves a torn pack tail, and the next append goes after it (`IndexedPackFileHandler.cs:1579-1599`, `:1691`). Reads keep working through the index. But `RebuildIndexFile` uses a strict sequential scanner with no resync (`:638`, `Packing/PackFileEntry.cs:60-112`), so **the whole bucket can no longer be rebuilt** ("Checksum mismatch" / "Bad magic"). If its index is also lost (F03, F05, F18), the intact bytes cannot be re-indexed by any shipped tool (E13). | High | Medium | [EXP] E3, E13 |
+| F05 | Index robustness | A segment that fails to load, for any reason including a transient I/O or sharing error, is skipped by a bare `catch` (`IndexedPackFileHandler.cs:261-264`). A corrupt log returns a partial map silently (`:299-302`). Its objects then read as `KeyNotFound` for as long as that handler instance lives, even after the file is fine again. In E12 they became readable again only after the handler was re-created and reloaded the segment. Whether a transient failure realistically meets a purge on the same handler is [SUSP]. Segments and bloom filters have no checksum. Hash or offset flips give misses or wrong locations. | High | Low–Medium | [EXP] E6, E12 / [CODE] |
+| F06 | GC purge | Purge treats "not referenced by the loaded index" as garbage, guarded only by `index.Count > 0 \|\| packNumbers.Length == 0` (`IndexedPackFileHandler.cs:1416`). If one segment failed to load but the log (or another segment) has entries, sealed packs older than the drain window are unlinked (`:1436-1451`). The window is 15 min and keyed on pack mtime, which sealed packs always exceed. E6: purge deleted a live pack, and after rebuild **3 of 9 chunks remained**, permanently. Compaction also deletes "stale" segment files that were not loaded (`:1325-1337`). Purge runs on every full GC run (`Server/Services/ChunkStores/ChunkStoreGcService.cs:795`). | Critical | Low (GC only) | [EXP] E6 (drain 0, tiny packs) |
+| F07 | GC vs ingest | A release finalized after the mark phase read the release list (`ChunkStoreGcService.cs:362`), but before the sweep reached its buckets, gets its objects quarantined: tombstone plus catalogue row deleted (`:603-622`). Marking in later runs never lifts a tombstone. Reclaim decides "live" only by catalogue row (`:714-727`), so the next full run (≥ 24 h later) **compacts away objects of a committed release**. Ingest is not blocked while GC runs (`HasActiveMaintenanceJobAsync` is only consulted by GC triggers). | Critical | Medium (GC only) | [CODE] (trace verified, not reproduced) |
+| F08 | GC watermark | Pack numbers are allocated lowest-free (`IndexedPackFileHandler.cs:1607-1633`). The watermark is "highest non-retired pack plus length" (`:765-777`), compared by file number (`Core/Storage/Gc/GcTypes.cs:52-53`). After **one seal and one compaction** the append target (pack 1) is below the highest pack (2), so every write made during a run counts as "before the watermark" and becomes a sweep candidate. Alone, finalize-time resurrection mitigates it. Combined with F07, even brand-new uploads are exposed. | High (Critical with F07) | High once GC is used | [EXP] E10, E10b |
+| F09 | GC vs re-upload | Reclaim checks catalogue rows (`ChunkStoreGcService.cs:714`), then compacts outside the write lock. A concurrent re-upload of the same chunk dedups against the doomed index entry (`IndexedPackFileHandler.cs:531`, `WasNew=false`) and re-inserts the catalogue row (`IngestSessionEndpoints.cs:385-403`). Phase B then removes the entry because it still points at the dead offset (`IndexedPackFileHandler.cs:1204-1208`). The end state is a catalogue row with no bytes, which poisons dedup for every later release. | Critical | Low (GC only) | [CODE] (trace verified, not reproduced) |
+| F10 | Detection | **No end-to-end verification.** Reads check only the xxHash3 of whatever entry the index points at (`PackFileEntry.cs:147-152`). The chunk's BLAKE3 is never compared to the requested hash. A misdirected index entry serves another chunk's bytes **without error** (E7). `ReadReleasePackageAsync` does not check the file against its content-addressed name (E8). Download (`Server/Endpoints/ReleaseEndpoints.cs`) verifies neither chunks nor reassembled files. `TarWriter.WriteFileAsync` writes the claimed length and never checks bytes written (`Core/Compression/TarWriter.cs:41-47`). The CLI ignores the `.hash` sidecars the server emits. | High | Low–Medium | [EXP] E7, E8 / [CODE] |
+| F11 | Format / rdef | `.rdef` (format v6, `Core/Serialization/ReleasePackageSerializer.cs:31-32`) has no checksum. E8: of 402 single-bit flips, **367 parsed into a different release definition without error**, 34 threw, and 1 was harmless. Truncation is detected (EndOfStream). Paths, lengths or hashes could silently change. Flipped hashes usually make GC abort store-wide (safe, but it blocks GC). | High | Low | [EXP] E8 |
+| F12 | Ingest trust | The single-chunk REST upload `POST …/chunks/{checksum}` never computes BLAKE3, yet inserts a catalogue row under the **claimed** hash (`IngestSessionEndpoints.cs:368-405`). File definitions are accepted as sent: chunk list and `FileLength` are unvalidated (`:241-316`, and the gRPC equivalent), and the first writer wins forever. One bad client poisons dedup for every later release on that chunk store, cross-tenant if stores are shared through storage-class mappings. The official CLI uses gRPC or batch upload, which do verify chunk hashes (`:477-479`, `Server/Grpc/IngestGrpcService.cs:300-302`). | Critical (impact) | Low (needs a buggy or malicious client with Write) | [CODE] |
+| F13 | DB/store ordering | The DB catalogue is the sole authority for "already have it" (`IngestSessionEndpoints.cs:348`, `:277`, finalize gate `:675`, `:719`). If the store lost an object the DB still lists (F03–F06, F09, or a DB restored newer than the store), clients skip the upload, finalize succeeds, and the release is unreadable. There is no reconcile or scrub. The reverse case (bytes without a row) self-heals. | High | Medium (after any store-side loss) | [CODE] |
+| F14 | Recovery | Re-uploading identical content **does not repair** a rotted chunk: the index hit returns `WasNew=false`, and the read still fails (E11). One bad entry makes `RebuildStorageAsync` fail the entire bucket (E11). There is no way to "replace entry X with these verified bytes". | High | Low | [EXP] E11 |
+| F15 | Detection | No scrub or verify job or CLI command walks packs, indexes, rdefs and the catalogue. The health check (`Server/Health/ChunkStoreHealthCheck.cs`, `Server/HostedServices/ChunkStoreProbeService.cs`) only times a probe-file write/read and reports free space. Latent corruption is found only when someone downloads. | Medium | High (that errors go unnoticed) | [CODE] |
+| F16 | Concurrency | There is no store-level lock file or advisory lock (grep shows none). A second server instance, a blue/green overlap, or `StoreMigration` against a live store would have GC truncate the other's logs, delete its segments and purge packs it still indexes. On Windows the `FileShare.Read` append streams give partial, accidental protection. | Critical | Low (operational) | [CODE] / [SUSP] for Windows behaviour |
+| F17 | Recovery tooling | `RebuildPackFilesAsync` holds `_writeLock` and calls `RebuildIndexFile`, which waits on the same non-reentrant `SemaphoreSlim`. It **deadlocks** (E9), leaving the bucket wedged for all writers. It is reached through `RebuildStorageAsync → RepackFileDefsAsync` only when misrouted legacy FileDefs exist (`ObjectStore.cs:304-331`). It also replaces packs non-atomically (`File.Delete` then `File.Move`, `IndexedPackFileHandler.cs:721-722`) and rewrites with `ignoreChecks: true`, which re-checksums (launders) corrupt entries. On Windows it first fails with a sharing violation if an append stream is open. | Medium | Low (legacy stores only; a fresh pilot store is unaffected) | [EXP] E9 / [CODE] |
+| F18 | Durability | No directory fsync anywhere (`Indexing/FileAtomicHelper.cs` fsyncs the file only). Log truncation after a flush or publish (`IndexedPackFileHandler.cs:404`, `:1313`), retired markers (`:1237`) and `.rdef` are not fsync'd. Publication itself is ordered safely: old log entries stay valid, and purge re-checks references. The risk is a power loss that loses a segment rename while its log was already truncated. That presents as F05, and feeds F06. | Medium | Low | [SUSP] |
+| F19 | Disk full | Ingest has no free-space guard (only GC compaction has one: `GcCompactionBudget`, 10 % reserve). ENOSPC mid-append produces the torn records of F03 and F04. Also, `_logDict.TryAdd` happens before the log append (`IndexedPackFileHandler.cs:549-550`), so a failed log write leaves the in-memory index claiming an entry that a restart forgets. | Medium | Medium | [CODE] / [SUSP] |
+| F20 | Upgrade | EF migrations auto-apply at startup with no gate and no pre-migration backup (`Server/Program.cs:409`). Some downs are lossy or refuse (`AddReleaseVariants.Down` refuses with multi-variant releases). Background jobs (GC, rebuild, release upgrade) auto-resume after restart, including after a server upgrade. | Medium | Medium (at each upgrade) | [CODE] (`Program.cs` verified; migration down per sub-audit) |
+| F21 | GC configuration | `retentionHours: 0` is accepted for manual runs (`Server/GraphQL/Features/ChunkStores/ChunkStoreMutationService.cs:333` rejects only negative values). That makes quarantined objects reclaimable in the same run and turns F07 into same-run deletion. `BuildOptions` copies only some configured knobs (`ChunkStoreGcService.cs:279-294`), so `MaxBytesToCompactPerRun`, `CompactionFreeSpaceReserveFraction`, `MergePacks*` and `SealAppendPackForCompaction` always use code defaults. | Medium | Low (admin action) | [CODE] |
+| F22 | Client | CLI download uses `File.OpenWrite`, which does not truncate. Re-downloading over a larger file leaves stale trailing bytes (`Cli/Clients/BinStashApiClient.cs:196-220`). The `component` query is built but never sent, so a component download fetches the whole release. | Medium | Medium | [CODE] |
+| F23 | Format and tooling | The pack header is v1 with a strict magic and version check, so an unknown version errors instead of being misread (good). rdef readers handle v1–v6. A V5 package aborts GC (sub-audit). `tooling/BinStash.StoreMigration` builds today but is not in `BinStash.slnx`, so CI never builds or tests it. It verifies before it swaps (`Program.cs:331-368`) and is only needed for pre-LSM stores. | Low | – | [CODE] |
+| F27 | Build / supply chain | **`master` does not restore from a clean checkout.** `Directory.Build.props` promotes NU1903 to an error, and new high-severity advisories now hit transitive `System.Security.Cryptography.Xml`/`Pkcs` 10.0.12 and `Microsoft.Bcl.Cryptography` 10.0.2. CI and any rebuild of the pilot server are blocked until the packages are bumped, which a separate change is handling. This is a maintenance risk for the pilot, not a data-integrity defect. | Medium (operational) | Certain today | [EXP] (restore failure observed) |
+| F24 | Filesystem | The design assumes a local POSIX or NTFS volume: mmap'd index segments, same-volume atomic rename, honest fsync, single writer. On SMB/NFS (a NAS) none of these is guaranteed: mmap coherency, rename and replace semantics, flush pass-through, no lock (F16). On Windows, antivirus or backup agents opening packs or segments cause sharing violations on `File.Move`/`File.Delete` and failed segment loads (F05). | High if put on a NAS | Medium (temptation) | [SUSP] |
+| F25 | Deletion | There is no release, variant, repository, tenant or chunk-store delete API (repo delete commented out at `Server/GraphQL/Mutation.cs:43`; tenant delete returns NOT_IMPLEMENTED). Only GC (instance Admin or the scheduler; off by default) and the upgrade job destroy data. There is no soft-delete or undo beyond the GC quarantine window. | Low (positive) | – | [CODE] |
+
+### Blast radius
+
+- **One corrupt chunk.** It affects every release that contains it. With dedup, a file that has not
+  changed between releases lives in every release since it last changed. A corrupt chunk of a common
+  DLL can make **all** releases of a product unreadable. The download fails with a checksum error
+  (good, E1), but only for that file.
+- **One unusable bucket index** (log or segment, F03–F05) hides 1/4096 of all chunks (or file
+  definitions). A release with *N* unique chunks touches a given bucket with probability
+  1 − (1 − 1/4096)^N: about 22 % at N = 1 000, 63 % at N = 4 096, 99 % at N = 20 000. **Practically
+  every non-trivial release** is affected by one bad bucket.
+- **One corrupt rdef** affects one release variant. But it blocks every GC run of the whole store
+  until repaired.
+- **Finding affected releases.** The DB has no chunk→release or file→release mapping (`Infrastructure/Data/BinStashDbContext.cs`
+  DbSets). The only way is a forward walk over every `ReleaseVariant` → rdef → file definitions →
+  chunks. That is exactly what the GC mark phase does (`ReleaseReachabilityWalker`), so a "which
+  releases contain X" tool is a small adaptation of existing code. It does not exist today.
+
+### Answers to the audit questions in brief
+
+1. **Write durability.** Packs and logs are fsync'd per entry, segments and blooms are fsync'd
+   before rename, rdefs are not fsync'd (F01), and directories never are (F18). Behaviour on
+   interruption:
+   - Mid-write: torn tails are not truncated on open (F03, F04).
+   - Mid-rename: atomic on the same volume.
+   - Mid-index-flush: safe ordering (segment first, then log truncate).
+   - Mid-compaction: safe (temp file, publish, retire; purge re-checks).
+   - Mid-seal: safe (only creates an empty pack).
+
+   Startup recovery is limited to: segment load failures are skipped (F05); orphan `.packtmp` files
+   and retired packs are cleaned by purge (GC only); orphan rdefs are swept by GC. Nothing cleans up
+   leftover `*.tmp` files from `FileAtomicHelper`. There is no automatic index rebuild or tail
+   validation.
+2. **DB vs store ordering.** Object writes are store first, DB second (good). The release row can
+   commit while its rdef is not durable (F01). GC can lose objects of committed releases (F07, F09)
+   and of in-flight sessions (F08 + F07). Multi-arch variants are handled correctly: roots are per
+   variant (`Server/Services/Reachability/ReleaseRootQueries.cs:42-61`).
+3. **Detection.** Pack entries are checksummed (E1, E2). There is no BLAKE3 verification on read or
+   download (F10). There is no scrub (F15). Effect of a single bit flip by file type:
+   - pack: detected;
+   - segment hash or offset: miss or wrong data;
+   - segment header: the whole bucket silently skipped;
+   - bloom: false misses;
+   - log: partial index;
+   - rdef: mostly a silently different definition (F11).
+4. **Recovery.**
+   - Indexes can be rebuilt from packs (`ObjectStore.RebuildStorageAsync`, admin job via
+     `RebuildJobChannel`), but not when a pack has a torn or rotted entry (F04, F14).
+   - Re-upload does not repair (F14).
+   - Catalogue rows missing from the DB self-heal on re-ingest.
+   - The DB cannot be reconstructed from the store. rdef section 0x01 carries release id, repo id,
+     version and date, but not tenants, users, permissions, variant targets or metrics. No tool
+     exists.
+   - The store cannot be reconstructed from the DB, which holds no content.
+5. **Format and upgrade.** Versioned headers with strict checks. Migrations are auto-applied, and the
+   down paths are partial (F20). StoreMigration is outside CI (F23). A server upgrade mid-operation
+   resumes jobs on restart, and the release upgrade is crash-unsafe (F02).
+6. **Operations.**
+   - Disk full: F19; compaction is budgeted.
+   - NAS or SMB: unsupported in practice (F24).
+   - Antivirus: F24, F05.
+   - Multiple instances: unprotected (F16).
+   - Deletion and retention: no delete API; GC `retentionHours: 0` (F21).
+   - Authorization: GC, rebuild and upgrade are instance-Admin only. Ingest Write on a shared chunk
+     store is the main trust boundary (F12).
+7. **Backup.** See [§6](#6-notes-for-the-backuprestore-procedure).
+
+---
+
+## 3. Experiments
+
+All experiments live in `docs/data-integrity-experiments/DataIntegrityExperiments.cs`
+(trait `Category=DataIntegrityAudit`). They are scratch tests: each logs its observations and
+asserts the behaviour observed on `master`, so a fix will flip the assertion. Last full run: 16
+tests (E3 has two cases), 0 failed. The class runs in
+about 2 minutes on Windows/NTFS.
+
+The file is kept outside the test project on purpose: it pins today's faulty behaviour, adds
+minutes to every run, and E9 wedges a handler. To re-run it, copy it to
+`tests/BinStash.Server.Tests/Storage/` and run `BinStash.Server.Tests.exe -class
+BinStash.Server.Tests.Storage.DataIntegrityExperiments -showLiveOutput`. As each fix lands, invert
+the matching experiment and move it into the test project as a regression test.
+
+| Exp | Damage applied | Observed |
+|-----|----------------|----------|
+| E1 | Flip 1 bit in a pack entry body | Read throws `InvalidDataException: Checksum mismatch`. **Detected.** |
+| E2 | Flip 1 bit in each pack header field | magic → `Bad magic`; version → `Unsupported version`; uncompressed length → `Decompressed length mismatch`; compressed length → `EndOfStream`; checksum → `Checksum mismatch`. **All detected.** |
+| E3 | Torn pack tail (half an entry, or 4 KiB of zeros), restart, more appends | All chunks still read OK. `RebuildStorageAsync` → **false** for the bucket ("Checksum mismatch" / "Bad magic"). |
+| E4 | Truncate 5 bytes off the index log, restart, write 2 chunks, restart | After restart 1: the torn record's chunk → `KeyNotFound`, new chunks OK. After restart 2: **both new chunks → `KeyNotFound`**, and one misparsed entry points at `chunks…-773720.pack`. A manual rebuild restores all of them. |
+| E5 | Delete the index log | All chunks in the log → `KeyNotFound`. A rebuild restores them. |
+| E6 | Corrupt the header of the bucket's only segment (log non-empty), then GC purge (drain 0) | Chunks → `KeyNotFound`. Purge **deleted 1 live pack**. After rebuild **3/9 chunks readable: permanent loss.** E6b: the same with an empty log is protected by the guard. |
+| E7 | Swap the location fields of two segment records | Both reads return **the other chunk's bytes, no error.** |
+| E8 | rdef: flip 1 bit in the stored file; sweep 402 single-bit flips through the parser; truncate | The store returns flipped bytes unverified. Parser: **367 parsed-but-different**, 34 threw, 1 identical. Truncation → `EndOfStream`. |
+| E9 | Call `RebuildPackFilesAsync` on a freshly opened bucket | **Never completes (deadlock).** With an append stream open (Windows) it first fails with a sharing violation. |
+| E10 | Compact and purge pack 0, roll over onto the freed number 0, take a watermark, write | The chunk written after the watermark **is a sweep candidate.** |
+| E10b | One seal plus one compaction (no purge, no rollover) | Packs 0 (retired), 1 (append), 2 (compaction output). Watermark = pack 2, so the write after it **is a candidate.** |
+| E11 | Rot one chunk, re-upload identical content, rebuild | Re-upload `WasNew=false`; the read still fails. Rebuild → **false for the whole bucket**; the healthy sibling still reads OK. |
+| E12 | Segment briefly unavailable while the bucket index first loads | That bucket's segment chunks stay `KeyNotFound` after the file is back. The purge deleted nothing, and the chunk read OK again after the purge: the handler instance had been re-created and had re-loaded the segment. Why it was re-created was not traced. The purge half of the scenario is **not** reproduced. |
+| E13 | Torn pack tail, new append, then the log lost | Rebuild → false. **Both chunks unreadable although their bytes are intact.** |
+
+Caveats:
+- E6, E10 and E12 use a 512-byte pack size and a zero drain window to reach multi-pack states
+  quickly. Production uses 4 GiB packs and a 15-minute drain window keyed on pack mtime, which old
+  sealed packs always exceed.
+- E7 is a constructed swap. It demonstrates the absence of end-to-end verification, not the
+  probability of a particular bit flip.
+- F07 and F09 were **not** reproduced. That would need a server, a PostgreSQL instance and
+  controlled interleaving.
+
+**Worth keeping?**
+- **Not as-is.** The tests assert buggy behaviour, E9 wedges a handler and leaks a store, and the
+  class adds about 2 minutes to the suite.
+- **As regression tests after the fixes, yes.** E3, E4, E6, E7, E10b, E11 and E13 should be inverted
+  ("rebuild succeeds past a torn tail", "log tail is truncated on open", "purge refuses when a
+  segment failed to load", "read verifies BLAKE3", "watermark covers the append pack"). E8 should
+  become "rdef read verifies its content hash".
+- Builds ran with `--no-restore` (and initially `-p:NuGetAudit=false`) because of the NU1903
+  restore failure (F23). No NuGet settings were changed.
+
+---
+
+## 4. Remediation plan
+
+Effort: XS < 2 h, S ≈ ½–1 day, M ≈ 2–4 days, L > 1 week.
+
+### 4.1 Before the pilot
+
+These are cheap and close the paths that can lose data with GC switched off.
+
+| # | Fix | Closes | Effort |
+|---|-----|--------|--------|
+| 0 | Store `.zip` files opaque, byte for byte: make `RequiresBytePerfectOutput` true for `.zip` or unregister `ZipFormatHandler` in the CLI, until a verified byte-perfect reconstruction plus a download path exist. Add a test that ingests a zip with a > 16 MiB member and downloads it identically. | F26 | XS (+ S for the test) |
+| 1 | Write `.rdef` via temp file, fsync, rename, then fsync the directory, before the DB commit. Do the same in the release-upgrade job, and verify the new rdef by re-reading and re-hashing before the old one is deleted. | F01, F02 | S |
+| 2 | On handler open, validate the index log record by record and **truncate it to the last whole record** before appending. Validate the pack tail too: scan the last pack from the last indexed offset and truncate a torn or zero tail. | F03, F04, F19 | M |
+| 3 | Make rebuild tolerant: on a bad entry, resync by scanning for the next `BSPK` magic plus a valid checksum, skip and report the bad range, and never fail the whole bucket. | F04, F14, E13 | M |
+| 4 | Verify BLAKE3 of every chunk on read in `ObjectStore.ReadChunkAsync` (or at least in the download path). Verify rdef bytes against their file name on read. Have the CLI verify the `.hash` sidecars (or the server-sent hashes) after download and extraction. Fix `File.OpenWrite` to `File.Create`. | F10, F11 (detection), F22 | S |
+| 5 | Verify BLAKE3 in the single-chunk upload, or remove the endpoint. Validate file definitions: all chunks exist, lengths sum to `FileLength`. Ideally spot-check the file hash on first use. | F12 | S |
+| 6 | Store lock file (`<store>/.lock`, held exclusively for the process lifetime), and refuse to start if it is taken. | F16 | XS |
+| 7 | Make segment load failures loud: log at error level and mark the bucket "degraded" so that purge, compaction and stale-segment deletion are **refused** for it. Retry transient I/O instead of skipping. | F05, F06 | S |
+| 8 | Add a minimal `verify` admin job or CLI command. Walk every variant → rdef (hash check) → file definitions → chunks (exists in index, checksum and BLAKE3 OK), report affected releases, and also report catalogue rows without bytes. This is the GC mark walker plus a read. | F13, F15, blast-radius question | M |
+
+Also needed before the pilot, and being handled in a separate change: the package bump that makes
+`master` restore again (F23, build).
+
+### 4.2 During the pilot (operational precautions)
+
+- **SVN remains the system of record.** BinStash is a parallel copy until §4.1 and the GC items in
+  §4.3 are done and have survived a pilot period.
+- **Keep GC off.** `ChunkStoreGc:Schedule:Enabled=false` is the default. An instance admin can switch
+  it on from the instance-settings page, which writes `ChunkStoreGc:Schedule:Enabled` through
+  `Server/GraphQL/Features/Instance/InstanceMutationService.cs:186`, so restrict instance-Admin.
+  Do not trigger runs manually either.
+  With no delete API, the only garbage is failed ingest sessions, which is negligible. This removes
+  F06–F09 and F21 entirely.
+- **Do not run** the release-upgrade job (F02) or `RebuildStorage` on an imported or legacy store
+  (F17). If a rebuild is ever needed, run it after a fresh backup.
+- **One server instance per store**, never pointed at a NAS or SMB/NFS share. Use local NTFS
+  (Windows) or ext4/xfs (Linux), on hardware with a UPS or battery-backed write cache (F16, F24, F01).
+- **Antivirus:** exclude the store directory (packs, `.idx`, `.bloom`, `.log`, `.rdef`, `.gc/`) from
+  on-access scanning on Windows (F05, F24).
+- **Disk space:** alert at 80 % on the store volume, and never let it fill: ENOSPC creates torn
+  records (F19).
+- **Ingest only with the official CLI.** Give Write only to CI service accounts. Use a dedicated
+  chunk store for the employer's tenant, not one shared through storage-class defaults (F12).
+- **Do not ingest releases that contain `.zip` files** until fix #0 is in (F26). If they are
+  ingested anyway, they cannot be downloaded at all (HTTP 400), so the compare below will flag them.
+- **Integrity check:** weekly, and after every crash or power event, download a sample of releases
+  including the newest, and compare them byte-for-byte or by hash against SVN. The CLI does not
+  verify downloads (F10), so the comparison has to be done outside it. Delete the target file before
+  each download (F22). Treat any `KeyNotFound` or `Checksum mismatch` in server logs as an incident,
+  and stop ingest until it is investigated.
+- **After any unclean shutdown:** take a backup first, then queue the chunk-store **Rebuild** job
+  (instance Admin; `Server/Services/ChunkStores/ChunkStoreRebuildService.cs`) and read its
+  per-bucket failure list.
+  - A failing bucket indicates a torn or rotted pack (F04, F14). It is the only pack-level scrub
+    that exists today.
+  - Its index is left unchanged on failure.
+  - A successful rebuild also repairs a torn log (F03).
+  - This is safe on a fresh pilot store. It is not safe on an imported legacy store (F17).
+- **Upgrades:** back up the DB and store before every server upgrade (migrations auto-apply, F20).
+  Make sure no GC, rebuild or upgrade job is pending, because they auto-resume.
+
+### 4.3 Later (before GC is enabled or SVN is retired)
+
+| # | Fix | Closes | Effort |
+|---|-----|--------|--------|
+| 9 | Reclaim must skip or delete tombstones for objects in the current run's mark set. Re-read release variants committed after mark start before sweeping, or block finalize during sweep. | F07 | M |
+| 10 | Take the watermark from the actual append target and treat every pack created after the snapshot as post-watermark, or go back to monotonic pack numbers. | F08 | S |
+| 11 | During compaction, the upload path must treat a tombstoned or doomed index entry as absent, or Phase B must re-check the catalogue and tombstone under the write lock. | F09 | M |
+| 12 | Purge: refuse a bucket unless every segment loaded and the index is complete; record a per-bucket manifest of segments to compare against. | F06 | S |
+| 13 | Enforce a minimum `retentionHours` (for example 24); apply all configured GC knobs in `BuildOptions`. | F21 | XS |
+| 14 | Fix `RebuildPackFilesAsync`: no re-entrant lock, atomic replace, never `ignoreChecks` when rewriting. | F17 | S |
+| 15 | Checksums for segments, blooms, log records and rdef (a trailer hash). fsync the directory after renames and log truncation. | F05, F11, F18 | M |
+| 16 | "Repair" API: overwrite a corrupt entry with verified bytes (re-upload whose BLAKE3 matches → append a new entry and repoint the index). | F14 | S |
+| 17 | DB ↔ store reconcile job: rows without bytes → flag affected releases and drop the rows so the next ingest re-uploads. Plus a "releases containing hash X" query. | F13 | M |
+| 18 | Migration gate: require an explicit flag or a backup acknowledgement before `Migrate()` on a non-empty DB. Don't auto-resume destructive jobs across a version change. Add StoreMigration to the solution and CI. | F20, F23 | S |
+| 19 | Crash-consistency test harness: kill-at-random-point fuzzing of ingest, compaction and publish against a real filesystem, plus the inverted experiments from §3. | regression | L |
+
+---
+
+## 5. Positive observations
+
+These should be preserved.
+
+- **Pack entries are self-describing and checksummed.** Each has magic, version, both lengths and
+  an xxHash3. The store is append-only, and compaction copies forward with retirement markers and a
+  reference-checked purge. Crash mid-compaction leaves only orphans.
+- **The GC mark phase is fail-safe.** It aborts on any unreadable root or file definition
+  (`ReleaseReachabilityWalker.cs:86-158`). Quarantine is reversible, and the default retention is
+  24 h.
+- **Scheduled GC is off by default** (`Core/Storage/Gc/GarbageCollectionOptions.cs:245`). Purge only
+  runs in full (non-dry-run, non-skip-reclaim) runs (`ChunkStoreGcService.cs:199`).
+- **Compaction is bounded by free space** (`GcCompactionBudget`).
+- **Object writes are store-first, DB-second.** A missing catalogue row self-heals on re-ingest.
+- **There is no destructive user-facing delete API.**
+
+---
+
+## 6. Notes for the backup/restore procedure
+
+These are store properties that a backup procedure must respect. The procedure itself is being
+written separately.
+
+- **The DB and the store must be captured as a consistent pair, with the store not older than the
+  DB.**
+  - A DB that is newer than the store lists chunks and file definitions the store lacks. Dedup then
+    skips their upload, and new releases are silently unreadable (F13).
+  - A store that is newer than the DB is harmless: the extra objects are orphans.
+  - Order: snapshot or dump the DB first, then the store. Or take one filesystem snapshot (LVM, ZFS,
+    VSS) that includes both.
+- **Quiesce first.** Pause ingest, and make sure no GC, rebuild or release-upgrade job is running or
+  pending. They auto-resume on restart, and a GC run rewrites indexes and deletes packs.
+- **File semantics differ:**
+  - `*.pack`: append-only. Sealed packs never change, which makes them incremental-friendly.
+    Compaction creates new packs and later deletes retired ones.
+  - `*.log`: appended and **truncated in place**, so a live copy can be torn.
+  - `*.seg-*.idx`, `*.bloom`: replaced via rename.
+  - `*.retired`: markers.
+  - `Releases/**.rdef`: write-once, but deleted by upgrade or GC.
+  - A file-by-file copy of a live store is therefore not consistent. Use a snapshot or quiesce.
+  - A concrete hazard (it matches a finding of the backup work and is consistent with E11 and
+    `IndexedPackFileHandler.cs:531`): a live copy can capture a `.log` record that points past the
+    end of the copied `.pack`. After restore that chunk reads as torn, and re-uploading it is
+    silently skipped as a dedup hit. Pack and log must come from the same point in time.
+- **Indexes are derived data, but only rebuildable if the packs are clean** (F04, F14). Back up the
+  index files too; do not rely on a rebuild after restore.
+- **Can be excluded:** `.gc/` (scratch for GC mark spills, `ChunkStoreGcService.cs:167`, and for tenant-footprint computation, `TenantFootprintCalculator.cs:96-98`), `*.packtmp`, `*.tmp`.
+- **The DB holds things the store cannot regenerate:** tenants, users, permissions, variant targets,
+  metrics and GC tombstones. The store holds things the DB cannot regenerate: all content. Both are
+  required.
+- **After a restore:**
+  - Start a single instance (F16).
+  - Keep GC off until a verify walk (§4.1 #8, or a scripted download-and-compare) has passed.
+  - Tombstones restored with the DB refer to pack offsets. They must match the restored store, so
+    **restore the DB and store from the same backup set**.
+- **Restore test:** periodically restore into a scratch environment and download-compare a sample
+  of releases against SVN. That is currently the only end-to-end integrity check available (F10,
+  F15).
