@@ -18,6 +18,7 @@ using BinStash.Contracts.Hashing;
 using BinStash.Core.Serialization.Utils;
 using BinStash.Core.Storage;
 using BinStash.Core.Storage.Gc;
+using BinStash.Infrastructure.Storage.Durability;
 using BinStash.Infrastructure.Storage.Packing;
 using Microsoft.Extensions.Logging;
 
@@ -92,6 +93,54 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
     /// <summary>Filename suffix of a compaction output that has not been published yet.</summary>
     internal const string CompactionTempSuffix = ".packtmp";
+
+    /// <summary>
+    /// Temp names the previous atomic-write helper used for index files: the final name plus a
+    /// fixed <c>.tmp</c>. Each is only ever the not-yet-renamed copy of a file that is derived
+    /// from the packs, so one left by a crash holds nothing the store needs.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately not <c>*.pack.tmp</c>: the old pack rewrite deleted the pack <em>before</em>
+    /// renaming its temp file over it, so after a crash in between that temp file is the only
+    /// copy of the data. Those are left alone.
+    /// </remarks>
+    private static readonly string[] LegacyIndexTempSuffixes = [".log.tmp", ".idx.tmp", ".bloom.tmp", DegradedMarkerSuffix + ".tmp"];
+
+    /// <summary>
+    /// Deletes index temp files the previous atomic-write helper left under the store's
+    /// <c>Chunks</c> and <c>FileDefs</c> trees. Same precondition as
+    /// <see cref="DurableFile.DeleteOrphanTempFiles"/>: only while the store lock is held and no
+    /// bucket handler is open.
+    /// </summary>
+    /// <returns>The number of files removed.</returns>
+    internal static int DeleteLegacyIndexTempFiles(string storeRoot)
+    {
+        var removed = 0;
+        foreach (var category in new[] { "Chunks", "FileDefs" })
+        {
+            var root = Path.Combine(storeRoot, category);
+            if (!Directory.Exists(root))
+                continue;
+
+            foreach (var path in Directory.EnumerateFiles(root, "*.tmp", SearchOption.AllDirectories))
+            {
+                if (!LegacyIndexTempSuffixes.Any(s => path.EndsWith(s, StringComparison.Ordinal)))
+                    continue;
+
+                try
+                {
+                    File.Delete(path);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Harmless where it is; the next open tries again.
+                }
+            }
+        }
+
+        return removed;
+    }
 
     // -----------------------------------------------------------------------
     // Identityf
@@ -708,7 +757,10 @@ internal sealed class IndexedPackFileHandler : IDisposable
         }
 
         var before = File.Exists(_logFilePath) ? new FileInfo(_logFilePath).Length : 0;
-        await RetryIoAsync(() => FileAtomicHelper.WriteAtomicAsync(_logFilePath, buffer.ToArray())).ConfigureAwait(false);
+        // Durable before the pack tail is cut (step 3 of the repair): a rewritten log that a power
+        // loss could still undo would again reference bytes the truncation removed.
+        var bytes = buffer.ToArray();
+        await RetryIoAsync(() => DurableFile.WriteAsync(_logFilePath, bytes)).ConfigureAwait(false);
 
         Logger.LogWarning("Bucket {Bucket}: rewrote index log {Log} ({Before} -> {After} bytes, {Records} records)",
             _bucketName, Path.GetFileName(_logFilePath), before, buffer.Length, _logDict.Count);
@@ -841,7 +893,8 @@ internal sealed class IndexedPackFileHandler : IDisposable
     private async Task WriteDegradedMarkerAsync(string reason)
     {
         var text = $"{DateTimeOffset.UtcNow:O} {reason}{Environment.NewLine}";
-        await RetryIoAsync(() => FileAtomicHelper.WriteAtomicAsync(DegradedMarkerPath, System.Text.Encoding.UTF8.GetBytes(text))).ConfigureAwait(false);
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        await RetryIoAsync(() => DurableFile.WriteAsync(DegradedMarkerPath, bytes)).ConfigureAwait(false);
     }
 
     private void ClearDegradedAfterRebuild()
@@ -1005,7 +1058,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
         foreach (var (hash, _) in sorted)
             bloom.Add(hash);
 
-        await FileAtomicHelper.WriteAtomicAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+        // Both durable (directory entry included) before the log is emptied below: otherwise a
+        // power loss could keep the truncation and drop the segment that replaced the log.
+        await DurableFile.WriteAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
         await SortedIndexSegment.WriteAsync(segPath, sorted, ct).ConfigureAwait(false);
 
         var newSegment = new SortedIndexSegment(segPath);
@@ -1013,7 +1068,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         // Truncate log and reset in-memory state
         CloseLogAppendStream();
-        await File.WriteAllBytesAsync(_logFilePath, Array.Empty<byte>(), ct).ConfigureAwait(false);
+        DurableFile.Truncate(_logFilePath, createIfMissing: true);
         _logDict       = new ConcurrentDictionary<Hash32, IndexEntry>();
         _logEntryCount = 0;
         _pending.RewriteLog = false; // the log now matches memory: both are empty
@@ -1024,6 +1079,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
         var namePrefix = Path.GetFileName(_indexFilePrefix);
         var segPattern = $"{namePrefix}.seg-{level}??.idx";
         var highest = Directory.EnumerateFiles(_directory, segPattern)
+            .Where(static f => f.EndsWith(".idx", StringComparison.OrdinalIgnoreCase)) // never a temp or sidecar
             .Select(f => Path.GetFileNameWithoutExtension(f))
             .Select(name =>
             {
@@ -1077,7 +1133,8 @@ internal sealed class IndexedPackFileHandler : IDisposable
         foreach (var (hash, _) in merged)
             bloom.Add(hash);
 
-        await FileAtomicHelper.WriteAtomicAsync(outBloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+        // Durable before the merged inputs are deleted below.
+        await DurableFile.WriteAsync(outBloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
         await SortedIndexSegment.WriteAsync(outSegPath, merged, ct).ConfigureAwait(false);
 
         var newSeg = new SortedIndexSegment(outSegPath);
@@ -1245,11 +1302,29 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// </summary>
     public async Task<bool> RebuildIndexFile()
     {
-        LastRebuildError = null;
-        LastRebuildSkipped = [];
-
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
         await _writeLock.WaitAsync().ConfigureAwait(false);
+
+        try
+        {
+            return await RebuildIndexUnderLockAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// The body of <see cref="RebuildIndexFile"/>. Must run under <see cref="_writeLock"/>, which
+    /// is not re-entrant: a caller that already holds it (the pack rewrite) calls this directly
+    /// instead of <see cref="RebuildIndexFile"/>, which would wait on its own lock forever
+    /// (audit F17, experiment E9).
+    /// </summary>
+    private async Task<bool> RebuildIndexUnderLockAsync()
+    {
+        LastRebuildError = null;
+        LastRebuildSkipped = [];
 
         try
         {
@@ -1309,27 +1384,39 @@ internal sealed class IndexedPackFileHandler : IDisposable
             LastRebuildError = ex;
             return false;
         }
-        finally
-        {
-            _writeLock.Release();
-        }
     }
 
     /// <summary>
-    /// Rewrites all pack files to remove orphaned / corrupt entries, then
-    /// calls <see cref="RebuildIndexFile"/>.
+    /// Rewrites all pack files (keeping every valid entry), then rebuilds the index.
     /// </summary>
     public Task<bool> RebuildPackFilesAsync()
         => RebuildPackFilesAsync(shouldKeep: null);
 
     /// <summary>
-    /// Rewrites all pack files, optionally filtering entries via <paramref name="shouldKeep"/>,
-    /// then calls <see cref="RebuildIndexFile"/>.
-    /// Entries for which <paramref name="shouldKeep"/> returns <c>false</c> are silently dropped.
-    /// Pass <c>null</c> to keep all entries (equivalent to <see cref="RebuildPackFilesAsync()"/>).
+    /// Rewrites the bucket's pack files without the entries <paramref name="shouldKeep"/> rejects,
+    /// then rebuilds the index. Pass <c>null</c> to keep every entry.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Only reached through <c>RepackFileDefsAsync</c> on legacy stores with misrouted file
+    /// definitions. It used to deadlock on its own write lock (audit F17, experiment E9), replace
+    /// packs with a delete followed by a move (a crash in between lost the pack), and copy entries
+    /// with checks disabled, which re-checksummed corrupt entries into valid-looking ones.
+    /// </para>
+    /// <para>
+    /// Now a pack is only rewritten when it is entirely valid and at least one entry is dropped;
+    /// a pack holding any damaged range is left byte-for-byte untouched and reported (the index
+    /// rebuild that follows indexes every valid entry around the damage). A rewrite goes to a
+    /// temp file that is flushed to disk and then atomically replaces the pack (see
+    /// <see cref="DurableFile.Replace"/>). Because a rewritten pack invalidates the offsets the
+    /// current index holds, the bucket is marked degraded — durably, before the first pack is
+    /// replaced — and only the index rebuild at the end clears it, so a crash in between can
+    /// never leave a bucket that looks healthy but points at the wrong bytes.
+    /// </para>
+    /// </remarks>
     public async Task<bool> RebuildPackFilesAsync(Func<byte[], bool>? shouldKeep)
     {
+        ThrowIfDisposed();
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
 
         if (IsDegraded)
@@ -1337,61 +1424,144 @@ internal sealed class IndexedPackFileHandler : IDisposable
             Logger.LogError("Bucket {Bucket}: pack rewrite REFUSED because the bucket is degraded ({Reason})", _bucketName, RefusalReason());
             return false;
         }
-        await _writeLock.WaitAsync().ConfigureAwait(false);
 
+        await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var dataFiles = EnumeratePackFileNumbers(includeRetired: false)
-                .Order()
-                .Select(PackFilePath)
-                .ToArray();
-
-            foreach (var dataFile in dataFiles)
+            if (IsDegraded)
             {
-                var tmpDataFile = dataFile + ".tmp";
-
-                await using var fs = new FileStream(
-                    dataFile,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    bufferSize: 128 * 1024,
-                    options: FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-                await using var tmpFs = new FileStream(
-                    tmpDataFile,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 128 * 1024,
-                    options: FileOptions.Asynchronous);
-
-                await foreach (var entry in PackFileEntry.ReadAllEntriesAsync(fs, ignoreChecks: true).ConfigureAwait(false))
-                {
-                    if (shouldKeep is null || shouldKeep(entry.Data))
-                        await PackFileEntry.WriteAsync(tmpFs, entry.Data).ConfigureAwait(false);
-                }
-
-                await tmpFs.FlushAsync().ConfigureAwait(false);
-                tmpFs.Flush(flushToDisk: true);
-                fs.Close();
-                tmpFs.Close();
-
-                File.Delete(dataFile);
-                File.Move(tmpDataFile, dataFile);
+                Logger.LogError("Bucket {Bucket}: pack rewrite REFUSED because the bucket is degraded ({Reason})", _bucketName, RefusalReason());
+                return false;
             }
 
+            // A torn append-pack tail found at load is cut before anything is rewritten, exactly as
+            // it would be before the next append.
+            await ApplyPendingRepairsUnderLockAsync().ConfigureAwait(false);
+
+            // The append stream holds the newest pack open without FILE_SHARE_DELETE; on Windows
+            // replacing that pack would fail with a sharing violation. The write lock is held, so
+            // nothing can append until the next write reopens it.
             _currentStream?.Dispose();
             _currentStream       = null;
             _currentFileNumber   = int.MinValue;
             _currentStreamLength = 0;
 
-            return await RebuildIndexFile().ConfigureAwait(false);
+            Exception? rewriteError = null;
+            try
+            {
+                var fileNumbers = EnumeratePackFileNumbers(includeRetired: false).Order().ToArray();
+                var markedDegraded = false;
+
+                foreach (var fileNo in fileNumbers)
+                {
+                    var dataFile = PackFilePath(fileNo);
+                    var tempFile = await WriteFilteredPackAsync(dataFile, shouldKeep).ConfigureAwait(false);
+                    if (tempFile is null)
+                        continue;
+
+                    if (!markedDegraded)
+                    {
+                        // From the first replace until the index rebuild below, the index points at
+                        // offsets that no longer hold the entries it names.
+                        const string reason = "pack rewrite in progress: the index does not match the rewritten packs until the index rebuild completes";
+                        MarkDegraded(reason, persist: false);
+                        await WriteDegradedMarkerAsync(reason).ConfigureAwait(false);
+                        markedDegraded = true;
+                    }
+
+                    try
+                    {
+                        await RetryIoAsync(() =>
+                        {
+                            DurableFile.Replace(tempFile, dataFile);
+                            return Task.CompletedTask;
+                        }).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        TryDeleteFile(tempFile);
+                        throw;
+                    }
+
+                    Logger.LogWarning("Bucket {Bucket}: rewrote pack {Pack} without the entries that no longer belong to it", _bucketName, Path.GetFileName(dataFile));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Rebuild the index anyway: whatever was already replaced must be indexed at its new
+                // offsets, and a failed rebuild leaves the bucket degraded, which is the truth.
+                rewriteError = ex;
+                Logger.LogError(ex, "Bucket {Bucket}: pack rewrite failed; rebuilding the index over the packs as they are", _bucketName);
+            }
+
+            var rebuilt = await RebuildIndexUnderLockAsync().ConfigureAwait(false);
+            return rebuilt && rewriteError is null;
         }
         finally
         {
             _writeLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Copies the valid entries of <paramref name="dataFile"/> that <paramref name="shouldKeep"/>
+    /// accepts into a new, fsynced temp file next to it.
+    /// </summary>
+    /// <returns>
+    /// The temp file, or <see langword="null"/> when the pack must stay as it is: nothing would be
+    /// dropped, or the pack holds a damaged range (copying around it would launder or lose it).
+    /// </returns>
+    private async Task<string?> WriteFilteredPackAsync(string dataFile, Func<byte[], bool>? shouldKeep)
+    {
+        var tempFile = $"{dataFile}.{Guid.NewGuid():N}{DurableFile.TempSuffix}";
+        var dropped = 0;
+        var keep = true;
+
+        try
+        {
+            using (var handle = File.OpenHandle(dataFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan))
+            await using (var target = new FileStream(tempFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 128 * 1024, FileOptions.Asynchronous))
+            {
+                var length = RandomAccess.GetLength(handle);
+
+                await foreach (var item in PackFileEntry.ScanAsync(handle, 0, length, decompress: true).ConfigureAwait(false))
+                {
+                    if (!item.IsValid)
+                    {
+                        Logger.LogError(
+                            "Bucket {Bucket}: pack {Pack} left unrewritten because it holds a damaged range at {Offset}+{Length} ({Problem})",
+                            _bucketName, Path.GetFileName(dataFile), item.Offset, item.Length, item.Problem);
+                        keep = false;
+                        break;
+                    }
+
+                    if (shouldKeep is not null && !shouldKeep(item.Data!))
+                    {
+                        dropped++;
+                        continue;
+                    }
+
+                    await PackFileEntry.WriteAsync(target, item.Data).ConfigureAwait(false);
+                }
+
+                if (keep && dropped > 0)
+                {
+                    await target.FlushAsync().ConfigureAwait(false);
+                    target.Flush(flushToDisk: true);
+                }
+            }
+        }
+        catch
+        {
+            TryDeleteFile(tempFile);
+            throw;
+        }
+
+        if (keep && dropped > 0)
+            return tempFile;
+
+        TryDeleteFile(tempFile);
+        return null;
     }
 
     // -----------------------------------------------------------------------
@@ -1902,8 +2072,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
                     index[hash] = entry;
             }
 
+            // The pack's directory entry must be durable before the index that points into it.
             if (relocations.Count > 0)
-                File.Move(tempPath, outputPath, overwrite: true);
+                DurableFile.Replace(tempPath, outputPath);
             else
                 TryDeleteFile(tempPath);
 
@@ -1916,9 +2087,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
             // above leaves a consistent store — at worst some space stays occupied.
             foreach (var fileNo in processed)
             {
-                await File.WriteAllTextAsync(
+                await DurableFile.WriteAsync(
                     RetiredMarkerPath(fileNo),
-                    DateTimeOffset.UtcNow.ToString("O"),
+                    System.Text.Encoding.UTF8.GetBytes(DateTimeOffset.UtcNow.ToString("O")),
                     ct).ConfigureAwait(false);
             }
 
@@ -1976,10 +2147,11 @@ internal sealed class IndexedPackFileHandler : IDisposable
             foreach (var (hash, _) in sorted)
                 bloom.Add(hash);
 
-            await FileAtomicHelper.WriteAtomicAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+            // Durable before the log is emptied and the old segments are deleted below.
+            await DurableFile.WriteAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
             await SortedIndexSegment.WriteAsync(segPath, sorted, ct).ConfigureAwait(false);
 
-            replacement = new SegmentList([new SegmentEntry(segPath, new SortedIndexSegment(segPath), bloom)]);
+            replacement =new SegmentList([new SegmentEntry(segPath, new SortedIndexSegment(segPath), bloom)]);
         }
 
         var previous = _segments;
@@ -1996,8 +2168,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
         // Empty the log only if there is one. Creating an empty log in a bucket that never had
         // data made every such bucket look populated (BucketHasData), so a single rebuild turned
         // each later maintenance sweep into 8192 handler opens and LRU churn.
-        if (File.Exists(_logFilePath))
-            await File.WriteAllBytesAsync(_logFilePath, [], ct).ConfigureAwait(false);
+        DurableFile.Truncate(_logFilePath, createIfMissing: false);
 
         _pending.RewriteLog = false; // the log now matches memory: both are empty
 
@@ -2018,7 +2189,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         foreach (var stale in Directory.EnumerateFiles(_directory, $"{namePrefix}.seg-*.idx").ToArray())
         {
-            if (keep.Contains(stale))
+            if (keep.Contains(stale) || !stale.EndsWith(".idx", StringComparison.OrdinalIgnoreCase))
                 continue;
 
             TryDeleteFile(stale);

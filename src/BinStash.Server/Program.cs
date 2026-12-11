@@ -342,6 +342,10 @@ public static class Program
         builder.Services.AddSingleton<TenantFootprintRefreshQueue>();
         builder.Services.AddHostedService<TenantFootprintRefreshService>();
         
+        // GC, rebuild, verify and release upgrade exclude each other per chunk store; every path that
+        // queues one of them goes through this single gate (one instance: it holds the per-store locks).
+        builder.Services.AddSingleton<ChunkStoreJobGate>();
+
         // Release upgrade pipeline: Channel queue → BackgroundService → ReleaseUpgradeService
         builder.Services.AddSingleton(Channel.CreateUnbounded<Guid>(new UnboundedChannelOptions
         {

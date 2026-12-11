@@ -90,9 +90,22 @@ public class ObjectStore : IDisposable, IAsyncDisposable
 
         try
         {
-            // Safe only because the lock is held: no other writer can be mid-write in this tree,
-            // so any temp file present now was stranded by a crash.
-            OrphanTempFilesRemoved = DurableFile.DeleteOrphanTempFiles(Path.Join(basePath, ReleasesDirectoryName));
+            // Safe only because the lock is held and no bucket handler exists yet (the handler
+            // cache is created below): no writer can be mid-write anywhere in this tree, so any
+            // temp file present now was stranded by a crash. This is the one point where that
+            // holds for the whole store — a bucket opened later could, in principle, race a
+            // handler for the same bucket that the LRU cache is still disposing.
+            //
+            // Release definitions, index logs, segments, bloom filters, degraded and retired
+            // markers and rewritten packs all go through DurableFile, so one sweep for its
+            // suffix covers them. A temp file is only ever the not-yet-renamed copy; the final
+            // file still holds its previous content (or does not exist yet), so deleting the temp
+            // can never lose data.
+            OrphanTempFilesRemoved = DurableFile.DeleteOrphanTempFiles(basePath)
+                                     + IndexedPackFileHandler.DeleteLegacyIndexTempFiles(basePath);
+
+            if (OrphanTempFilesRemoved > 0)
+                Integrity.Logger.LogWarning("Store {Store}: removed {Count} temp file(s) left by writes a crash interrupted", basePath, OrphanTempFilesRemoved);
         }
         catch
         {
@@ -112,8 +125,9 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     public string BasePath => _basePath;
 
     /// <summary>
-    /// How many temp files of interrupted release-definition writes were removed when this
-    /// store was opened. Non-zero means the previous process died mid-write.
+    /// How many temp files of interrupted durable writes (release definitions, index files,
+    /// markers, rewritten packs) were removed when this store was opened. Non-zero means the
+    /// previous process died mid-write.
     /// </summary>
     public int OrphanTempFilesRemoved { get; }
 

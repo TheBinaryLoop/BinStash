@@ -340,6 +340,7 @@ async Task<BucketResult> ConvertBucketAsync(
                 }
 
                 await newPack.FlushAsync();
+                newPack.Flush(flushToDisk: true); // on disk before DurableFile.Replace swaps it in
             }
         }
         finally
@@ -379,7 +380,7 @@ async Task<BucketResult> ConvertBucketAsync(
         }
 
         // --- Commit: swap the pack in, then drop the now-stale legacy index ---
-        FileAtomicHelper.ReplaceAtomic(newPackPath, targetPath);
+        DurableFile.Replace(newPackPath, targetPath);
 
         // Entries from higher-numbered packs were consolidated into -0.
         foreach (var fileNo in bucket.Index.Values.Select(static v => v.FileNo).Distinct().Where(static n => n != 0))

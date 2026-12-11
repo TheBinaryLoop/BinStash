@@ -90,6 +90,34 @@ internal static class DurableFile
     }
 
     /// <summary>
+    /// Atomically replaces <paramref name="destination"/> with <paramref name="source"/>, a file
+    /// the caller has already written and flushed to disk in the same directory, and makes the
+    /// rename durable (steps 3 and 4 of <see cref="WriteAsync"/>). For files too large to build
+    /// in memory, such as a rewritten pack.
+    /// </summary>
+    public static void Replace(string source, string destination)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(destination))
+                        ?? throw new ArgumentException($"Cannot determine the directory of '{destination}'.", nameof(destination));
+
+        NativeFileSystem.MoveReplace(source, destination);
+        NativeFileSystem.FlushDirectory(directory);
+    }
+
+    /// <summary>
+    /// Empties <paramref name="path"/> (creating it if <paramref name="createIfMissing"/>) and
+    /// flushes the new length to disk before returning.
+    /// </summary>
+    public static void Truncate(string path, bool createIfMissing)
+    {
+        if (!createIfMissing && !File.Exists(path))
+            return;
+
+        using var fs = new FileStream(path, createIfMissing ? FileMode.Create : FileMode.Truncate, FileAccess.Write, FileShare.Read | FileShare.Delete);
+        fs.Flush(flushToDisk: true);
+    }
+
+    /// <summary>
     /// Deletes temp files a crashed <see cref="WriteAsync"/> left under <paramref name="root"/>.
     /// Only safe while no other writer can be mid-write in that tree, i.e. while the store lock
     /// is held; a live writer's temp file would otherwise be deleted under it.
