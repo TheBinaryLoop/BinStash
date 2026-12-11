@@ -193,7 +193,8 @@ public sealed class ExternalLoginResolver(
     /// </summary>
     internal async Task<SsoFailure> CheckCanSignInAsync(BinStashUser user)
     {
-        if (user.Status == UserStatus.Disabled)
+        // Disabled and anonymized accounts alike.
+        if (user.Status != UserStatus.Active)
             return SsoFailure.AccountDisabled;
 
         if (await userManager.IsLockedOutAsync(user))

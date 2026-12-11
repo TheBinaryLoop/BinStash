@@ -169,8 +169,11 @@ public static class IdentityEndpoints
                 }
                 else if (!result.RequiresTwoFactor)
                 {
-                    await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, AuditOutcome.Failed, user.Id, user.Email,
-                        new Dictionary<string, object?> { ["reason"] = result.IsNotAllowed ? "not_allowed" : "bad_credentials" });
+                    // BinStashSignInManager answers NotAllowed for a disabled account, before the
+                    // password is looked at — the same answer an unconfirmed account gets.
+                    var disabled = result.IsNotAllowed && user.Status != UserStatus.Active;
+                    await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, disabled ? AuditOutcome.Denied : AuditOutcome.Failed, user.Id, user.Email,
+                        new Dictionary<string, object?> { ["reason"] = disabled ? "account_disabled" : result.IsNotAllowed ? "not_allowed" : "bad_credentials" });
                 }
 
                 return TypedResults.Problem(result.ToString(), statusCode: StatusCodes.Status401Unauthorized);
@@ -286,6 +289,20 @@ public static class IdentityEndpoints
             {
                 await AuditAuthAsync(sp, AuditActions.AuthTokenRefreshRejected, AuditOutcome.Failed, user.Id, user.Email,
                     new Dictionary<string, object?> { ["reason"] = "secret_mismatch" });
+                return TypedResults.Unauthorized();
+            }
+
+            // A refresh is a sign-in with a stored credential, so it gets the same account checks
+            // as a password sign-in. Disabling revokes every refresh token anyway; this also covers
+            // an account disabled straight in the database, and a lockout, which revokes nothing.
+            // The token is left as it is: a lockout ends on its own, and the session with it.
+            var refusal = user.Status != UserStatus.Active ? "account_disabled"
+                : await sp.GetRequiredService<UserManager<BinStashUser>>().IsLockedOutAsync(user) ? "locked_out"
+                : null;
+            if (refusal is not null)
+            {
+                await AuditAuthAsync(sp, AuditActions.AuthTokenRefreshRejected, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = refusal });
                 return TypedResults.Unauthorized();
             }
 
@@ -656,6 +673,32 @@ public static class IdentityEndpoints
                 {
                     return CreateValidationProblem(changePasswordResult);
                 }
+
+                // ChangePasswordAsync has rotated the security stamp, which ends every cookie session
+                // and access token issued before it (AccountSessionValidator) — including the
+                // caller's own. A changed password usually means the old one may be known to someone
+                // else, so the refresh tokens go too, as on a reset.
+                var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(
+                    sp.GetRequiredService<BinStashDbContext>(), user.Id, CancellationToken.None);
+
+                // The web app's own session is re-issued with the new stamp, so changing the
+                // password does not sign out the person who just did it. A bearer client has to
+                // sign in again: its access token is bound to the old stamp.
+                var keptCurrentSession = false;
+                if (claimsPrincipal.Identity?.AuthenticationType == IdentityConstants.ApplicationScheme)
+                {
+                    var signInManager = sp.GetRequiredService<SignInManager<BinStashUser>>();
+                    signInManager.AuthenticationScheme = IdentityConstants.ApplicationScheme;
+                    await signInManager.RefreshSignInAsync(user);
+                    keptCurrentSession = true;
+                }
+
+                await AuditAuthAsync(sp, AuditActions.UserPasswordChanged, AuditOutcome.Success, user.Id, user.Email,
+                    new Dictionary<string, object?>
+                    {
+                        ["revokedSessions"] = revokedSessions,
+                        ["keptCurrentSession"] = keptCurrentSession
+                    });
             }
 
             if (!string.IsNullOrEmpty(infoRequest.NewEmail))

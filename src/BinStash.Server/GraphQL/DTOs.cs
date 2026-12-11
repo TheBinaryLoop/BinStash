@@ -13,6 +13,8 @@
 //      You should have received a copy of the GNU Affero General Public License
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using BinStash.Core.Entities;
+
 namespace BinStash.Server.GraphQL;
 
 public sealed class RepositoryGql
@@ -142,6 +144,9 @@ public sealed class ServiceAccountGql
     public required Guid Id { get; init; }
     public required string Name { get; init; }
     public DateTimeOffset CreatedAt { get; init; }
+
+    /// <summary>A disabled service account's API keys are all refused.</summary>
+    public bool IsDisabled { get; init; }
 }
 
 public sealed class UserGql
@@ -154,6 +159,9 @@ public sealed class UserGql
     // TODO: List of all roles for this user (instance and tenant)
     public required bool IsEmailVerified { get; init; }
     public required bool IsOnboardingCompleted { get; init; }
+
+    /// <summary>Whether the account may sign in at all; see <see cref="UserStatus"/>.</summary>
+    public required UserStatus Status { get; init; }
 }
 
 /// <summary>

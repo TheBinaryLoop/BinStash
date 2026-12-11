@@ -73,6 +73,16 @@ public sealed class MutationType : ObjectType<Mutation>
             .Field(x => x.DeleteServiceAccount(Guid.Empty, null!, CancellationToken.None))
             .Type<BooleanType>()
             .Authorize();
+
+        descriptor
+            .Field(x => x.DisableServiceAccount(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<ServiceAccountType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.EnableServiceAccount(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<ServiceAccountType>>()
+            .Authorize();
         
         descriptor
             .Field(x => x.CreateChunkStore(null!, null!, CancellationToken.None))
@@ -212,6 +222,21 @@ public sealed class MutationType : ObjectType<Mutation>
         descriptor
             .Field(x => x.AddUserToTenant(null!, null!, CancellationToken.None))
             .Type<NonNullType<ObjectType<TenantMemberGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.DisableUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.EnableUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.AnonymizeUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
             .Authorize();
     }
 }

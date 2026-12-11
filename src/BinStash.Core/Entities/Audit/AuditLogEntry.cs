@@ -161,6 +161,12 @@ public static class AuditActions
     public const string UserTwoFactorEnabled = "user.two_factor.enabled";
     public const string UserTwoFactorDisabled = "user.two_factor.disabled";
 
+    /// <summary>
+    /// A signed-in user changed their own password (<c>/api/auth/manage/info</c>). Their other
+    /// sessions and refresh tokens end with it.
+    /// </summary>
+    public const string UserPasswordChanged = "user.password.changed";
+
     // ---- Account administration by an instance admin ------------------------------------------
     //
     // Written when an instance admin provisions or repairs an account directly, which is how an
@@ -175,6 +181,21 @@ public static class AuditActions
 
     /// <summary>An instance admin set a new password on an account.</summary>
     public const string UserPasswordResetByAdmin = "user.admin.password_reset";
+
+    /// <summary>
+    /// An instance admin disabled an account (offboarding): sign-in is refused, and its sessions,
+    /// refresh tokens and API keys stop working.
+    /// </summary>
+    public const string UserDisabledByAdmin = "user.admin.disabled";
+
+    /// <summary>An instance admin re-enabled a disabled account.</summary>
+    public const string UserEnabledByAdmin = "user.admin.enabled";
+
+    /// <summary>
+    /// An instance admin erased a disabled account's personal data (GDPR erasure). The entry names
+    /// the account by id only.
+    /// </summary>
+    public const string UserAnonymizedByAdmin = "user.admin.anonymized";
 
     /// <summary>
     /// A request was refused because the tenant is over its plan. Recorded because "the tenant
@@ -198,6 +219,11 @@ public static class AuditActions
     public const string ServiceAccountCreated = "service_account.created";
     public const string ServiceAccountUpdated = "service_account.updated";
     public const string ServiceAccountDeleted = "service_account.deleted";
+
+    /// <summary>A tenant admin disabled a service account; every one of its API keys is refused.</summary>
+    public const string ServiceAccountDisabled = "service_account.disabled";
+
+    public const string ServiceAccountEnabled = "service_account.enabled";
     public const string ApiKeyCreated = "service_account.api_key.created";
     public const string ApiKeyDeleted = "service_account.api_key.deleted";
 

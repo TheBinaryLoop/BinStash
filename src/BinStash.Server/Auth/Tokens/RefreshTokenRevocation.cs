@@ -22,11 +22,11 @@ namespace BinStash.Server.Auth.Tokens;
 /// Ends an account's renewable bearer sessions.
 /// </summary>
 /// <remarks>
-/// <c>/api/auth/refresh</c> does not check the security stamp, so a password change alone leaves
-/// every refresh token renewable for its full 30 days. Every path that replaces a password because
-/// the old one may be known to someone else — the admin reset and the self-service reset — calls
-/// this. Access tokens and cookies already issued are not cut off; they lapse on their own short
-/// expiry (and the security stamp change).
+/// A refresh token is not bound to the security stamp, so a password change alone would leave every
+/// refresh token renewable for its full 30 days. Every path that replaces a password because the old
+/// one may be known to someone else — the admin reset, the self-service reset and the self-service
+/// change — and disabling an account call this. Cookie sessions and access tokens already issued are
+/// ended by the security stamp change, which <c>AccountSessionValidator</c> checks on every request.
 /// </remarks>
 public static class RefreshTokenRevocation
 {

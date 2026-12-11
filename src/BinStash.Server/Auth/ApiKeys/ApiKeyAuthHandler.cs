@@ -78,6 +78,15 @@ public class ApiKeyAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions> opti
             return AuthenticateResult.Fail("Invalid API key.");
         }
 
+        // A key is only as good as the account it belongs to. Checked after the secret, so only the
+        // key's holder learns why it is refused — and before LastUsedAt, so a refused key does not
+        // look used.
+        if (await GetSubjectRefusalAsync(key) is { } refusal)
+        {
+            await AuditRejectionAsync(key, refusal);
+            return AuthenticateResult.Fail("API key revoked/expired.");
+        }
+
         key.LastUsedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync();
 
@@ -94,6 +103,61 @@ public class ApiKeyAuthHandler(IOptionsMonitor<AuthenticationSchemeOptions> opti
         var ticket = new AuthenticationTicket(principal, Scheme.Name);
 
         return AuthenticateResult.Success(ticket);
+    }
+
+    /// <summary>
+    /// Why the key's subject may not authenticate, or <c>null</c> when it may.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>Service account: it must exist (keys are tied to it by id only, not by a foreign key),
+    /// must not be disabled, and must not have expired.</item>
+    /// <item>User: the account must exist and be active. Lockout is not checked, for the reason
+    /// given on <c>AccountSessionValidator</c>.</item>
+    /// <item>Anything else (a group) has no business holding a key and is refused.</item>
+    /// </list>
+    /// </remarks>
+    private async Task<string?> GetSubjectRefusalAsync(ApiKey key)
+    {
+        var ct = Context.RequestAborted;
+        switch (key.SubjectType)
+        {
+            case SubjectType.ServiceAccount:
+            {
+                var serviceAccount = await db.ServiceAccounts
+                    .AsNoTracking()
+                    .Where(s => s.Id == key.SubjectId)
+                    .Select(s => new { s.Disabled, s.ExpiresAt })
+                    .SingleOrDefaultAsync(ct);
+
+                if (serviceAccount is null)
+                    return "subject_missing";
+                if (serviceAccount.Disabled)
+                    return "subject_disabled";
+                if (serviceAccount.ExpiresAt is { } expiresAt && expiresAt <= DateTimeOffset.UtcNow)
+                    return "subject_expired";
+                return null;
+            }
+
+            case SubjectType.User:
+            {
+                var status = await db.Users
+                    .AsNoTracking()
+                    .Where(u => u.Id == key.SubjectId)
+                    .Select(u => (UserStatus?)u.Status)
+                    .SingleOrDefaultAsync(ct);
+
+                return status switch
+                {
+                    null => "subject_missing",
+                    UserStatus.Active => null,
+                    _ => "subject_disabled"
+                };
+            }
+
+            default:
+                return "unsupported_subject";
+        }
     }
 
     private Task AuditRejectionAsync(ApiKey key, string reason)

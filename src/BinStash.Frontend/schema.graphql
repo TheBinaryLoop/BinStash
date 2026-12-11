@@ -242,6 +242,12 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   deleteServiceAccount(accountId: UUID!): Boolean @authorize @cost(weight: "10")
+  disableServiceAccount(accountId: UUID!): ServiceAccountGql!
+    @authorize
+    @cost(weight: "10")
+  enableServiceAccount(accountId: UUID!): ServiceAccountGql!
+    @authorize
+    @cost(weight: "10")
   createChunkStore(input: CreateChunkStoreInput!): ChunkStoreGql
     @authorize
     @cost(weight: "10")
@@ -326,6 +332,9 @@ type Mutation {
   addUserToTenant(input: AddUserToTenantInput!): TenantMemberGql!
     @authorize
     @cost(weight: "10")
+  disableUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  enableUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  anonymizeUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
 }
 
 type Subscription {
@@ -805,6 +814,7 @@ type ServiceAccountGql {
   id: UUID!
   name: String!
   createdAt: DateTime!
+  isDisabled: Boolean!
 }
 
 "A connection to a list of items."
@@ -990,6 +1000,7 @@ type UserGql {
   email: String!
   isEmailVerified: Boolean!
   isOnboardingCompleted: Boolean!
+  status: UserStatus!
 }
 
 "A connection to a list of items."
@@ -1361,12 +1372,14 @@ input ServiceAccountGqlFilterInput {
   id: UuidOperationFilterInput
   name: StringOperationFilterInput
   createdAt: DateTimeOperationFilterInput
+  isDisabled: BooleanOperationFilterInput
 }
 
 input ServiceAccountGqlSortInput {
   id: SortEnumType @cost(weight: "10")
   name: SortEnumType @cost(weight: "10")
   createdAt: SortEnumType @cost(weight: "10")
+  isDisabled: SortEnumType @cost(weight: "10")
 }
 
 input SetDomainConfigInput {
@@ -1502,6 +1515,7 @@ input UserGqlFilterInput {
   email: StringOperationFilterInput
   isEmailVerified: BooleanOperationFilterInput
   isOnboardingCompleted: BooleanOperationFilterInput
+  status: UserStatusOperationFilterInput
 }
 
 input UserGqlSortInput {
@@ -1512,6 +1526,14 @@ input UserGqlSortInput {
   email: SortEnumType @cost(weight: "10")
   isEmailVerified: SortEnumType @cost(weight: "10")
   isOnboardingCompleted: SortEnumType @cost(weight: "10")
+  status: SortEnumType @cost(weight: "10")
+}
+
+input UserStatusOperationFilterInput {
+  eq: UserStatus @cost(weight: "10")
+  neq: UserStatus @cost(weight: "10")
+  in: [UserStatus!] @cost(weight: "10")
+  nin: [UserStatus!] @cost(weight: "10")
 }
 
 input UuidOperationFilterInput {
@@ -1576,6 +1598,12 @@ enum SortEnumType {
 enum TrafficGrainGql {
   HOURLY
   DAILY
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+  ANONYMIZED
 }
 
 "The `DateTime` scalar type represents a date and time with time zone offset information."

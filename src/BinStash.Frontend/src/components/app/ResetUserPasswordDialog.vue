@@ -2,10 +2,10 @@
 /**
  * Sets a new password on someone else's account, as an instance admin.
  *
- * This is the mail-free replacement for "forgot password". The server also stops existing sessions
- * from being renewed and lifts a lockout, which the description states up front: the admin is
- * usually doing this for someone standing next to them, and a sign-out elsewhere a few minutes
- * later is worth knowing about.
+ * This is the mail-free replacement for "forgot password". The server also ends every existing
+ * session and lifts a lockout, which the description states up front: the admin is usually doing
+ * this for someone standing next to them, and being signed out everywhere else is worth knowing
+ * about.
  */
 import { AlertTriangle } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
@@ -88,8 +88,8 @@ async function submit() {
         <Alert>
           <AlertTriangle />
           <AlertDescription>
-            The current password stops working immediately. Existing sessions can no longer be
-            renewed and end within minutes. A lockout from failed sign-ins is lifted.
+            The current password stops working immediately, and every existing session ends with
+            it. A lockout from failed sign-ins is lifted.
           </AlertDescription>
         </Alert>
 

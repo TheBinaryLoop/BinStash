@@ -226,7 +226,9 @@ recorded in the audit log as `user.password.reset_requested` or `user.password.r
 with outcome `Denied` and a `reason` of `password_login_disabled` or `sso_only_account`.
 
 A successful self-service reset revokes all of the account's refresh tokens, as the admin reset
-does, so sessions from before the reset cannot be renewed.
+does, and rotates the security stamp, so sessions from before the reset end on their next request.
+A signed-in user changing their own password (`/api/auth/manage/info`) gets the same treatment,
+audited as `user.password.changed`; only the browser session that made the change is kept.
 
 **Break-glass:** an instance admin can still set a password on any account, including an SSO-only
 one, with the `resetUserPassword` mutation (Instance → Users). That path is never blocked and is
@@ -324,9 +326,28 @@ redeemed twice within its two-minute lifetime, but only by someone who also hold
 ## Operational notes and limitations
 
 - **Deprovisioning is not automatic.** Disabling a user at the IdP stops new SSO logins, but
-  existing BinStash sessions and refresh tokens stay valid until they expire (30 days). Disable
-  the user in BinStash as well. (A JIT user cannot give themselves a local password through
-  *Forgot password*; see [Self-service password reset](#self-service-password-reset).)
+  BinStash does not hear about it: refresh tokens it already issued stay renewable for up to
+  30 days. Disable the user in BinStash as well, under **Instance → Users → Disable account**
+  (GraphQL `disableUser`, instance admins only, audited as `user.admin.disabled`). Disabling:
+  - refuses every sign-in: password, two-factor, SSO (`AccountDisabled`) and the CLI's SSO code
+    exchange;
+  - revokes every refresh token and rotates the account's security stamp. Cookie sessions and
+    access tokens are re-checked on every request, so they stop working on their next request,
+    not when they expire. Requests already in progress finish, and long-lived connections (an
+    open GraphQL subscription socket, a gRPC ingest stream) keep running until they close;
+  - refuses API keys the account holds.
+
+  **Enable account** (`enableUser`) lets the account sign in again, but none of its old sessions
+  come back. An admin cannot disable their own account or the last active instance admin. An admin
+  password reset does not re-enable a disabled account. (A JIT user cannot give themselves a local
+  password through *Forgot password*; see [Self-service password reset](#self-service-password-reset).)
+- **Erasure.** A disabled account can be anonymized (**Anonymize account**, `anonymizeUser`,
+  irreversible). Its email, names, password, two-factor data, external (SSO) logins, roles,
+  memberships, repository grants, refresh tokens and API keys are removed. The row stays, under a
+  placeholder address, so audit entries and other references to its id stay valid. Audit entries
+  written before the erasure keep the email address they recorded; they age out with the audit
+  trail. Because the external login is removed, a provider with `AutoProvision` on creates a
+  **new** account if the same person signs in through SSO again. Block them at the IdP first.
 - No SAML or LDAP. ADFS and Entra are supported through OIDC.
 - No IdP-initiated login, no front-channel or back-channel logout, and no group-to-role mapping.
   New users always start as plain members, and admins assign roles in BinStash.

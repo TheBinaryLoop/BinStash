@@ -26,6 +26,7 @@ using BinStash.Core.Traffic;
 using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage;
 using BinStash.Infrastructure.Templates;
+using BinStash.Server.Auth.Accounts;
 using BinStash.Server.Auth.ApiKeys;
 using BinStash.Server.Auth.Instance;
 using BinStash.Server.Auth.Repository;
@@ -242,7 +243,9 @@ public static class Program
                 options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
             })
             .AddRoles<IdentityRole<Guid>>()
-            .AddEntityFrameworkStores<BinStashDbContext>();
+            .AddEntityFrameworkStores<BinStashDbContext>()
+            // Disabled accounts cannot sign in, and cookie sessions are re-checked on every request.
+            .AddBinStashAccountGate();
         
         builder.Services.AddAuthentication(options =>
             {
@@ -265,7 +268,12 @@ public static class Program
             })
             // Validation parameters are set below from IOptions<JwtSettings>, the same settings
             // TokenService issues tokens from, so the two cannot disagree on key or issuer.
-            .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, _ => { })
+            .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
+            {
+                // A signed, unexpired token is not enough: the account must still be active and
+                // its security stamp unchanged since the token was issued.
+                options.AddBinStashAccountGate();
+            })
             .AddCookie(CookieAuthenticationDefaults.AuthenticationScheme, options =>
             {
                 options.Events.OnRedirectToLogin = ctx =>

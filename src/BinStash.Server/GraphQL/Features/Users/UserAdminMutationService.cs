@@ -14,11 +14,14 @@
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System.ComponentModel.DataAnnotations;
+using System.Security.Claims;
 using BinStash.Core.Auditing;
+using BinStash.Core.Auth;
 using BinStash.Core.Auth.Instance;
 using BinStash.Core.Auth.Tenant;
 using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
+using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
 using BinStash.Server.Auth.Tokens;
 using BinStash.Server.GraphQL.Auth;
@@ -31,7 +34,8 @@ namespace BinStash.Server.GraphQL.Features.Users;
 
 /// <summary>
 /// Account administration for instance admins: provisioning accounts, confirming addresses,
-/// setting passwords and placing accounts into tenants — all without email.
+/// setting passwords and placing accounts into tenants — all without email — and offboarding them
+/// again (disable, enable, anonymize).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -190,6 +194,7 @@ public sealed class UserAdminMutationService
         await EnsureInstanceAdminAsync();
 
         var user = await FindUserAsync(userId);
+        EnsureNotAnonymized(user);
 
         // Idempotent: confirming a confirmed address changes nothing and is not worth an audit entry.
         if (user.EmailConfirmed)
@@ -218,11 +223,11 @@ public sealed class UserAdminMutationService
     /// Sets a new password on an account and stops its existing sessions from being renewed.
     /// </summary>
     /// <remarks>
-    /// Refresh tokens are revoked explicitly because <c>/refresh</c> does not check the security
-    /// stamp: without this a reset — typically done because a password leaked or the user lost
-    /// it — would leave every existing bearer session renewable indefinitely. Access tokens and
-    /// cookies already issued are not cut off; they lapse on their own short expiry (and the
-    /// security stamp change). A lockout from
+    /// Refresh tokens are revoked explicitly because they are not bound to the security stamp:
+    /// without this a reset — typically done because a password leaked or the user lost it — would
+    /// leave every existing bearer session renewable indefinitely. Cookie sessions and access
+    /// tokens already issued end with the security stamp change (<c>AccountSessionValidator</c>).
+    /// A disabled account stays disabled: a reset does not touch <see cref="UserStatus"/>. A lockout from
     /// failed attempts is cleared too, since a user who has forgotten their password is usually
     /// also locked out by the time they ask an admin.
     /// <para>
@@ -239,6 +244,7 @@ public sealed class UserAdminMutationService
         ArgumentNullException.ThrowIfNull(input);
 
         var user = await FindUserAsync(input.UserId);
+        EnsureNotAnonymized(user);
 
         var generatedPassword = string.IsNullOrEmpty(input.NewPassword)
             ? InitialPasswordGenerator.Generate(_identityOptions.Value.Password)
@@ -296,6 +302,7 @@ public sealed class UserAdminMutationService
             ?? throw NotFound("Tenant not found.");
 
         var user = await FindUserAsync(input.UserId);
+        EnsureNotAnonymized(user);
 
         if (await _db.TenantMembers.AnyAsync(tm => tm.TenantId == tenant.Id && tm.UserId == user.Id, ct))
             throw Validation("This account is already a member of the tenant.");
@@ -342,6 +349,234 @@ public sealed class UserAdminMutationService
     }
 
     /// <summary>
+    /// Offboards an account: it can no longer sign in by any means, and everything it is already
+    /// signed in with stops working.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><see cref="UserStatus.Disabled"/> is the gate. Password, two-factor and passkey
+    /// sign-in refuse it (<c>BinStashSignInManager</c>), SSO refuses it
+    /// (<c>ExternalLoginResolver</c>), <c>/refresh</c> refuses it, and so does the API-key handler
+    /// for keys the account holds.</item>
+    /// <item>The security stamp is rotated, which ends every cookie session and access token on the
+    /// account's next request (<c>AccountSessionValidator</c> checks it per request).</item>
+    /// <item>Every refresh token is revoked, so nothing can be renewed after a re-enable either.</item>
+    /// </list>
+    /// Lockout is deliberately not used: an admin password reset clears lockout, and a disable has
+    /// to survive one.
+    /// <para>
+    /// An admin cannot disable their own account, and the last active instance admin cannot be
+    /// disabled at all — either would leave nobody able to undo it.
+    /// </para>
+    /// </remarks>
+    public async Task<UserGql> DisableUserAsync(Guid userId, CancellationToken ct)
+    {
+        await EnsureInstanceAdminAsync();
+
+        var user = await FindUserAsync(userId);
+        EnsureNotAnonymized(user);
+
+        if (CallerId() == user.Id)
+            throw Validation("You cannot disable your own account.");
+
+        // Idempotent: disabling a disabled account changes nothing and is not worth an audit entry.
+        if (user.Status == UserStatus.Disabled)
+            return ToGql(user);
+
+        if (await _userManager.IsInRoleAsync(user, ExternalLoginResolver.InstanceAdminRole))
+        {
+            var otherActiveAdmins = (await _userManager.GetUsersInRoleAsync(ExternalLoginResolver.InstanceAdminRole))
+                .Count(u => u.Id != user.Id && u.Status == UserStatus.Active);
+            if (otherActiveAdmins == 0)
+                throw Validation("This is the last active instance admin. Make another account an instance admin first.");
+        }
+
+        // Refresh tokens first, the status last: should anything below fail, the account is still
+        // active (with its tokens gone), so a retry does not take the "already disabled" shortcut
+        // and skip the revocation and the audit entry.
+        var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(_db, user.Id, ct);
+
+        user.Status = UserStatus.Disabled;
+        // UpdateSecurityStampAsync persists the status change with the new stamp.
+        var result = await _userManager.UpdateSecurityStampAsync(user);
+        if (!result.Succeeded)
+            throw Validation(result);
+
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = AuditActions.UserDisabledByAdmin,
+            InstanceScoped = true,
+            TargetType = nameof(BinStashUser),
+            TargetId = user.Id.ToString(),
+            TargetName = user.Email,
+            Metadata = new Dictionary<string, object?> { ["revokedSessions"] = revokedSessions }
+        }, ct);
+
+        return ToGql(user);
+    }
+
+    /// <summary>
+    /// Lets a disabled account sign in again. Nothing it held before the disable comes back: the
+    /// security stamp is rotated and the refresh tokens revoked here too, so this holds even for an
+    /// account that was disabled some other way than <see cref="DisableUserAsync"/> (for instance
+    /// straight in the database, which rotates and revokes nothing).
+    /// </summary>
+    public async Task<UserGql> EnableUserAsync(Guid userId, CancellationToken ct)
+    {
+        await EnsureInstanceAdminAsync();
+
+        var user = await FindUserAsync(userId);
+        EnsureNotAnonymized(user);
+
+        if (user.Status == UserStatus.Active)
+            return ToGql(user);
+
+        // Revoked before the status changes, for the same reason as in DisableUserAsync.
+        var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(_db, user.Id, ct);
+
+        user.Status = UserStatus.Active;
+        var result = await _userManager.UpdateSecurityStampAsync(user);
+        if (!result.Succeeded)
+            throw Validation(result);
+
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = AuditActions.UserEnabledByAdmin,
+            InstanceScoped = true,
+            TargetType = nameof(BinStashUser),
+            TargetId = user.Id.ToString(),
+            TargetName = user.Email,
+            Metadata = new Dictionary<string, object?> { ["revokedSessions"] = revokedSessions }
+        }, ct);
+
+        return ToGql(user);
+    }
+
+    /// <summary>
+    /// Erases a disabled account's personal data (GDPR Art. 17) while keeping the account row, so
+    /// every reference to its id — audit entries, invitations it sent, tenants it created — stays
+    /// valid.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Only a disabled account can be anonymized: disabling first is the deliberate step that ends
+    /// its access, and this one is irreversible. An anonymized account can never be enabled again.
+    /// </para>
+    /// <para>
+    /// Removed: email and user name (replaced by a placeholder on the reserved <c>.invalid</c>
+    /// domain), names, phone number, password, two-factor state, authenticator key and recovery
+    /// codes (Identity user tokens), claims, external (SSO) logins, instance roles, tenant
+    /// memberships and tenant roles, group memberships, repository grants, refresh tokens, API keys
+    /// the account holds, and invitations addressed to its email.
+    /// </para>
+    /// <para>
+    /// Not removed: the audit trail. Entries written before the erasure keep the email address they
+    /// were written with (actor/target labels and metadata). The trail is kept for the security and
+    /// accountability purposes GDPR Art. 17(3) allows for, and it ages out under the audit retention
+    /// policy, not here. Backups also still hold the data until they expire.
+    /// </para>
+    /// </remarks>
+    public async Task<UserGql> AnonymizeUserAsync(Guid userId, CancellationToken ct)
+    {
+        await EnsureInstanceAdminAsync();
+
+        var user = await FindUserAsync(userId);
+        EnsureNotAnonymized(user);
+
+        if (CallerId() == user.Id)
+            throw Validation("You cannot anonymize your own account.");
+
+        if (user.Status != UserStatus.Disabled)
+            throw Validation("Disable the account before anonymizing it.");
+
+        var originalEmail = user.Email;
+        var placeholder = $"anonymized-{user.Id:N}@anonymized.invalid";
+
+        var logins = await _db.UserLogins.Where(l => l.UserId == user.Id).ToListAsync(ct);
+        var tokens = await _db.UserTokens.Where(t => t.UserId == user.Id).ToListAsync(ct);
+        var claims = await _db.UserClaims.Where(c => c.UserId == user.Id).ToListAsync(ct);
+        var instanceRoles = await _db.UserRoles.Where(r => r.UserId == user.Id).ToListAsync(ct);
+        var memberships = await _db.TenantMembers.Where(m => m.UserId == user.Id).ToListAsync(ct);
+        var tenantRoles = await _db.TenantRoleAssignments.Where(a => a.UserId == user.Id).ToListAsync(ct);
+        var groupMemberships = await _db.UserGroupMembers.Where(m => m.UserId == user.Id).ToListAsync(ct);
+        var repositoryGrants = await _db.RepositoryRoleAssignments
+            .Where(a => a.SubjectType == SubjectType.User && a.SubjectId == user.Id)
+            .ToListAsync(ct);
+        var refreshTokens = await _db.UserRefreshTokens.Where(t => t.UserId == user.Id).ToListAsync(ct);
+        var apiKeys = await _db.ApiKeys
+            .Where(k => k.SubjectType == SubjectType.User && k.SubjectId == user.Id)
+            .ToListAsync(ct);
+        var normalizedEmail = originalEmail?.ToUpperInvariant();
+        var invitations = normalizedEmail is null
+            ? []
+            : await _db.TenantMemberInvitations.Where(i => i.InviteeEmail.ToUpper() == normalizedEmail).ToListAsync(ct);
+
+        _db.UserLogins.RemoveRange(logins);
+        _db.UserTokens.RemoveRange(tokens);
+        _db.UserClaims.RemoveRange(claims);
+        _db.UserRoles.RemoveRange(instanceRoles);
+        _db.TenantRoleAssignments.RemoveRange(tenantRoles);
+        _db.TenantMembers.RemoveRange(memberships);
+        _db.UserGroupMembers.RemoveRange(groupMemberships);
+        _db.RepositoryRoleAssignments.RemoveRange(repositoryGrants);
+        _db.UserRefreshTokens.RemoveRange(refreshTokens);
+        _db.ApiKeys.RemoveRange(apiKeys);
+        _db.TenantMemberInvitations.RemoveRange(invitations);
+
+        user.Status = UserStatus.Anonymized;
+        user.UserName = placeholder;
+        user.Email = placeholder;
+        user.EmailConfirmed = false;
+        user.FirstName = "Anonymized";
+        user.MiddleName = null;
+        user.LastName = "User";
+        user.PhoneNumber = null;
+        user.PhoneNumberConfirmed = false;
+        user.PasswordHash = null;
+        user.TwoFactorEnabled = false;
+        user.LockoutEnd = null;
+        user.AccessFailedCount = 0;
+
+        // One save for all of the above: the store saves every tracked change with the user, after
+        // re-normalizing the user name and email and rotating the stamp.
+        var result = await _userManager.UpdateSecurityStampAsync(user);
+        if (!result.Succeeded)
+            throw Validation(result);
+
+        // Named by id and placeholder only, so the erasure does not write the data it erases.
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = AuditActions.UserAnonymizedByAdmin,
+            InstanceScoped = true,
+            TargetType = nameof(BinStashUser),
+            TargetId = user.Id.ToString(),
+            TargetName = placeholder,
+            Metadata = new Dictionary<string, object?>
+            {
+                ["externalLogins"] = logins.Count,
+                ["tenantMemberships"] = memberships.Count,
+                ["repositoryGrants"] = repositoryGrants.Count,
+                ["apiKeys"] = apiKeys.Count,
+                ["invitations"] = invitations.Count
+            }
+        }, ct);
+
+        return ToGql(user);
+    }
+
+    /// <summary>
+    /// An anonymized account is a tombstone: no admin operation applies to it any more.
+    /// </summary>
+    private static void EnsureNotAnonymized(BinStashUser user)
+    {
+        if (user.Status == UserStatus.Anonymized)
+            throw Validation("This account has been anonymized and can no longer be changed.");
+    }
+
+    private Guid? CallerId() =>
+        Guid.TryParse(_httpContextAccessor.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : null;
+
+    /// <summary>
     /// Restricts the requested roles to the ones the tenant authorization model knows, in their
     /// canonical spelling. An unknown name is refused rather than stored: a stored role nobody
     /// checks for is a grant that looks meaningful in the member list and does nothing.
@@ -380,7 +615,8 @@ public sealed class UserAdminMutationService
         MiddleName = user.MiddleName,
         LastName = user.LastName,
         IsEmailVerified = user.EmailConfirmed,
-        IsOnboardingCompleted = user.OnboardingCompleted
+        IsOnboardingCompleted = user.OnboardingCompleted,
+        Status = user.Status
     };
 
     private static GraphQLException Validation(string message)

@@ -78,12 +78,7 @@ public sealed class ServiceAccountMutationService
             TargetName = serviceAccount.Name
         }, ct);
 
-        return new ServiceAccountGql
-        {
-            Id = serviceAccount.Id,
-            Name = serviceAccount.Name,
-            CreatedAt = serviceAccount.CreatedAt
-        };
+        return ToGql(serviceAccount);
     }
     
     public async Task<ServiceAccountGql> UpdateServiceAccountAsync(UpdateServiceAccountInput input, CancellationToken ct)
@@ -137,12 +132,7 @@ public sealed class ServiceAccountMutationService
             TargetName = serviceAccount.Name
         }, ct);
 
-        return new ServiceAccountGql
-        {
-            Id = serviceAccount.Id,
-            Name = serviceAccount.Name,
-            CreatedAt = serviceAccount.CreatedAt
-        };
+        return ToGql(serviceAccount);
     }
     
     public async Task<bool> DeleteServiceAccountAsync(Guid serviceAccountId, CancellationToken ct)
@@ -161,6 +151,17 @@ public sealed class ServiceAccountMutationService
         if (serviceAccount is null)
             throw new GraphQLException("Service account not found.");
 
+        // API keys reference their service account by id only, with no foreign key to cascade
+        // along; left behind they would outlive the account. Same for repository grants.
+        var apiKeys = await _db.ApiKeys
+            .Where(k => k.SubjectType == SubjectType.ServiceAccount && k.SubjectId == serviceAccountId)
+            .ToListAsync(ct);
+        var grants = await _db.RepositoryRoleAssignments
+            .Where(a => a.SubjectType == SubjectType.ServiceAccount && a.SubjectId == serviceAccountId)
+            .ToListAsync(ct);
+
+        _db.ApiKeys.RemoveRange(apiKeys);
+        _db.RepositoryRoleAssignments.RemoveRange(grants);
         _db.ServiceAccounts.Remove(serviceAccount);
         await _db.SaveChangesAsync(ct);
 
@@ -169,11 +170,58 @@ public sealed class ServiceAccountMutationService
             Action = AuditActions.ServiceAccountDeleted,
             TargetType = nameof(ServiceAccount),
             TargetId = serviceAccountId.ToString(),
-            TargetName = serviceAccount.Name
+            TargetName = serviceAccount.Name,
+            Metadata = new Dictionary<string, object?>
+            {
+                ["deletedApiKeys"] = apiKeys.Count,
+                ["removedRepositoryGrants"] = grants.Count
+            }
         }, ct);
 
         return true;
     }
+
+    /// <summary>
+    /// Disables or re-enables a service account. While disabled, every one of its API keys is
+    /// refused at authentication (<c>ApiKeyAuthHandler</c>); the keys themselves are kept, so
+    /// enabling the account again restores them. Delete a key to revoke it for good.
+    /// </summary>
+    public async Task<ServiceAccountGql> SetServiceAccountDisabledAsync(Guid serviceAccountId, bool disabled, CancellationToken ct)
+    {
+        var tenantContext = GraphQlAuth.EnsureTenantResolved(_httpContextAccessor);
+        var user = _httpContextAccessor.HttpContext?.User ?? throw new GraphQLException("No user context.");
+        await GraphQlAuth.EnsureTenantPermissionAsync(user, _authorizationService, tenantContext.TenantId, TenantPermission.Admin);
+
+        var serviceAccount = await _db.ServiceAccounts
+            .FirstOrDefaultAsync(x => x.Id == serviceAccountId && x.TenantId == tenantContext.TenantId, ct);
+        if (serviceAccount is null)
+            throw new GraphQLException("Service account not found.");
+
+        // Idempotent: no change, no audit entry.
+        if (serviceAccount.Disabled == disabled)
+            return ToGql(serviceAccount);
+
+        serviceAccount.Disabled = disabled;
+        await _db.SaveChangesAsync(ct);
+
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = disabled ? AuditActions.ServiceAccountDisabled : AuditActions.ServiceAccountEnabled,
+            TargetType = nameof(ServiceAccount),
+            TargetId = serviceAccount.Id.ToString(),
+            TargetName = serviceAccount.Name
+        }, ct);
+
+        return ToGql(serviceAccount);
+    }
+
+    private static ServiceAccountGql ToGql(ServiceAccount serviceAccount) => new()
+    {
+        Id = serviceAccount.Id,
+        Name = serviceAccount.Name,
+        CreatedAt = serviceAccount.CreatedAt,
+        IsDisabled = serviceAccount.Disabled
+    };
 
     public async Task<CreateApiKeyResultGql> CreateApiKeyAsync(Guid serviceAccountId, CreateServiceAccountApiKeyInput input, CancellationToken ct)
     {

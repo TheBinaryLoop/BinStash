@@ -53,6 +53,12 @@ public sealed class Mutation
     
     public Task DeleteServiceAccount(Guid accountId, [Service] ServiceAccountMutationService service, CancellationToken cancellationToken)
         => service.DeleteServiceAccountAsync(accountId, cancellationToken);
+
+    public Task<ServiceAccountGql> DisableServiceAccount(Guid accountId, [Service] ServiceAccountMutationService service, CancellationToken cancellationToken)
+        => service.SetServiceAccountDisabledAsync(accountId, disabled: true, cancellationToken);
+
+    public Task<ServiceAccountGql> EnableServiceAccount(Guid accountId, [Service] ServiceAccountMutationService service, CancellationToken cancellationToken)
+        => service.SetServiceAccountDisabledAsync(accountId, disabled: false, cancellationToken);
     
     public Task<ChunkStoreGql> CreateChunkStore(CreateChunkStoreInput input, [Service] ChunkStoreMutationService service, CancellationToken cancellationToken)
         => service.CreateChunkStoreAsync(input, cancellationToken);
@@ -139,4 +145,13 @@ public sealed class Mutation
 
     public Task<TenantMemberGql> AddUserToTenant(AddUserToTenantInput input, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
         => service.AddUserToTenantAsync(input, cancellationToken);
+
+    public Task<UserGql> DisableUser(Guid userId, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.DisableUserAsync(userId, cancellationToken);
+
+    public Task<UserGql> EnableUser(Guid userId, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.EnableUserAsync(userId, cancellationToken);
+
+    public Task<UserGql> AnonymizeUser(Guid userId, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.AnonymizeUserAsync(userId, cancellationToken);
 }

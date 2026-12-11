@@ -68,8 +68,7 @@ describe('ResetUserPasswordDialog', () => {
   it('warns that existing sessions end before anything is sent', () => {
     const wrapper = mountDialog()
 
-    expect(wrapper.text()).toContain('can no longer be')
-    expect(wrapper.text()).toContain('renewed')
+    expect(wrapper.text()).toContain('every existing session ends')
     expect(mutate).not.toHaveBeenCalled()
   })
 
