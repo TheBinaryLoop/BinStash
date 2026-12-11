@@ -66,6 +66,12 @@ store without its rows is opaque; rows without their store are dangling referenc
 Wanted: a documented procedure, a point-in-time-consistency approach, a rehearsed restore, and
 stated RPO/RTO. Until a restore has actually been performed, assume it does not work.
 
+**Status:** an offline procedure (stop → `pg_dump` → copy every store → start) with scripts in
+`tooling/backup/` is documented in [backup-and-restore.md](backup-and-restore.md), including
+why a live copy is not safe with the current code. It was rehearsed end to end on the dev harness
+(byte-identical downloads after a full destroy and restore). Still open: a rehearsal on the
+pilot's Linux/systemd host, and a lower-downtime (snapshot-based) variant for large stores.
+
 ### Deployment artifacts
 
 Today there is one `Dockerfile` with no `HEALTHCHECK`, no labels, no SBOM, no signing, and no
