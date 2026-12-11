@@ -53,7 +53,8 @@ public class BinStashApiClient
     private readonly IConsole? _console;
 
     private static bool IsTransientServerError(HttpResponseMessage msg)
-        => (int)msg.StatusCode >= 500 || msg.StatusCode == HttpStatusCode.RequestTimeout;
+        // 501 is an answer, not an outage: asking again cannot change it.
+        => ((int)msg.StatusCode >= 500 && msg.StatusCode != HttpStatusCode.NotImplemented) || msg.StatusCode == HttpStatusCode.RequestTimeout;
 
     internal static bool IsDeliberateServerError(HttpResponseMessage msg)
         => msg.StatusCode == HttpStatusCode.InternalServerError

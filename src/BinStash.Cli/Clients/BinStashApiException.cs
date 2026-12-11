@@ -139,6 +139,12 @@ public sealed class BinStashApiException : HttpRequestException
         else
             sb.Append('.');
 
+        // A refusal is final: say what it means and what to change, so nobody waits for a retry.
+        if (response.StatusCode == HttpStatusCode.Forbidden)
+            sb.Append(" The credentials were accepted but are not allowed to do this. " +
+                      "For a service-account API key, check its scopes (e.g. tenant:member to read, tenant:admin to create repositories); " +
+                      "for an account, ask a tenant or instance administrator for the role.");
+
         return sb.ToString();
     }
 

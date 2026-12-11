@@ -18,6 +18,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using BinStash.Cli.Clients;
 
 namespace BinStash.Cli.Auth;
 
@@ -27,7 +28,9 @@ public class AuthService(HttpClient http)
     {
         var now = DateTimeOffset.UtcNow;
         var response = await http.PostAsJsonAsync("auth/login", new LoginRequest(email, password), SourceGenerationContext.Default.LoginRequest);
-        response.EnsureSuccessStatusCode();
+        // The server's reason (wrong credentials, locked out, password login disabled), not a bare status.
+        if (!response.IsSuccessStatusCode)
+            throw await BinStashApiException.FromResponseAsync(response);
 
         var tokenResponse = await response.Content.ReadAsStringAsync();
         var token = JsonSerializer.Deserialize(tokenResponse, SourceGenerationContext.Default.TokenResponse);

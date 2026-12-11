@@ -52,6 +52,9 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
     /// <summary>Every request's path and <c>Authorization</c> header, in order.</summary>
     public ConcurrentQueue<(string Path, string? Authorization)> AuthorizedRequests { get; } = new();
 
+    /// <summary>Every request's path and body (only the first 64 KiB are kept), in order.</summary>
+    public ConcurrentQueue<(string Path, string Body)> RequestBodies { get; } = new();
+
     /// <summary>
     /// When set, every request outside <c>/api/auth/</c> must carry <c>Bearer</c> with this token,
     /// or it is answered <c>401</c> — as the real server answers a token whose session has ended.
@@ -88,8 +91,19 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
             AuthorizedRequests.Enqueue((path, authorization));
 
             // Read the whole body, so a streamed upload is consumed as by a real server.
-            try { await context.Request.InputStream.CopyToAsync(Stream.Null).ConfigureAwait(false); }
+            var body = new MemoryStream();
+            try
+            {
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await context.Request.InputStream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+                {
+                    if (body.Length < 64 * 1024)
+                        body.Write(buffer, 0, Math.Min(read, (int)(64 * 1024 - body.Length)));
+                }
+            }
             catch (Exception ex) when (ex is HttpListenerException or IOException) { }
+            RequestBodies.Enqueue((path, Encoding.UTF8.GetString(body.ToArray())));
 
             var response =
                 AcceptedBearer is { } accepted

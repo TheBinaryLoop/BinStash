@@ -475,6 +475,9 @@ public static class Program
         app.UseStatusCodePages();
         app.UseMiddleware<RequestMetricsMiddleware>();
         app.UseMiddleware<ReleaseIntegrityErrorMiddleware>();
+        // REST endpoints that delegate to the GraphQL services (CliApiEndpoints) answer their
+        // refusals as 403/404/400 problem+json rather than a body-less 500.
+        app.UseMiddleware<GraphQLErrorProblemMiddleware>();
 
         // Before the setup gate, which queries the database on every request until an instance is
         // initialized, and before authentication, so a credential-stuffing run is turned away

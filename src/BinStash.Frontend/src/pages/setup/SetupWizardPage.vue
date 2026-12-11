@@ -50,9 +50,12 @@ const STEPS: Array<{ key: SetupStep; label: string }> = [
 const visibleSteps = computed(() =>
   STEPS.filter((entry) => entry.key !== 'DefaultTenant' || !isMulti.value),
 )
+/** A missing workspace administrator (single-tenant mode) is collected by the admin form too. */
+const formStep = computed<SetupStep>(() => (step.value === 'TenantAdmin' ? 'InstanceAdmin' : step.value))
+
 const currentIndex = computed(() =>
   Math.max(
-    visibleSteps.value.findIndex((entry) => entry.key === step.value),
+    visibleSteps.value.findIndex((entry) => entry.key === formStep.value),
     0,
   ),
 )
@@ -183,6 +186,15 @@ async function finish() {
   if (!error.value) {
     markSetupComplete()
     await router.push({ name: 'sign-in' })
+    return
+  }
+
+  // A refused finish sends the wizard back to the step that is missing (the server moves it, e.g.
+  // to the administrator form), so re-read where it stands; the refusal stays on screen.
+  try {
+    await refresh()
+  } catch {
+    // The refusal already shown is the message that matters.
   }
 }
 </script>
@@ -475,7 +487,7 @@ async function finish() {
           </Button>
         </template>
 
-        <template v-else-if="step === 'InstanceAdmin'">
+        <template v-else-if="formStep === 'InstanceAdmin'">
           <div class="space-y-1.5">
             <h2 class="text-base font-semibold">Administrator account</h2>
             <p class="text-muted-foreground text-sm">

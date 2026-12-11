@@ -21,6 +21,22 @@ namespace BinStash.Cli.Auth;
 internal static class BrowserLauncher
 {
     /// <summary>
+    /// Whether this session can plausibly show a browser at all. A Windows service or a Linux shell
+    /// without a display has none; there, waiting for a sign-in that cannot happen only wastes the
+    /// timeout. Best effort: true does not promise that opening one will work.
+    /// </summary>
+    public static bool IsAvailable()
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return Environment.UserInteractive;
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            return true;
+
+        return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DISPLAY"))
+               || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"))
+               || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("BROWSER"));
+    }
+    /// <summary>
     /// Best effort. The URL is always printed as well, so a failure here only costs a copy-paste.
     /// Only ever called with an http(s) URL the CLI built itself.
     /// </summary>
