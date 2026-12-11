@@ -293,8 +293,9 @@ public sealed class ChunkStoreVerifyJobData
 
 /// <summary>
 /// Typed progress payload for a <see cref="BackgroundJobTypes.ChunkStoreVerify"/> job: a read-only
-/// scan of every pack entry (phase <c>Packs</c>) followed by a walk of every release variant on the
-/// store to find the releases the bad objects belong to (phase <c>Releases</c>).
+/// scan of every pack entry (phase <c>Packs</c>), a walk of every release variant on the store to find
+/// the releases the bad objects belong to (phase <c>Releases</c>), then removal of the catalogue rows of
+/// the objects a re-read proves missing or damaged (phase <c>Catalogue</c>).
 /// </summary>
 public sealed class ChunkStoreVerifyProgressData
 {
@@ -324,4 +325,10 @@ public sealed class ChunkStoreVerifyProgressData
 
     /// <summary>Chunks referenced by a release that the index does not resolve at all.</summary>
     public int MissingChunks { get; set; }
+
+    /// <summary>
+    /// Catalogue rows (chunks and file definitions) removed for objects a re-read proved missing or
+    /// damaged, so the next publish of the same content uploads them again and repairs the store.
+    /// </summary>
+    public int CatalogueRowsRemoved { get; set; }
 }

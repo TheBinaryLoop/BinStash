@@ -122,6 +122,7 @@ public static class Program
         builder.Services.Configure<BillingSettings>(builder.Configuration.GetSection(BillingSettings.SectionName));
         builder.Services.Configure<TrafficSettings>(builder.Configuration.GetSection(TrafficSettings.SectionName));
         builder.Services.Configure<ChunkStoreStatsSettings>(builder.Configuration.GetSection(ChunkStoreStatsSettings.SectionName));
+        builder.Services.Configure<ChunkStoreVerifySettings>(builder.Configuration.GetSection(ChunkStoreVerifySettings.SectionName));
 
         var requestLimits = builder.Configuration.GetSection(RequestLimitSettings.SectionName).Get<RequestLimitSettings>() ?? new RequestLimitSettings();
 
@@ -352,7 +353,7 @@ public static class Program
         builder.Services.AddScoped<IChunkStoreRebuildService, ChunkStoreRebuildService>();
         builder.Services.AddHostedService<ChunkStoreRebuildBackgroundService>();
 
-        // Chunk-store verify pipeline (read-only integrity scan): VerifyJobChannel → ChunkStoreVerifyBackgroundService → ChunkStoreVerifyService
+        // Chunk-store verify pipeline (integrity scan; removes catalogue rows of damaged objects): VerifyJobChannel → ChunkStoreVerifyBackgroundService → ChunkStoreVerifyService
         builder.Services.AddSingleton<VerifyJobChannel>();
         builder.Services.AddScoped<ChunkStoreVerifyService>();
         builder.Services.AddHostedService<ChunkStoreVerifyBackgroundService>();

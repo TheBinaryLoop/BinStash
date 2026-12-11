@@ -41,7 +41,7 @@ namespace BinStash.Server.Services.Ingest;
 /// finalize reads them all anyway), chunks only ever go through the index
 /// (<see cref="IChunkStoreService.FindChunksNotStoredAsync"/> — no chunk bytes are read). Damage
 /// inside a chunk entry is not visible this way; it is found when the chunk is read (download,
-/// definition validation, the verify job), and the read path removes the row then, which makes
+/// definition validation) or by the verify job, both of which remove the row then, which makes
 /// the next publish re-upload it through the checks below.
 /// </para>
 /// </remarks>

@@ -31,6 +31,15 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
         _objectStore = ObjectStoreManager.GetOrCreateChunkStorage(basePath);
     }
 
+    /// <summary>
+    /// Wraps a store the caller opened and owns, bypassing the process-wide
+    /// <see cref="ObjectStoreManager"/> (which never releases a store). For tests.
+    /// </summary>
+    internal LocalFolderChunkStoreStorage(ObjectStore objectStore)
+    {
+        _objectStore = objectStore;
+    }
+
     public Task<ChunkStorePhysicalStats> GetPhysicalStatsAsync()
     {
         return _objectStore.GetPhysicalStatsAsync();
@@ -62,6 +71,9 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
 
     /// <inheritdoc/>
     public Task<bool> ContainsChunkAsync(string hashHex) => _objectStore.ContainsChunkAsync(hashHex);
+
+    /// <inheritdoc />
+    public string? WhyBucketUnavailable(string bucket) => _objectStore.WhyBucketUnavailable(bucket);
 
     /// <inheritdoc/>
     public Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)

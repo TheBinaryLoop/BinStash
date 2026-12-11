@@ -121,6 +121,7 @@ fragment BackgroundJobSummary on BackgroundJobGql {
     checkedReleases
     affectedReleases
     missingChunks
+    catalogueRowsRemoved
   }
 }
 

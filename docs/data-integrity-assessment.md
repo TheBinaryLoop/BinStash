@@ -57,9 +57,9 @@ Commit subjects are from `feature/pilot-readiness`:
 | F10 | Fixed | `d82262f`, `b5e2d25` | BLAKE3 is checked for every chunk read, file definition read and reassembled file. A failed download aborts instead of completing the archive. The CLI verifies archives and installed files. Diff downloads carry hashes too. |
 | F11 | Fixed (detection) | `2205635` | Every `.rdef` read is re-hashed against its content address, with no format change. A damaged definition is refused (500 naming the release). |
 | F12 | Fixed | `d82262f`, `b5e2d25`, this change | All upload paths verify chunk hashes. New file definitions are reassembled and hash-checked before anything is stored, and request hashes are parsed strictly. This change: a stored definition that is intact but proven wrong is replaced by the validated upload instead of blocking that file forever. |
-| F13 | Fixed | `b5e2d25`, this change | `b5e2d25` triaged lost chunks of **new** definitions. This change adds three checks. `files/missing` reads each catalogued definition and checks its chunks for a catalogue row and an index entry. `chunks/missing` index-checks catalogued chunks. Finalize index-checks every chunk of the release. All three use the index, not pack reads, and objects found lost lose their rows. A download that finds a damaged object removes its row, so the next publish of an **unchanged** file re-uploads it. **Limitation:** damage *inside* an entry is only seen when the entry is read (download, definition validation, verify job). The verify job reports but does not remove rows. |
+| F13 | Fixed | `b5e2d25`, this change | `b5e2d25` triaged lost chunks of **new** definitions. This change adds three checks. `files/missing` reads each catalogued definition and checks its chunks for a catalogue row and an index entry. `chunks/missing` index-checks catalogued chunks. Finalize index-checks every chunk of the release. All three use the index, not pack reads, and objects found lost lose their rows. A download that finds a damaged object removes its row, so the next publish of an **unchanged** file re-uploads it. **Limitation:** damage *inside* an entry is only seen when the entry is read (download, definition validation, verify job). Since B4 (below) the verify job removes the rows of the objects it proves damaged too, so a republish after a verify repairs them. |
 | F14 | Fixed | `edc5d3c`, this change | Rebuild survives bad entries (`edc5d3c`). This change: a write of an object whose indexed entry is unusable stores a fresh copy and repoints the index. Unusable covers a pack that is gone or short, a corrupt entry, or another object's bytes. An intact entry is never replaced. |
-| F15 | Fixed | `edc5d3c` | Read-only `verifyChunkStore` job. It checks every pack entry's checksum and BLAKE3, and every index entry against its pack. It names the releases affected by each bad object. Degraded buckets show in the health probe. |
+| F15 | Fixed | `edc5d3c` | Read-only `verifyChunkStore` job. It checks every pack entry's checksum and BLAKE3, and every index entry against its pack. It names the releases affected by each bad object. Degraded buckets show in the health probe. Since B4 it also removes the catalogue rows of objects a re-read proves missing or damaged (the pack store itself is still never modified), and damaged ranges no index entry references are warnings, not failures. |
 | F16 | Fixed | `2205635`, `b5e2d25` | `<store>/.binstash.lock` is held exclusively per process; a second server refuses to start. `backup.ps1` and `BinStash.StoreMigration` take the same lock. |
 | F17 | Fixed | `0e16221`, this change | Pack rewrite: no re-entrant lock, atomic replace, a validating copy that leaves a damaged pack untouched. GC compaction (`CompactPacksAsync`) had the same `ignoreChecks: true` laundering; this change fixes it the same way. |
 | F18 | Partly fixed | `2205635`, `0e16221` | Every rename and truncation goes through `DurableFile`, with a directory fsync on Linux: `.rdef`, log rewrite and truncation, segments, blooms, markers, pack rewrite. **Remaining:** creating a new pack file does not fsync its directory, so on Linux a power loss can lose a freshly created pack. That loss is now detected and repaired by republishing (F13), but it is not prevented. |
@@ -135,6 +135,64 @@ is not, the finalize pass, which repeats the index check, is the obvious thing t
   It is never copied.
 - A valid entry that cannot be keyed (pre-LSM) also leaves its pack untouched.
 
+**Verify job removes catalogue rows (B4, follow-up).** A live end-to-end run found a gap: after the
+verify job reported `CorruptObject chunks/79d … checksum mismatch` (3 releases affected),
+republishing the same content uploaded 0 chunks and the install still failed. The publish-time
+checks are index-only and cannot see damage inside an entry, and the verify job removed no rows.
+Only a failed download, which removed the row, let the next publish repair it.
+`ChunkStoreVerifyService` now has a third phase, `Catalogue`:
+- Every bad object the scan reports (`CorruptObject`, `MissingObject`, `MisdirectedObject`,
+  and chunks a release needs that are not in the index) is read once more through the normal read
+  path. Its row is removed (`CatalogueRows.ForgetChunksAsync` / `ForgetFileDefinitionsAsync`)
+  only when that read fails with definitive damage (`StoredContentCheck.IsDamage`), the rule a
+  failed download uses.
+- The row stays when the read succeeds (repaired since the scan), fails with an I/O error, a
+  sharing violation or `IncompleteIndexException`, or reports "not in the index" in a bucket whose
+  index is degraded or was unreadable during the scan. The job result says so per object
+  ("catalogue row kept for …; verify again").
+- **Storage that went away is not data loss.** After the confirming read, and before any row is
+  removed, `IChunkStoreStorage.WhyBucketUnavailable` checks the store root, the `Chunks`/`FileDefs`
+  directory and the bucket directory exist and that the bucket directory is not empty (its index
+  lives there). If not — an unmounted NAS, a missing store root, a directory that vanished mid-run
+  — the row stays and the result says "N damaged-looking object(s) kept their catalogue rows
+  because the storage around them is not available (…). Check the storage". A pack missing while
+  its siblings and index are present is an individual loss and does cost the row.
+- **Removal limit.** A run that would remove more rows than `ChunkStoreVerify:MaxCatalogueRowsRemovedPerRun`
+  (default 1 000; 0 disables removal), or, above `FractionLimitAppliesAbove` (default 50) objects,
+  more than `MaxCatalogueRowsRemovedFraction` (default 1 %) of the verified pack entries, removes
+  none and fails with "Refusing to remove N catalogue row(s) in one run … Check the storage and run
+  verify again". That much damage at once is far more likely to be a storage problem than rot.
+- The removal is logged as `INTEGRITY FAILURE in chunk store … removed … catalogue row(s)`. The
+  job result starts with what to do: how many rows were removed, that each affected release listed
+  below must be republished with the same content, and that verify should then run again. The
+  count is also in `verifyProgress.catalogueRowsRemoved`.
+- A damaged range no index entry references (`DamagedRange … not referenced by the index`,
+  typically the copy a repair superseded) costs no row and is now a `Warning` on a `Completed`
+  job. The E2E saw `Failed` after a successful repair with 0 bad objects. This is sound because
+  every release is walked: a lost object a release needs is not in the index, so the walk reports it
+  missing and the release affected, which still fails the job. On a backend without the release
+  walk the range stays a failure. `PendingTailRepair` stays a warning; degraded or unreadable
+  buckets and unkeyable entries still fail the job.
+
+Interplay with GC (verified in code; verify, GC and rebuild are mutually exclusive per store
+through `ChunkStoreJobGate`):
+- Mark walks the release definitions and file definitions in the store. It never consults rows,
+  so a row-less chunk a release references is still marked and never swept.
+- Sweep candidates come from enumerating the store below the watermark, not from rows. Rows only
+  supply a tombstone's recorded lengths; an unreferenced damaged object without a row gets a
+  zero-length tombstone (an orphan), which resurrection never turns back into a row. Reclaim then handles it like any other
+  tombstoned object after the retention window (compaction never copies a damaged entry, and may
+  defer the pack; see GC compaction above). Not exercised by a test.
+- Reclaim's "live row" check only protects tombstoned objects; a referenced object is never
+  tombstoned, so losing its row exposes it to nothing.
+- A damaged file definition a release references makes the mark phase abort, with or without its
+  row, until a republish repairs it (unchanged).
+- Caveat: `GcQuarantineService.ResurrectAsync` restores the row of a quarantined object from its
+  tombstone (`LogicalLength > 0`) without reading it. A damaged object that was quarantined and is
+  then resurrected gets its row back until the next verify or failed download removes it again.
+- Caveat: damage under a live index entry keeps its pack out of GC compaction (see above) until a
+  republish moves the object to a fresh copy.
+
 **Catalogue-row conflicts (gRPC and REST).** Rows are inserted with `INSERT … ON CONFLICT DO
 NOTHING` in the same transaction as the session counters and the GC-quarantine lifts
 (`CatalogueRows`). A row another session inserted first no longer throws away the call's other
@@ -149,6 +207,9 @@ rows. Verified against PostgreSQL 17: `CatalogueRowConflictTests.Postgres_*`.
 - **A lost pack leaves the bucket degraded until a rebuild.** The log replay stops at the record
   whose pack is gone. The re-upload repairs the object, but purge and compaction stay refused for
   that bucket until a rebuild.
+- **A verify job with only `DamagedRange` warnings is clean.** After a repair, the superseded
+  damaged copy stays in its pack until GC compaction rewrites that pack (if GC is ever enabled). It
+  is reported as a warning on every verify and needs no action.
 - **A removed catalogue row means a publish re-uploads the object.** Until then the diff download
   of an affected release is refused, and the billing footprint snapshot is skipped ("reachable
   chunks have no catalogue row").
@@ -251,8 +312,11 @@ The package bump (F27) is `8d328c9`. Recommended before the pilot, though not bl
   - run the verify job before the first run;
   - treat F07–F09 as live risks.
 - **Run the verify job** (instance admin, chunk-store page) weekly, and after every unclean
-  shutdown or power event. Any finding is an incident: stop ingest, back up, then republish the
-  affected content. The job names the affected releases.
+  shutdown or power event. A `Failed` job is an incident: stop ingest, back up, then republish the
+  affected releases with the same content and run verify again. The job names the affected releases
+  and has already removed the catalogue rows of the damaged objects, so the republish uploads exactly
+  those and the store repairs itself. A download of an affected release does the same row removal.
+  `DamagedRange` warnings on a `Completed` job need no action.
 - **Weekly comparison:** install a sample of releases, including the newest, with
   `binstash release install`. It verifies every file against its hash and exits non-zero on any
   failure: 3 on a content mismatch, and an aborted transfer is non-zero too.
@@ -275,7 +339,7 @@ The package bump (F27) is `8d328c9`. Recommended before the pilot, though not bl
 | #11 | F09 race | Open; its end state now self-heals |
 | #13 | F21 | Open |
 | #15 | F05, F18 | Checksums for segments, blooms and log records: open. Directory fsync: done except for new packs. |
-| #17 | F13 reconcile | Partly done. Lost objects found on read or at publish lose their rows; the verify job names affected releases. A job that walks **all** rows against the store, and a "verify findings → drop rows" action, are still open. |
+| #17 | F13 reconcile | Partly done. Lost objects found on read, at publish or by the verify job lose their rows; the verify job names affected releases (the "verify findings → drop rows" step is done, B4). A job that walks **all** rows against the store (rows without bytes no release references) is still open. |
 | #18 | F20, F23 | Migration gate and StoreMigration in CI: open |
 | #19 | regression harness | Crash-consistency harness: open |
 

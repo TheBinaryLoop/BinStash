@@ -264,6 +264,50 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <inheritdoc cref="WhyBucketUnavailable(string, string)"/>
+    public string? WhyBucketUnavailable(string bucket) => WhyBucketUnavailable(_basePath, bucket);
+
+    /// <summary>
+    /// Why the directory holding <paramref name="bucket"/> (<c>chunks/abc</c> or <c>fileDefs/abc</c>)
+    /// cannot be trusted right now, or <see langword="null"/> when it can: the store root, the
+    /// category directory and the bucket directory must exist, and the bucket directory must not be
+    /// empty (its index lives there next to the packs).
+    /// </summary>
+    /// <remarks>
+    /// A read that fails because a pack is missing proves the object lost only while the storage
+    /// around it is present. When the directory itself is gone or emptied — an unmounted volume, a
+    /// wrong or swapped path, a share that dropped mid-run — every object in it fails the same way,
+    /// and acting on that as data loss would strip the catalogue of a whole store.
+    /// </remarks>
+    internal static string? WhyBucketUnavailable(string basePath, string bucket)
+    {
+        var slash = bucket.IndexOf('/');
+        var prefix = slash < 0 ? "" : bucket[(slash + 1)..];
+        var category = slash < 0 ? null : bucket[..slash] switch
+        {
+            "chunks" => "Chunks",
+            "fileDefs" => "FileDefs",
+            _ => null
+        };
+
+        if (category is null || prefix.Length < 2)
+            return $"'{bucket}' is not a bucket of this store";
+        if (!Directory.Exists(basePath))
+            return $"the store root '{basePath}' does not exist";
+
+        var categoryPath = Path.Combine(basePath, category);
+        if (!Directory.Exists(categoryPath))
+            return $"the store directory '{categoryPath}' does not exist";
+
+        var bucketPath = Path.Combine(categoryPath, prefix[..2]);
+        if (!Directory.Exists(bucketPath))
+            return $"the bucket directory '{bucketPath}' does not exist";
+        if (!Directory.EnumerateFileSystemEntries(bucketPath).Any())
+            return $"the bucket directory '{bucketPath}' is empty";
+
+        return null;
+    }
+
     /// <summary>Whether the chunk index resolves <paramref name="hashHex"/>; reads no pack bytes.</summary>
     public async Task<bool> ContainsChunkAsync(string hashHex)
     {

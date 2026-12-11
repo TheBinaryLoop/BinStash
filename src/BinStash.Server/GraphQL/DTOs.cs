@@ -336,14 +336,14 @@ public sealed class BackgroundJobGql
     /// <summary>Progress data for <c>ChunkStoreGc</c> jobs.</summary>
     public GcJobProgressGql? GcProgress { get; init; }
 
-    /// <summary>Progress data for <c>ChunkStoreVerify</c> jobs. The findings themselves are in <see cref="ErrorDetails"/>.</summary>
+    /// <summary>Progress data for <c>ChunkStoreVerify</c> jobs. The findings, affected releases and what to do are in <see cref="ErrorDetails"/>.</summary>
     public VerifyJobProgressGql? VerifyProgress { get; init; }
 }
 
-/// <summary>Progress of a read-only chunk-store verification (see <c>ChunkStoreVerifyProgressData</c>).</summary>
+/// <summary>Progress of a chunk-store verification (see <c>ChunkStoreVerifyProgressData</c>). The store is never modified; catalogue rows of damaged objects are removed.</summary>
 public sealed class VerifyJobProgressGql
 {
-    /// <summary><c>Pending</c>, <c>Packs</c> (scanning every pack entry), <c>Releases</c> (mapping bad objects to releases) or <c>Completed</c>.</summary>
+    /// <summary><c>Pending</c>, <c>Packs</c> (scanning every pack entry), <c>Releases</c> (mapping bad objects to releases), <c>Catalogue</c> (removing the rows of damaged objects) or <c>Completed</c>.</summary>
     public required string Phase { get; init; }
     public int TotalBuckets { get; init; }
     public int ProcessedBuckets { get; init; }
@@ -356,6 +356,9 @@ public sealed class VerifyJobProgressGql
     public int CheckedReleases { get; init; }
     public int AffectedReleases { get; init; }
     public int MissingChunks { get; init; }
+
+    /// <summary>Catalogue rows removed for objects proven missing or damaged; republishing the affected releases repairs them.</summary>
+    public int CatalogueRowsRemoved { get; init; }
 }
 
 public sealed class SendTestEmailResultGql

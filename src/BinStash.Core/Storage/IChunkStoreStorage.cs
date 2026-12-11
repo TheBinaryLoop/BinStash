@@ -98,6 +98,14 @@ public interface IChunkStoreStorage
     Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
         => throw new NotSupportedException("This chunk-store backend does not support verification.");
 
+    /// <summary>
+    /// Why the storage holding <paramref name="bucket"/> (<c>chunks/abc</c> or <c>fileDefs/abc</c>)
+    /// cannot be trusted right now — for a folder store: the root, category or bucket directory is
+    /// missing or empty — or <see langword="null"/> when it can. A read failure inside unavailable
+    /// storage says nothing about whether the object is lost.
+    /// </summary>
+    string? WhyBucketUnavailable(string bucket) => null;
+
     /// <summary>Whether the index resolves <paramref name="hashHex"/> (no bytes are read).</summary>
     Task<bool> ContainsChunkAsync(string hashHex)
         => throw new NotSupportedException("This chunk-store backend does not support index lookups.");

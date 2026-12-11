@@ -238,7 +238,8 @@ public sealed class ChunkStoreMutationService
     }
 
     /// <summary>
-    /// Queues a read-only integrity verification of a chunk store (see <c>ChunkStoreVerifyService</c>).
+    /// Queues an integrity verification of a chunk store (see <c>ChunkStoreVerifyService</c>). The store is not
+    /// modified; the catalogue rows of objects proven missing or damaged are removed so a republish repairs them.
     /// Refused while any other maintenance job runs on the store (see <see cref="ChunkStoreJobGate"/>).
     /// </summary>
     public async Task<BackgroundJobGql> VerifyChunkStoreAsync(Guid chunkStoreId, CancellationToken ct)

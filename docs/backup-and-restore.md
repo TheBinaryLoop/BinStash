@@ -261,7 +261,28 @@ Do these in order. Stop at the first failure.
    Get-FileHash -Algorithm SHA256 <extracted files>          # compare with the originals
    ```
    This is the only check that proves the bytes, and not just the metadata, came back.
-6. Optional: run a **Rebuild** job on the store (admin UI / `rebuildChunkStore`). It regenerates
+6. Run the **Verify** job on the store (admin UI, chunk-store page / `verifyChunkStore`). It reads
+   every pack entry, checks the index against the packs and walks every release.
+   - `Completed` with no details, or only `Warning` entries (`DamagedRange … not referenced by the
+     index`, `PendingTailRepair`): the store is consistent. Those ranges hold nothing any release needs.
+   - `Failed`: the first entries of the job details say what to do. The job has already removed the
+     catalogue rows of the objects it proved missing or damaged (`catalogueRowsRemoved`; the server log
+     shows `INTEGRITY FAILURE … removed … catalogue row(s)`) and lists every affected release.
+     **Republish each affected release with the same content** (any new version number), from CI or the
+     original artifacts. The publish uploads exactly the damaged objects, and the store appends fresh
+     copies and repoints its index. Then run Verify again; it should complete. A download of an
+     affected release also removes the row of the object it fails on, but does not repair anything.
+   - `catalogue row kept for …` means a confirming read failed without proving damage (a locked file,
+     an I/O error, or a degraded bucket). Fix the cause (for a degraded bucket, run a Rebuild) and run
+     Verify again.
+   - `… kept their catalogue rows because the storage around them is not available` or `Refusing to
+     remove N catalogue row(s) in one run` means the job suspects the storage, not the data (a missing
+     store root or directory, or more damage than `ChunkStoreVerify:MaxCatalogueRowsRemovedPerRun`
+     allows). Nothing was removed. Check that the volume is mounted and the store path is right, then
+     run Verify again. Only raise the limit if the damage is confirmed to be real.
+   - If the restored store has damage the source store did not, the restore itself is suspect: check
+     that the restore script's hash verification (section 4, step 3) passed before republishing anything.
+7. Optional: run a **Rebuild** job on the store (admin UI / `rebuildChunkStore`). It regenerates
    every bucket index from the packs and reports any bucket it cannot read.
 
 **Rehearse a restore at least once before relying on the backups, and then regularly** (for

@@ -411,7 +411,14 @@ async function confirmCollect({ dryRun, skipReclaim }: { dryRun: boolean; skipRe
 
               <JobProgress :job="job" />
 
-              <p v-if="job.errorDetails" class="text-destructive font-mono text-xs">
+              <!-- A job that completed can still carry details: warnings (a verify's unreferenced
+                   damaged ranges, a GC run that could not rewrite a pack). Those are not failures and
+                   must not read as one. -->
+              <p
+                v-if="job.errorDetails"
+                class="font-mono text-xs"
+                :class="job.status === 'Completed' ? 'text-warning' : 'text-destructive'"
+              >
                 {{ job.errorDetails }}
               </p>
             </li>
@@ -448,8 +455,10 @@ async function confirmCollect({ dryRun, skipReclaim }: { dryRun: boolean; skipRe
     >
       <p class="text-muted-foreground text-sm">
         Reads every pack entry, checks its checksum and content hash, checks the index against the
-        packs, and lists the releases that reference a damaged or missing object. Read-only: nothing
-        is repaired or changed. Findings appear in the job's error details.
+        packs, and lists the releases that reference a damaged or missing object. Stored data is not
+        changed; the catalogue entry of each object proven damaged or missing is removed, so
+        republishing the affected releases uploads it again and repairs the store. Findings and
+        affected releases appear in the job's details.
       </p>
     </ConfirmDialog>
 

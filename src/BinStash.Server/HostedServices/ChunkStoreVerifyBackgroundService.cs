@@ -29,8 +29,8 @@ public sealed class VerifyJobChannel
 
 /// <summary>
 /// Drains <see cref="VerifyJobChannel"/> and runs verify jobs one at a time. Jobs left Pending
-/// or Running by a previous process are re-queued on startup; a verify is read-only, so
-/// re-running one from the start is always safe.
+/// or Running by a previous process are re-queued on startup; a verify never modifies the store and only removes catalogue rows of
+/// objects a re-read proves damaged (idempotent), so re-running one from the start is always safe.
 /// </summary>
 public sealed class ChunkStoreVerifyBackgroundService : BackgroundService
 {

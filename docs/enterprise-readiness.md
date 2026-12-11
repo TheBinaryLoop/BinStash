@@ -73,8 +73,9 @@ why a live copy is not safe with the current code. It was rehearsed end to end o
 pilot's Linux/systemd host, and a lower-downtime (snapshot-based) variant for large stores.
 `backup.ps1` takes the same exclusive store lock the server holds (`.binstash.lock`), so it
 refuses to copy a store a running server has open, and no server can open the store mid-copy.
-After a restore, run the read-only *Verify* chunk-store job: it checks every pack entry and
-index entry and names the releases affected by any damage (data-integrity assessment F15, F16).
+After a restore, run the *Verify* chunk-store job: it checks every pack entry and index entry,
+names the releases affected by any damage, and removes the catalogue rows of the damaged objects so
+that republishing those releases repairs the store (data-integrity assessment F15, F16, B4).
 
 ### Deployment artifacts
 

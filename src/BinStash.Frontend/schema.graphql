@@ -1025,6 +1025,7 @@ type VerifyJobProgressGql {
   checkedReleases: Int!
   affectedReleases: Int!
   missingChunks: Int!
+  catalogueRowsRemoved: Int!
 }
 
 input AddUserToTenantInput {
@@ -1541,6 +1542,7 @@ input VerifyJobProgressGqlSortInput {
   checkedReleases: SortEnumType @cost(weight: "10")
   affectedReleases: SortEnumType @cost(weight: "10")
   missingChunks: SortEnumType @cost(weight: "10")
+  catalogueRowsRemoved: SortEnumType @cost(weight: "10")
 }
 
 "Defines when a policy shall be executed."
