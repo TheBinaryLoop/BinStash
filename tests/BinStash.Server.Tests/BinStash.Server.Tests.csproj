@@ -23,4 +23,12 @@
     <ProjectReference Include="..\..\src\BinStash.Server\BinStash.Server.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- A release definition exactly as an older server stored it (format v2, named by its
+         BLAKE3): the store must keep reading it (Storage/ReleaseDefinitionIntegrityTests). These
+         are the original bytes of the serializer-test fixture of the same name as first committed
+         (b274401); that fixture was later re-encoded in place, so its name is no longer its hash. -->
+    <None Include="TestData\StoredByOlderServer\*.rdef" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

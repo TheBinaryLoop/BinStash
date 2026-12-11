@@ -18,6 +18,7 @@ using BinStash.Core.Entities;
 using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
+using BinStash.Server.HostedServices;
 using BinStash.Server.Services.ChunkStores;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
@@ -249,7 +250,7 @@ public static class SetupEndpoints
         return Results.Ok(types);
     }
     
-    private static async Task<IResult> EnsureChunkStoreAsync(EnsureChunkStoreRequest req, BinStashDbContext db, IChunkStoreService chunkStoreService)
+    private static async Task<IResult> EnsureChunkStoreAsync(EnsureChunkStoreRequest req, BinStashDbContext db, IChunkStoreService chunkStoreService, IChunkStoreStorageFactory storageFactory)
     {
         var state = await db.SetupStates.SingleAsync(x => x.Id == 1);
         if (state.IsInitialized) 
@@ -282,6 +283,9 @@ public static class SetupEndpoints
                 _ => throw new ArgumentOutOfRangeException(nameof(req.Type), req.Type, "Unsupported chunk store type.")
             };
             var store = new ChunkStore(req.Name, req.Type, backendSettings);
+            if (!ChunkStoreLockBootstrapper.TryOpenNewStore(storageFactory, store, out var lockError))
+                return Results.Conflict(lockError);
+
             db.ChunkStores.Add(store);
             await db.SaveChangesAsync();
             existing = store;

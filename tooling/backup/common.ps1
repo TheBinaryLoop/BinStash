@@ -75,15 +75,46 @@ function Start-BinStashService {
     }
 }
 
+# The server's per-store lock file and its informational holder file (StoreLock.cs). They carry
+# no data: a backup never copies them, and the restored store gets fresh ones on first start.
+$StoreLockFiles = @('.binstash.lock', '.binstash.lock.owner')
+
+function Lock-ChunkStore {
+    <#
+        Takes the store's exclusive lock, exactly as the server does, and returns the open handle.
+        Fails if a server (or anything else that uses the lock) still holds the store, which
+        turns "I thought it was stopped" into an error instead of an inconsistent backup. Holding
+        it for the copy also keeps a server from starting on the store mid-copy. Close the
+        returned handle with Unlock-ChunkStore. Never deletes the lock file.
+    #>
+    param([Parameter(Mandatory)][string]$Root)
+    $path = Join-Path $Root $StoreLockFiles[0]
+    try {
+        # FileShare.None: a share-mode lock on Windows, flock(LOCK_EX|LOCK_NB) on Linux/macOS.
+        return [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    }
+    catch {
+        $owner = Join-Path $Root $StoreLockFiles[1]
+        $holder = if (Test-Path -LiteralPath $owner) { (Get-Content -LiteralPath $owner -Raw -ErrorAction SilentlyContinue) } else { $null }
+        throw "Chunk store '$Root' is locked by a running process$(if ($holder) { " ($($holder.Trim()))" }). Stop the BinStash server first. ($($_.Exception.Message))"
+    }
+}
+
+function Unlock-ChunkStore {
+    param($Handle)
+    if ($Handle) { $Handle.Dispose() }
+}
+
 function Get-TreeManifest {
     <# SHA-256 + size of every file under $Root, keyed by '/'-separated relative path. #>
-    param([string]$Root, [string[]]$ExcludeTopLevel = @())
+    param([string]$Root, [string[]]$ExcludeTopLevel = @(), [string[]]$ExcludeTopLevelFiles = @())
     $result = [ordered]@{}
     if (-not (Test-Path -LiteralPath $Root)) { return $result }
     $rootFull = (Resolve-Path -LiteralPath $Root).ProviderPath
     Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
         $rel = [IO.Path]::GetRelativePath($rootFull, $_.FullName).Replace('\', '/')
         if ($ExcludeTopLevel | Where-Object { $rel.StartsWith("$_/", [StringComparison]::OrdinalIgnoreCase) }) { return }
+        if ($ExcludeTopLevelFiles | Where-Object { $rel -eq $_ }) { return }
         $result[$rel] = [ordered]@{ size = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
     }
     return $result

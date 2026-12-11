@@ -18,6 +18,7 @@ using System.Threading.Channels;
 using BinStash.Core.Auth.Instance;
 using BinStash.Core.Entities;
 using BinStash.Core.Serialization;
+using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
 using BinStash.Server.GraphQL.Auth;
@@ -42,6 +43,7 @@ public sealed class ChunkStoreMutationService
     private readonly GcJobChannel _gcJobChannel;
     private readonly Channel<Guid> _upgradeJobChannel;
     private readonly IAuditLogWriter _audit;
+    private readonly IChunkStoreStorageFactory _storageFactory;
 
     public ChunkStoreMutationService(
         BinStashDbContext db,
@@ -51,7 +53,8 @@ public sealed class ChunkStoreMutationService
         RebuildJobChannel rebuildJobChannel,
         GcJobChannel gcJobChannel,
         Channel<Guid> upgradeJobChannel,
-        IAuditLogWriter audit)
+        IAuditLogWriter audit,
+        IChunkStoreStorageFactory storageFactory)
     {
         _db = db;
         _httpContextAccessor = httpContextAccessor;
@@ -61,6 +64,7 @@ public sealed class ChunkStoreMutationService
         _gcJobChannel = gcJobChannel;
         _upgradeJobChannel = upgradeJobChannel;
         _audit = audit;
+        _storageFactory = storageFactory;
     }
 
     public async Task<ChunkStoreGql> CreateChunkStoreAsync(CreateChunkStoreInput input, CancellationToken ct)
@@ -164,6 +168,9 @@ public sealed class ChunkStoreMutationService
         {
             ChunkerOptions = chunkerOptions
         };
+
+        if (!ChunkStoreLockBootstrapper.TryOpenNewStore(_storageFactory, chunkStore, out var lockError))
+            throw new GraphQLException(lockError!);
 
         _db.ChunkStores.Add(chunkStore);
         await _db.SaveChangesAsync(ct);

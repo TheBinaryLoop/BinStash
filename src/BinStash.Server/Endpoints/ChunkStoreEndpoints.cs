@@ -18,6 +18,7 @@ using BinStash.Core.Entities;
 using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
+using BinStash.Server.HostedServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Path = System.IO.Path;
@@ -40,7 +41,7 @@ public static class ChunkStoreEndpoints
         return Results.Ok(stores);
     }
 
-    internal static async Task<IResult> CreateChunkStoreAsync(CreateChunkStoreDto dto, BinStashDbContext db, IOptions<StorageSettings> storageOptions)
+    internal static async Task<IResult> CreateChunkStoreAsync(CreateChunkStoreDto dto, BinStashDbContext db, IOptions<StorageSettings> storageOptions, IChunkStoreStorageFactory storageFactory)
     {
         if (string.IsNullOrWhiteSpace(dto.Name))
             return Results.BadRequest("Chunk store name is required.");
@@ -151,6 +152,9 @@ public static class ChunkStoreEndpoints
         {
             ChunkerOptions = chunkerOptions
         };
+
+        if (!ChunkStoreLockBootstrapper.TryOpenNewStore(storageFactory, chunkStore, out var lockError))
+            return Results.Conflict(lockError);
 
         db.ChunkStores.Add(chunkStore);
         await db.SaveChangesAsync();

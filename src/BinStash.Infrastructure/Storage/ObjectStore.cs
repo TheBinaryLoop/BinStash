@@ -15,9 +15,11 @@
 
 using System.Collections.Concurrent;
 using BinStash.Contracts.Hashing;
+using BinStash.Core.Storage;
 using BinStash.Core.Storage.Gc;
 using BinStash.Core.Storage.Stats;
 using BinStash.Core.Entities;
+using BinStash.Infrastructure.Storage.Durability;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Infrastructure.Storage.Gc;
 using BinStash.Infrastructure.Storage.Indexing;
@@ -66,8 +68,38 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         _basePath = basePath;
         _maxPackSize = maxPackSize;
 
+        // First, before anything is read or written: one process per store. Everything below —
+        // and every write this instance will make — assumes it is the only writer.
+        _storeLock = StoreLock.Acquire(basePath);
+
+        try
+        {
+            // Safe only because the lock is held: no other writer can be mid-write in this tree,
+            // so any temp file present now was stranded by a crash.
+            OrphanTempFilesRemoved = DurableFile.DeleteOrphanTempFiles(Path.Join(basePath, ReleasesDirectoryName));
+        }
+        catch
+        {
+            _storeLock.Dispose();
+            throw;
+        }
+
         _handlerCache = new AsyncLruHandlerCache<HandlerCacheKey>(maxOpenHandlers, CreateHandler);
     }
+
+    private const string ReleasesDirectoryName = "Releases";
+
+    private readonly StoreLock _storeLock;
+    private int _disposed;
+
+    /// <summary>The store root this instance was opened on.</summary>
+    public string BasePath => _basePath;
+
+    /// <summary>
+    /// How many temp files of interrupted release-definition writes were removed when this
+    /// store was opened. Non-zero means the previous process died mid-write.
+    /// </summary>
+    public int OrphanTempFilesRemoved { get; }
 
     private IndexedPackFileHandler CreateHandler(HandlerCacheKey key)
     {
@@ -430,25 +462,70 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     public Task<byte[]> ReadFileDefinitionBlobAsync(string fileHashHex)
         => ReadFileDefinitionBlobAsync(Hash32.FromHexString(fileHashHex));
 
-    public async Task WriteReleasePackageAsync(ReadOnlyMemory<byte> releasePackageData)
+    /// <summary>
+    /// Stores a release definition under its content address, BLAKE3 of its bytes.
+    /// </summary>
+    /// <remarks>
+    /// Durable on return (temp file, fsync, atomic rename, directory fsync — see
+    /// <see cref="DurableFile"/>). Callers commit the release row naming this hash only after
+    /// this returns: a row committed ahead of a definition still in the OS write-back cache is
+    /// exactly what a power loss turns into a release with no definition.
+    /// </remarks>
+    /// <returns>The content address (lower-case hex) the definition was stored under.</returns>
+    public async Task<string> WriteReleasePackageAsync(ReadOnlyMemory<byte> releasePackageData, CancellationToken ct = default)
     {
         var hash = ComputeHash(releasePackageData.Span).ToHexString();
-        var folder = Path.Join(_basePath, "Releases", hash[..3]);
-        Directory.CreateDirectory(folder);
-        var filePath = Path.Join(folder, $"{hash}.rdef");
-        await File.WriteAllBytesAsync(filePath, releasePackageData);
+        await DurableFile.WriteAsync(ReleasePackagePath(hash), releasePackageData, ct).ConfigureAwait(false);
+        return hash;
     }
 
+    /// <summary>
+    /// Reads a release definition and verifies it against its content address.
+    /// </summary>
+    /// <exception cref="ReleasePackageIntegrityException">
+    /// The bytes on disk do not hash to <paramref name="hash"/>. A definition is a dense binary
+    /// format in which most single-bit flips still decode into a different, valid-looking
+    /// release, so an unverified read would serve wrong paths, lengths or hashes silently.
+    /// </exception>
     public async Task<byte[]> ReadReleasePackageAsync(string hash)
     {
-        var folder = Path.Join(_basePath, "Releases", hash[..3]);
+        var folder = Path.Join(_basePath, ReleasesDirectoryName, hash[..3]);
         if (!Directory.Exists(folder))
             throw new DirectoryNotFoundException(folder);
         var filePath = Path.Join(folder, $"{hash}.rdef");
         if (!File.Exists(filePath))
             throw new FileNotFoundException(filePath);
-        return await File.ReadAllBytesAsync(filePath);
+
+        var data = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
+        VerifyReleasePackage(hash, data, filePath);
+        return data;
     }
+
+    /// <summary>
+    /// Checks <paramref name="data"/> against the content address it was requested by.
+    /// </summary>
+    /// <remarks>
+    /// Every definition this store has written since it switched to BLAKE3 (July 2025) is named
+    /// by BLAKE3 of its bytes, and the release row records the same value, so this protects
+    /// every existing file without a format change. Definitions written before that switch were
+    /// named by SHA-256; they are accepted when SHA-256 matches instead, so such a store stays
+    /// readable.
+    /// </remarks>
+    internal static void VerifyReleasePackage(string expectedHash, ReadOnlySpan<byte> data, string pathForError)
+    {
+        var actual = ComputeHash(data).ToHexString();
+        if (string.Equals(actual, expectedHash, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var legacy = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+        if (string.Equals(legacy, expectedHash, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        throw new ReleasePackageIntegrityException(expectedHash, actual, pathForError);
+    }
+
+    private string ReleasePackagePath(string hash)
+        => Path.Join(_basePath, ReleasesDirectoryName, hash[..3], $"{hash}.rdef");
     
     /// <summary>
     /// Enumerates every stored release package. Streams the directory rather than materialising
@@ -780,6 +857,25 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         // Malformed — stop gracefully
     }
     
-    public void Dispose() => _handlerCache.DisposeAsync().AsTask().GetAwaiter().GetResult();
-    public ValueTask DisposeAsync() => _handlerCache.DisposeAsync();
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        // A disposed store must not be handed out again by the process-wide cache: it would
+        // have no handlers and, more importantly, no lock.
+        ObjectStoreManager.Forget(this);
+
+        try
+        {
+            await _handlerCache.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Last: the lock covers every write the handlers might still flush on dispose.
+            _storeLock.Dispose();
+        }
+    }
 }

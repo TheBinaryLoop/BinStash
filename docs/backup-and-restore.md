@@ -23,6 +23,17 @@ footprint runs (`ObjectStore.GcWorkingDirectory`, `ChunkStoreGcService` and
 it is the `ChunkStoreGcTombstones` table, and the bytes stay in the packs, so both are captured
 anyway. The backup script skips `.gc` by default. `-IncludeGcScratch` keeps it.
 
+Also not needed: the store lock files `.binstash.lock` and `.binstash.lock.owner` in each store
+root (`Infrastructure/Storage/Durability/StoreLock.cs`). The server holds an exclusive OS lock on
+`.binstash.lock` for as long as it runs, so a second server cannot open the same store; the
+`.owner` file only says, for operators, which process holds it. They contain no data. The
+backup script never copies them, and before copying a store it **takes that same lock itself**:
+if a server still holds the store, the backup stops with an error naming the holder instead of
+copying a live store, and while the copy runs no server can open it. A lock file that does end
+up in a restored folder (e.g. a manual copy) is harmless: only a live process holding the OS
+lock blocks anyone, never the file's presence. Leftover `*.bstmp` files in `Releases/` are
+release definitions whose write was interrupted; the server deletes them when it opens the store.
+
 **Treat the backup as a secret.** It holds the JWT signing key, the Data Protection keys
 (they decrypt auth cookies and Identity tokens), the DB credentials, and every tenant's data.
 Encrypt it at rest and restrict access the same way as the production server.
@@ -51,6 +62,10 @@ code guarantees and what it does not:
   and then `AppendLogEntry(...)`, which is also fsync'd (`IndexedPackFileHandler.WriteIndexedDataAsync`,
   `AppendLogEntry`). Once the process has exited, the files on disk are the whole state. Nothing
   is held only in memory.
+- Release definitions (`.rdef`) are written to a temp file, fsync'd, renamed into place and the
+  directory fsync'd before the release row is committed (`ObjectStore.WriteReleasePackageAsync`,
+  `Storage/Durability/DurableFile.cs`), and every read re-checks them against their BLAKE3
+  content address. A copied `.rdef` that was damaged in transit is refused, not misread.
 - Ingest writes bytes to the store **before** committing the catalogue rows
   (`IngestSessionEndpoints`: `StoreChunkAsync` / `StoreFileDefinitionAsync` /
   `StoreReleasePackageAsync` come before `SaveChangesAsync`). So the safe direction of any skew

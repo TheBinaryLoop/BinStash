@@ -98,7 +98,7 @@ foreach ($t in $targets) {
         New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
         Copy-Item -LiteralPath (Join-Path $src $rel) -Destination $dst
     }
-    $diff = Compare-TreeManifest -Expected $s.files -Actual (Get-TreeManifest -Root $t.Path)
+    $diff = Compare-TreeManifest -Expected $s.files -Actual (Get-TreeManifest -Root $t.Path -ExcludeTopLevelFiles $StoreLockFiles)
     if ($diff.Count) { throw "Restored store '$($s.name)' does not match the backup:`n  $($diff -join "`n  ")" }
     Write-Host "  $($s.files.Count) files verified." -ForegroundColor Green
 

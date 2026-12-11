@@ -11,7 +11,9 @@
       1. read the chunk-store list (id, name, root path) from the database,
       2. stop the service (or require -ServerStopped if you stop it yourself),
       3. pg_dump -Fc the database,
-      4. copy every chunk-store root, hashing source and copy (the .gc scratch dir is skipped),
+      4. copy every chunk-store root, hashing source and copy (the .gc scratch dir and the
+         store lock files are skipped). Each store's lock is taken first, as the server takes it:
+         if a server still holds the store, the backup fails instead of copying a live store,
       5. copy the config files you name (appsettings.json, env file, unit file, ...),
       6. start the service again (always, also on failure),
       7. write manifest.json and rename <name>.partial -> <name>.
@@ -80,6 +82,7 @@ $manifest = [ordered]@{
     database       = [ordered]@{ name = $PgDatabase; file = 'db/binstash.dump' }
     chunkStores    = @()
     excludedDirs   = $excluded
+    excludedFiles  = $StoreLockFiles
     configFiles    = [ordered]@{}
 }
 
@@ -112,12 +115,17 @@ try {
         $target = Join-Path $work "stores/$($s.Id)"
         New-Item -ItemType Directory -Force -Path $target | Out-Null
 
-        $source = Get-TreeManifest -Root $s.Path -ExcludeTopLevel $excluded
-        foreach ($rel in $source.Keys) {
-            $dst = Join-Path $target $rel
-            New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
-            Copy-Item -LiteralPath (Join-Path $s.Path $rel) -Destination $dst
+        # Proves no server holds the store (fails otherwise) and keeps one from opening it mid-copy.
+        $storeLock = Lock-ChunkStore -Root $s.Path
+        try {
+            $source = Get-TreeManifest -Root $s.Path -ExcludeTopLevel $excluded -ExcludeTopLevelFiles $StoreLockFiles
+            foreach ($rel in $source.Keys) {
+                $dst = Join-Path $target $rel
+                New-Item -ItemType Directory -Force -Path (Split-Path $dst -Parent) | Out-Null
+                Copy-Item -LiteralPath (Join-Path $s.Path $rel) -Destination $dst
+            }
         }
+        finally { Unlock-ChunkStore $storeLock }
         $copy = Get-TreeManifest -Root $target
         $diff = Compare-TreeManifest -Expected $source -Actual $copy
         if ($diff.Count) { throw "Copy of '$($s.Name)' does not match its source:`n  $($diff -join "`n  ")" }

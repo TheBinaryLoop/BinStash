@@ -423,7 +423,11 @@ public static class Program
             if (db.Database.IsRelational())
                 db.Database.Migrate(); // applies any pending migrations
         }
-        
+
+        // One process per chunk store: lock every store root now, before hosted services start,
+        // so a second instance on the same storage refuses to start instead of sharing it.
+        ChunkStoreLockBootstrapper.AcquireAll(app.Services, app.Logger);
+
         // Configure the HTTP request pipeline.
         if (app.Environment.IsDevelopment())
         {
@@ -456,6 +460,7 @@ public static class Program
         app.UseResponseCompression();
         app.UseStatusCodePages();
         app.UseMiddleware<RequestMetricsMiddleware>();
+        app.UseMiddleware<ReleaseIntegrityErrorMiddleware>();
 
         // Before the setup gate, which queries the database on every request until an instance is
         // initialized, and before authentication, so a credential-stuffing run is turned away

@@ -357,6 +357,42 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
     /// </para>
     /// </summary>
     /// <returns>The set of release-package hashes that are still referenced by a release row.</returns>
+    /// <summary>How many broken releases are spelled out in a failure report; the rest are counted.</summary>
+    private const int MaxUnreadableReleasesReported = 20;
+
+    /// <summary>
+    /// Refuses the run when any release could not be walked.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A release whose definition is missing (a crash lost it), corrupt (it fails its content
+    /// hash) or undecodable references an unknown set of objects. There is no conservative
+    /// partial answer: "keep whatever it might reference" is every object in the store, so the
+    /// only safe outcome is to collect nothing on this store. Other stores have their own runs and
+    /// are unaffected.
+    /// </para>
+    /// <para>
+    /// The run fails loudly (job status <c>Failed</c>, an error log per release, and one
+    /// operator-facing message listing them) rather than skipping the release quietly, because a
+    /// quietly skipped release is a release whose content the next run would delete.
+    /// </para>
+    /// </remarks>
+    internal static void ThrowIfUnreadableReleases(IReadOnlyList<string> unreadable)
+    {
+        if (unreadable.Count == 0)
+            return;
+
+        var listed = string.Join(" | ", unreadable.Take(MaxUnreadableReleasesReported));
+        var more = unreadable.Count > MaxUnreadableReleasesReported
+            ? $" (and {unreadable.Count - MaxUnreadableReleasesReported} more)"
+            : "";
+
+        throw new GcAbortedException(
+            $"{unreadable.Count} release(s) could not be walked, so what they reference is unknown: {listed}{more}. " +
+            "Refusing to collect anything on this chunk store: every object those releases reach would be " +
+            "treated as unreachable. Restore or repair their release definitions first.");
+    }
+
     private async Task<HashSet<string>> MarkAsync(GcRunContext ctx, GcMarkSet marks, CancellationToken ct)
     {
         var releases = await ReleaseRootQueries.ForChunkStore(ctx.Db, ctx.ChunkStoreId).ToListAsync(ct);
@@ -364,6 +400,13 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
 
         ctx.Progress.TotalReleases = releases.Count;
         var referencedPackages = new HashSet<string>(releases.Count, StringComparer.OrdinalIgnoreCase);
+
+        // Releases whose definition is missing, corrupt or undecodable. What such a release
+        // references is unknowable, so nothing can be proven unreachable and the run must not
+        // collect anything (see ThrowIfUnreadableReleases). The walk still visits every other
+        // release first, so the one failure report names every broken release at once instead
+        // of one per run.
+        var unreadable = new List<string>();
 
         // ---- Pass 1: releases -> file definitions -------------------------
         foreach (var release in releases)
@@ -380,9 +423,10 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             }
             catch (ReachabilityAbortedException ex)
             {
-                throw new GcAbortedException(
-                    $"{ex.Message} Refusing to collect: every object that release reaches would be " +
-                    "treated as unreachable. Repair or remove the release first.");
+                _logger.LogError("GC run {RunId}: release {Release} cannot be walked: {Reason}",
+                    ctx.RunId, release.Describe(), ex.Message);
+                unreadable.Add(ex.Message);
+                continue;
             }
 
             foreach (var fileHash in fileHashes)
@@ -396,6 +440,8 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
                 await PersistProgressAsync(ctx, ct);
             }
         }
+
+        ThrowIfUnreadableReleases(unreadable);
 
         marks.Flush();
 
