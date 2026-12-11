@@ -183,16 +183,20 @@ Each of these is a hard blocker for some class of customer.
 
 ### SSO — OIDC and SAML
 
-Zero references in the codebase. This is the first question on every enterprise procurement
-checklist. Also missing: SCIM provisioning and IdP group → tenant-role mapping.
+**OIDC is implemented** (`Auth/Sso/*`, CLI loopback login, see [sso-oidc.md](sso-oidc.md)),
+including just-in-time provisioning and an option to disable password login for non-admins.
+Still missing: SAML, SCIM provisioning, and IdP group → tenant-role mapping.
+
+Account lifecycle: instance admins can disable, enable and anonymise users, which ends sessions
+and revokes refresh tokens at once; disabled service accounts are refused. Local TOTP 2FA is
+not enforced at password login (see [iso27001-assessment.md](iso27001-assessment.md), G2), so
+MFA has to come from the IdP for now.
 
 ### SMTP
 
-`EmailSettings` has a full `Smtp` shape, the GraphQL mutation persists host, port, username,
-password and security, and the UI exposes it — but `EmailSenderImplementation.GetEmailProvider()`
-has cases for `"Brevo"` and `"None"` only, so selecting SMTP throws *Unsupported email provider*.
-An on-premises or air-gapped install cannot send mail at all, and it currently looks like a
-working feature to anyone evaluating it. Small fix, disproportionate impact.
+**Implemented** (`Email/Providers/SmtpEmailProvider.cs`, MailKit), so an on-premises install can
+send mail through its own relay. Admin-created users with an initial password also work without
+any mail setup.
 
 ### Secrets
 
@@ -207,7 +211,8 @@ encryptor configured` at startup). Acceptable if the database is encrypted at re
 ### JWT
 
 HS256 with a symmetric key from configuration, issuer `Auth:Jwt:Issuer` (default `binstash`), `ValidateAudience = false`, no `kid`, no
-rotation, no JWKS, and no access-token revocation path. Asymmetric signing with rotation is
+rotation, no JWKS. Access tokens carry a hash of the security stamp, so disabling a user or
+changing a password invalidates them on the next request. Asymmetric signing with rotation is
 table stakes for an enterprise security review.
 
 ### Encryption at rest and CMK
