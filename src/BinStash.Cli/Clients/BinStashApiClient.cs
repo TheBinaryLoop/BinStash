@@ -69,7 +69,7 @@ public class BinStashApiClient
         _console = console;
     }
 
-    public BinStashApiClient(string rootUrl, Func<Task<string>>? authTokenFactory = null!, IConsole? console = null, string authScheme = "Bearer")
+    public BinStashApiClient(string rootUrl, Func<Task<string>>? authTokenFactory = null!, IConsole? console = null, string authScheme = "Bearer", Func<string, CancellationToken, Task<string>>? tokenRenewer = null)
     {
         authTokenFactory ??= () => Task.FromResult(string.Empty);
         // Wire it into the handler pipeline manually
@@ -85,7 +85,7 @@ public class BinStashApiClient
             InnerHandler = sockets
         };
         
-        var authHandler = new AuthHeaderHandler(authTokenFactory, authScheme)
+        var authHandler = new AuthHeaderHandler(authTokenFactory, authScheme, tokenRenewer)
         {
             InnerHandler = policyHandler
         };

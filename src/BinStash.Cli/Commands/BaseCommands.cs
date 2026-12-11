@@ -13,6 +13,7 @@
 //     You should have received a copy of the GNU Affero General Public License
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using BinStash.Cli.Auth;
 using BinStash.Cli.Clients;
 using BinStash.Cli.Versioning;
 using CliFx;
@@ -42,6 +43,11 @@ public abstract class CommandBase : ICommand
         catch (CliVersionIncompatibleException ex)
         {
             throw new CommandException($"[ERROR] {ex.Message}", CliExitCodes.Failure);
+        }
+        catch (CliAuthenticationException ex)
+        {
+            // What to do next (sign in again, or run the command again), not a stack trace.
+            throw new CommandException(ex.Message, CliExitCodes.Failure);
         }
         catch (BinStashApiException ex)
         {
@@ -107,6 +113,12 @@ public abstract class AuthenticatedCommandBase : UrlCommandBase
     /// </summary>
     protected string AuthScheme { get; private set; } = "Bearer";
 
+    /// <summary>
+    /// Renews a refused access token of the stored sign-in; pass it to the API and gRPC clients.
+    /// Null for <c>--token</c>, <c>--api-key</c> and <c>--no-auth</c>, which cannot be renewed.
+    /// </summary>
+    protected Func<string, CancellationToken, Task<string>>? AuthTokenRenewer { get; private set; }
+
     protected override async ValueTask<bool> PreCheckAsync(IConsole console)
     {
         if (!await base.PreCheckAsync(console))
@@ -150,7 +162,13 @@ public abstract class AuthenticatedCommandBase : UrlCommandBase
                 Token = accessToken;
                 AuthScheme = "Bearer";
                 AuthTokenFactory = auth.GetValidAccessTokenAsync;
+                AuthTokenRenewer = auth.RenewAfterRejectionAsync;
             }
+        }
+        catch (CliAuthenticationException)
+        {
+            // Carries the "auth login" guidance; reported by ExecuteAsync.
+            throw;
         }
         catch (Exception ex)
         {
@@ -220,7 +238,7 @@ public abstract class TenantCommandBase : AuthenticatedCommandBase
             return false;
         }
 
-        var apiClient = new BinStashApiClient(base.GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var apiClient = new BinStashApiClient(base.GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         try
         {
             var tenants = await apiClient.GetTenantsAsync();

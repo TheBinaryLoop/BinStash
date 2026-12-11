@@ -110,6 +110,87 @@ public sealed class DurableFileTests : IDisposable
     }
 
     [Fact]
+    public async Task Replace_waits_out_a_target_briefly_held_open_by_another_process()
+    {
+        // What antivirus or the search indexer does on Windows: open the file for a moment
+        // without FILE_SHARE_DELETE, which makes a rename onto it fail with access denied.
+        Directory.CreateDirectory(_root);
+        var target = Path.Combine(_root, "file.rdef");
+        var source = Path.Combine(_root, "file.rdef.new" + DurableFile.TempSuffix);
+        await File.WriteAllBytesAsync(target, [1, 1, 1], Ct);
+        await File.WriteAllBytesAsync(source, [2, 2, 2], Ct);
+
+        using var held = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            using var fs = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+            held.Set();
+            Thread.Sleep(200);
+        }, Ct);
+        held.Wait(Ct);
+
+        var retries = NativeFileSystem.MoveReplace(source, target);
+        await holder;
+
+        (await File.ReadAllBytesAsync(target, Ct)).Should().Equal([2, 2, 2], "the rename went through once the handle was closed");
+        File.Exists(source).Should().BeFalse();
+        if (OperatingSystem.IsWindows())
+            retries.Should().BeGreaterThan(0, "the target was held when the first rename was tried");
+    }
+
+    [Fact]
+    public async Task DurableFile_Replace_succeeds_while_the_target_is_briefly_held()
+    {
+        Directory.CreateDirectory(_root);
+        var target = Path.Combine(_root, "file.rdef");
+        var source = Path.Combine(_root, "file.rdef.new" + DurableFile.TempSuffix);
+        await File.WriteAllBytesAsync(target, [1, 1, 1], Ct);
+        await File.WriteAllBytesAsync(source, [3, 3, 3], Ct);
+
+        using var held = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            using var fs = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read);
+            held.Set();
+            Thread.Sleep(200);
+        }, Ct);
+        held.Wait(Ct);
+
+        DurableFile.Replace(source, target);
+        await holder;
+
+        (await File.ReadAllBytesAsync(target, Ct)).Should().Equal([3, 3, 3]);
+        AllFiles().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task A_target_held_longer_than_the_retry_budget_still_fails()
+    {
+        // Bounded: a real permission problem, or a handle that never closes, is reported rather
+        // than waited on forever. The original is left as it was.
+        Directory.CreateDirectory(_root);
+        var target = Path.Combine(_root, "file.rdef");
+        var source = Path.Combine(_root, "file.rdef.new" + DurableFile.TempSuffix);
+        await File.WriteAllBytesAsync(target, [1, 1, 1], Ct);
+        await File.WriteAllBytesAsync(source, [2, 2, 2], Ct);
+
+        if (!OperatingSystem.IsWindows())
+            return; // an open handle does not block a rename elsewhere
+
+        using (new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var act = () => NativeFileSystem.MoveReplace(source, target);
+
+            act.Should().Throw<IOException>();
+            started.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10));
+        }
+
+        (await File.ReadAllBytesAsync(target, Ct)).Should().Equal([1, 1, 1]);
+        File.Exists(source).Should().BeTrue();
+    }
+
+    [Fact]
     public void Flushing_a_directory_succeeds_on_this_platform()
     {
         // On Linux this is a real open + fsync through libc; it must resolve and succeed, because

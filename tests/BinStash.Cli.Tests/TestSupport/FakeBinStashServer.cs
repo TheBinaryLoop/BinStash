@@ -49,6 +49,15 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
     /// <summary>Every request path seen, in order.</summary>
     public ConcurrentQueue<string> Requests { get; } = new();
 
+    /// <summary>Every request's path and <c>Authorization</c> header, in order.</summary>
+    public ConcurrentQueue<(string Path, string? Authorization)> AuthorizedRequests { get; } = new();
+
+    /// <summary>
+    /// When set, every request outside <c>/api/auth/</c> must carry <c>Bearer</c> with this token,
+    /// or it is answered <c>401</c> — as the real server answers a token whose session has ended.
+    /// </summary>
+    public string? AcceptedBearer { get; set; }
+
     public void Json(string path, string json, int status = 200, string contentType = "application/json")
         => _routes[path] = new Response(status, contentType, Encoding.UTF8.GetBytes(json));
 
@@ -75,10 +84,21 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
 
             var path = context.Request.Url!.AbsolutePath;
             Requests.Enqueue(path);
+            var authorization = context.Request.Headers["Authorization"];
+            AuthorizedRequests.Enqueue((path, authorization));
 
-            var response = _routes.TryGetValue(path, out var route)
-                ? route
-                : new Response(404, "application/problem+json", Encoding.UTF8.GetBytes("{\"title\":\"Not Found\",\"status\":404}"));
+            // Read the whole body, so a streamed upload is consumed as by a real server.
+            try { await context.Request.InputStream.CopyToAsync(Stream.Null).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is HttpListenerException or IOException) { }
+
+            var response =
+                AcceptedBearer is { } accepted
+                && !path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase)
+                && authorization != $"Bearer {accepted}"
+                    ? new Response(401, "text/plain", [])
+                    : _routes.TryGetValue(path, out var route)
+                        ? route
+                        : new Response(404, "application/problem+json", Encoding.UTF8.GetBytes("{\"title\":\"Not Found\",\"status\":404}"));
 
             try
             {

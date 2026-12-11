@@ -32,24 +32,63 @@ public sealed class BinStashGrpcClient
     private readonly IngestService.IngestServiceClient _ingestClient;
     private readonly Func<Task<string>> _authTokenFactory;
     private readonly string _authScheme;
+    private readonly Func<string, CancellationToken, Task<string>>? _tokenRenewer;
 
 
-    public BinStashGrpcClient(string rootUrl, Func<Task<string>> authTokenFactory, string authScheme = "Bearer")
+    /// <param name="tokenRenewer">
+    /// For a stored sign-in: renews a refused access token (see <see cref="Auth.AuthHeaderHandler"/>).
+    /// An upload the server refuses as <see cref="StatusCode.Unauthenticated"/> is then run once
+    /// more with the renewed token. Null for <c>--token</c> and <c>--api-key</c>.
+    /// </param>
+    public BinStashGrpcClient(string rootUrl, Func<Task<string>> authTokenFactory, string authScheme = "Bearer", Func<string, CancellationToken, Task<string>>? tokenRenewer = null)
     {
         _authTokenFactory = authTokenFactory;
         _authScheme = authScheme;
+        _tokenRenewer = tokenRenewer;
         var channel = GrpcChannel.ForAddress(rootUrl);
         _ingestClient = new IngestService.IngestServiceClient(channel);
     }
 
-    public async Task UploadFileDefinitionsAsync(Guid repoId, Guid ingestSessionId, Dictionary<Hash32, (List<Hash32> Chunks, long Length)> fileDefinitionsToUpload, int batchSize = 1000, Func<int, int, Task>? progressCallback = null, Func<UploadFileDefinitionsReply, Task>? completedCallback = null,  CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Runs <paramref name="attempt"/> with the current token. If the server refuses it as
+    /// unauthenticated and the token can be renewed, renews it and runs the whole attempt once
+    /// more. A client-streaming call cannot be resumed, so the attempt starts over; the ingest
+    /// session accepts chunks and file definitions it already has.
+    /// </summary>
+    internal static async Task RunWithRenewalAsync(
+        Func<Task<string>> authTokenFactory,
+        string authScheme,
+        Func<string, CancellationToken, Task<string>>? tokenRenewer,
+        Func<string, Task> attempt,
+        CancellationToken cancellationToken)
+    {
+        var token = await authTokenFactory();
+        try
+        {
+            await attempt(token);
+        }
+        catch (RpcException ex) when (ex.StatusCode == StatusCode.Unauthenticated
+                                      && tokenRenewer is not null
+                                      && string.Equals(authScheme, "Bearer", StringComparison.OrdinalIgnoreCase))
+        {
+            var renewed = await tokenRenewer(token, cancellationToken);
+            await attempt(renewed);
+        }
+    }
+
+    public Task UploadFileDefinitionsAsync(Guid repoId, Guid ingestSessionId, Dictionary<Hash32, (List<Hash32> Chunks, long Length)> fileDefinitionsToUpload, int batchSize = 1000, Func<int, int, Task>? progressCallback = null, Func<UploadFileDefinitionsReply, Task>? completedCallback = null,  CancellationToken cancellationToken = default)
+        => RunWithRenewalAsync(_authTokenFactory, _authScheme, _tokenRenewer,
+            token => UploadFileDefinitionsAttemptAsync(token, repoId, ingestSessionId, fileDefinitionsToUpload, batchSize, progressCallback, completedCallback, cancellationToken),
+            cancellationToken);
+
+    private async Task UploadFileDefinitionsAttemptAsync(string token, Guid repoId, Guid ingestSessionId, Dictionary<Hash32, (List<Hash32> Chunks, long Length)> fileDefinitionsToUpload, int batchSize, Func<int, int, Task>? progressCallback, Func<UploadFileDefinitionsReply, Task>? completedCallback, CancellationToken cancellationToken)
     {
         var total = fileDefinitionsToUpload.Count;
         var uploaded = 0;
 
         var headers = new Metadata
         {
-            { "authorization", $"{_authScheme} {await _authTokenFactory()}" },
+            { "authorization", $"{_authScheme} {token}" },
             { "x-ingest-session-id", ingestSessionId.ToString() },
             { "x-repo-id", repoId.ToString() }
         };
@@ -82,15 +121,27 @@ public sealed class BinStashGrpcClient
             await completedCallback(reply);
     }
     
-    public async Task UploadChunksAsync(Guid repoId, Guid ingestSessionId, IChunker chunker, IEnumerable<ChunkMapEntry> chunksToUpload, Func<int, int, Task>? progressCallback = null, Func<UploadChunksReply, Task>? completedCallback = null, CancellationToken cancellationToken = default)
+    public Task UploadChunksAsync(Guid repoId, Guid ingestSessionId, IChunker chunker, IEnumerable<ChunkMapEntry> chunksToUpload, Func<int, int, Task>? progressCallback = null, Func<UploadChunksReply, Task>? completedCallback = null, CancellationToken cancellationToken = default)
     {
         var chunkList = chunksToUpload as IList<ChunkMapEntry> ?? chunksToUpload.ToList();
+        return RunWithRenewalAsync(_authTokenFactory, _authScheme, _tokenRenewer,
+            token => UploadChunksAttemptAsync(token, repoId, ingestSessionId, chunker, chunkList, progressCallback, completedCallback, cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task UploadChunksAttemptAsync(string token, Guid repoId, Guid ingestSessionId, IChunker chunker, IList<ChunkMapEntry> chunkList, Func<int, int, Task>? progressCallback, Func<UploadChunksReply, Task>? completedCallback, CancellationToken callerToken)
+    {
         var total = chunkList.Count;
         var uploaded = 0;
-        
+
+        // Per attempt: a refused attempt must stop its producer, which would otherwise wait
+        // forever on a channel nobody reads any more.
+        using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        var cancellationToken = attemptCts.Token;
+
         var headers = new Metadata
         {
-            { "authorization", $"{_authScheme} {await _authTokenFactory()}" },
+            { "authorization", $"{_authScheme} {token}" },
             { "x-ingest-session-id", ingestSessionId.ToString() },
             { "x-repo-id", repoId.ToString() }
         };
@@ -122,28 +173,41 @@ public sealed class BinStashGrpcClient
             }
         }, cancellationToken);
 
-        // Consumer: read from channel and send via gRPC.
-        await foreach (var (chunk, data) in channel.Reader.ReadAllAsync(cancellationToken))
+        try
         {
-            await call.RequestStream.WriteAsync(new UploadChunkRequest
+            // Consumer: read from channel and send via gRPC.
+            await foreach (var (chunk, data) in channel.Reader.ReadAllAsync(cancellationToken))
             {
-                Checksum = ByteString.CopyFrom(chunk.Checksum.GetBytes()),
-                Data = ByteString.CopyFrom(data)
-            }, cancellationToken);
+                await call.RequestStream.WriteAsync(new UploadChunkRequest
+                {
+                    Checksum = ByteString.CopyFrom(chunk.Checksum.GetBytes()),
+                    Data = ByteString.CopyFrom(data)
+                }, cancellationToken);
 
-            uploaded++;
+                uploaded++;
 
-            if (progressCallback != null)
-                await progressCallback(uploaded, total);
+                if (progressCallback != null)
+                    await progressCallback(uploaded, total);
+            }
+
+            await producer; // propagate any producer exception
+
+            await call.RequestStream.CompleteAsync();
+
+            var reply = await call.ResponseAsync.ConfigureAwait(false);
+
+            if (completedCallback != null)
+                await completedCallback(reply);
         }
-
-        await producer; // propagate any producer exception
-
-        await call.RequestStream.CompleteAsync();
-
-        var reply = await call.ResponseAsync.ConfigureAwait(false);
-
-        if (completedCallback != null)
-            await completedCallback(reply);
+        finally
+        {
+            // Only still running when the attempt failed; that failure is what is reported.
+            if (!producer.IsCompleted)
+            {
+                await attemptCts.CancelAsync();
+                try { await producer.ConfigureAwait(false); }
+                catch (Exception) { /* cancelled along with the failed attempt */ }
+            }
+        }
     }
 }

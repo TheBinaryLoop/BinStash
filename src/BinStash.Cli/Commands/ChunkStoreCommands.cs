@@ -37,7 +37,7 @@ public partial class ChunkStoreListCommand : AuthenticatedCommandBase
 {
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         var chunkStores = await client.GetChunkStoresAsync();
         if (chunkStores == null || chunkStores.Count == 0)
         {
@@ -78,7 +78,7 @@ public partial class ChunkStoreAddCommand : AuthenticatedCommandBase
 
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         
         if (ChunkStoreType == ChunkStoreType.Local && string.IsNullOrWhiteSpace(ChunkStoreLocalPath))
         {
@@ -142,7 +142,7 @@ public partial class ChunkStoreShowCommand : AuthenticatedCommandBase
 
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         var chunkStore = await client.GetChunkStoreAsync(Id);
         
         if (chunkStore == null)

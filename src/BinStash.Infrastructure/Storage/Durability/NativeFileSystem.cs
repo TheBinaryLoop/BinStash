@@ -15,6 +15,7 @@
 
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 
 namespace BinStash.Infrastructure.Storage.Durability;
@@ -93,27 +94,112 @@ internal static partial class NativeFileSystem
         }
     }
 
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorSharingViolation = 32;
+    private const int ErrorLockViolation = 33;
+
+    /// <summary>
+    /// How long <see cref="MoveReplace"/> keeps retrying a rename that another process blocks by
+    /// holding the destination (or source) open. Long enough for antivirus or the search indexer
+    /// to finish a scan, short enough that a real permission problem is reported promptly.
+    /// </summary>
+    internal static readonly TimeSpan MoveRetryBudget = TimeSpan.FromSeconds(2);
+
+    private static readonly TimeSpan MoveRetryMaxDelay = TimeSpan.FromMilliseconds(250);
+
     /// <summary>
     /// Atomically renames <paramref name="source"/> onto <paramref name="destination"/>,
     /// replacing it if it exists. On Windows the rename is issued write-through, so it is on
     /// disk when this returns; elsewhere it is <c>rename(2)</c> and the caller must flush the
     /// directory with <see cref="FlushDirectory"/>.
     /// </summary>
-    public static void MoveReplace(string source, string destination)
+    /// <remarks>
+    /// On Windows a rename onto a file fails with access denied or a sharing violation while any
+    /// other process has it open without <c>FILE_SHARE_DELETE</c> — antivirus and the search
+    /// indexer do so briefly after every write. Those errors are retried with backoff for up to
+    /// <see cref="MoveRetryBudget"/>, each time with the same single write-through
+    /// <c>MoveFileEx</c>, so the replace stays atomic: the destination holds its old content or
+    /// the new one, never neither. A destination that is a directory is not retried; that access
+    /// denied is permanent.
+    /// </remarks>
+    /// <returns>How many retries the rename needed (0 when the first attempt succeeded).</returns>
+    public static int MoveReplace(string source, string destination)
     {
         if (!OperatingSystem.IsWindows())
         {
             File.Move(source, destination, overwrite: true);
-            return;
+            return 0;
         }
 
-        if (!WinMoveFileEx(source, destination, MoveFileReplaceExisting | MoveFileWriteThrough))
+        var started = Environment.TickCount64;
+        for (var retries = 0; ; retries++)
         {
-            var error = Marshal.GetLastPInvokeError();
-            throw new IOException(
-                $"Could not move '{source}' to '{destination}': {new Win32Exception(error).Message}",
-                error | unchecked((int)0x80070000));
+            if (TryMoveReplaceWindows(source, destination, retries, started, out var delay))
+                return retries;
+
+            Thread.Sleep(delay);
         }
+    }
+
+    /// <summary>
+    /// <see cref="MoveReplace"/> that waits between retries without blocking a thread. The rename
+    /// itself is the same.
+    /// </summary>
+    public static async Task<int> MoveReplaceAsync(string source, string destination, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Move(source, destination, overwrite: true);
+            return 0;
+        }
+
+        var started = Environment.TickCount64;
+        for (var retries = 0; ; retries++)
+        {
+            if (TryMoveReplaceWindows(source, destination, retries, started, out var delay))
+                return retries;
+
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// One write-through <c>MoveFileEx</c>. True when it succeeded; false with the time to wait
+    /// when it failed in a way worth retrying and the budget allows; throws otherwise.
+    /// </summary>
+    private static bool TryMoveReplaceWindows(string source, string destination, int retries, long startedTicks, out TimeSpan delay)
+    {
+        delay = TimeSpan.Zero;
+        if (WinMoveFileEx(source, destination, MoveFileReplaceExisting | MoveFileWriteThrough))
+        {
+            if (retries > 0)
+            {
+                StoreDiagnostics.CreateLogger(typeof(NativeFileSystem).FullName!).LogWarning(
+                    "Replacing {Destination} needed {Retries} retries over {ElapsedMs} ms: another process held the file open (antivirus or indexer)",
+                    destination, retries, Environment.TickCount64 - startedTicks);
+            }
+            return true;
+        }
+
+        var error = Marshal.GetLastPInvokeError();
+        var elapsed = TimeSpan.FromMilliseconds(Environment.TickCount64 - startedTicks);
+        var transient = error is ErrorAccessDenied or ErrorSharingViolation or ErrorLockViolation
+                        && !Directory.Exists(destination);
+
+        if (transient && elapsed < MoveRetryBudget)
+        {
+            // 10, 20, 40 … ms, capped, and never past the budget.
+            var backoff = TimeSpan.FromMilliseconds(Math.Min(10 * Math.Pow(2, retries), MoveRetryMaxDelay.TotalMilliseconds));
+            var left = MoveRetryBudget - elapsed;
+            delay = backoff < left ? backoff : left;
+            return false;
+        }
+
+        var message = $"Could not move '{source}' to '{destination}': {new Win32Exception(error).Message}";
+        if (retries > 0)
+            message += $" (still failing after {retries} retries over {elapsed.TotalMilliseconds:0} ms)";
+
+        throw new IOException(message, error | unchecked((int)0x80070000));
     }
 
     /// <summary>

@@ -56,6 +56,19 @@ public static class StoreDiagnostics
             return NullLogger<T>.Instance;
         }
     }
+
+    /// <summary><see cref="CreateLogger{T}"/> for a static class, which cannot be a type argument.</summary>
+    internal static ILogger CreateLogger(string categoryName)
+    {
+        try
+        {
+            return LoggerFactory.CreateLogger(categoryName);
+        }
+        catch (ObjectDisposedException)
+        {
+            return NullLogger.Instance;
+        }
+    }
 }
 
 /// <summary>

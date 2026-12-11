@@ -27,7 +27,8 @@ namespace BinStash.Infrastructure.Storage.Durability;
 ///         rename below is atomic);</item>
 ///   <item>fsync the temp file (<c>Flush(flushToDisk: true)</c>, as the pack writer does);</item>
 ///   <item>rename it onto the final name, replacing any existing file — write-through on
-///         Windows;</item>
+///         Windows, where a rename blocked for a moment by another process holding the file
+///         open (antivirus, indexer) is retried briefly (<see cref="NativeFileSystem.MoveReplace"/>);</item>
 ///   <item>fsync the directory (Linux), and the parent of every directory this call created,
 ///         so the new directory entries are durable too.</item>
 /// </list>
@@ -69,7 +70,7 @@ internal static class DurableFile
                 fs.Flush(flushToDisk: true);
             }
 
-            NativeFileSystem.MoveReplace(tempPath, finalPath);
+            await NativeFileSystem.MoveReplaceAsync(tempPath, finalPath, ct).ConfigureAwait(false);
         }
         catch
         {

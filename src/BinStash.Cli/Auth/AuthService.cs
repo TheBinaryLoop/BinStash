@@ -13,6 +13,7 @@
 //     You should have received a copy of the GNU Affero General Public License
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
@@ -112,29 +113,83 @@ public class AuthService(HttpClient http)
         CredentialStore.ClearAll();
     }
 
+    /// <summary>
+    /// Serialises renewals within the process. A refresh token is single-use: two requests that
+    /// both renew with it would leave the second one refused.
+    /// </summary>
+    private static readonly SemaphoreSlim RenewalLock = new(1, 1);
+
     public async Task<string> GetValidAccessTokenAsync()
     {
-        var token = await CredentialStore.LoadAsync(http.BaseAddress!);
-        if (token == null)
-            throw new InvalidOperationException("Not logged in.");
+        var token = await CredentialStore.LoadAsync(http.BaseAddress!)
+                    ?? throw CliAuthenticationException.NotLoggedIn(http.BaseAddress!);
 
         if (!token.IsExpired())
             return token.AccessToken;
 
-        // Try refresh
-        var refreshed = await RefreshAsync(token.RefreshToken);
-        await CredentialStore.SaveAsync(http.BaseAddress!, refreshed);
-        return refreshed.AccessToken;
+        await RenewalLock.WaitAsync();
+        try
+        {
+            // Another request may have renewed it while this one waited.
+            token = await CredentialStore.LoadAsync(http.BaseAddress!)
+                    ?? throw CliAuthenticationException.NotLoggedIn(http.BaseAddress!);
+            if (!token.IsExpired())
+                return token.AccessToken;
+
+            var refreshed = await RefreshAsync(token.RefreshToken);
+            await CredentialStore.SaveAsync(http.BaseAddress!, refreshed);
+            return refreshed.AccessToken;
+        }
+        finally
+        {
+            RenewalLock.Release();
+        }
     }
 
-    private async Task<TokenInfo> RefreshAsync(string refreshToken)
+    /// <summary>
+    /// The server refused <paramref name="rejectedAccessToken"/> although it has not expired
+    /// locally — the account's session was ended on the server (password change, disable/enable),
+    /// or the token predates the server's session binding. Renews it once with the stored refresh
+    /// token and returns the new access token. If another request already renewed it, returns that
+    /// token without asking the server again.
+    /// </summary>
+    /// <exception cref="CliAuthenticationException">Not logged in, or the server refused the refresh token too.</exception>
+    public async Task<string> RenewAfterRejectionAsync(string rejectedAccessToken, CancellationToken ct = default)
+    {
+        await RenewalLock.WaitAsync(ct);
+        try
+        {
+            var stored = await CredentialStore.LoadAsync(http.BaseAddress!)
+                         ?? throw CliAuthenticationException.NotLoggedIn(http.BaseAddress!);
+
+            if (!string.Equals(stored.AccessToken, rejectedAccessToken, StringComparison.Ordinal))
+                return stored.AccessToken;
+
+            var refreshed = await RefreshAsync(stored.RefreshToken, ct);
+            await CredentialStore.SaveAsync(http.BaseAddress!, refreshed);
+            return refreshed.AccessToken;
+        }
+        finally
+        {
+            RenewalLock.Release();
+        }
+    }
+
+    private async Task<TokenInfo> RefreshAsync(string refreshToken, CancellationToken ct = default)
     {
         var now = DateTimeOffset.UtcNow;
 
-        var response = await http.PostAsJsonAsync("auth/refresh", new RefreshRequest(refreshToken), SourceGenerationContext.Default.RefreshRequest);
+        var response = await http.PostAsJsonAsync("auth/refresh", new RefreshRequest(refreshToken), SourceGenerationContext.Default.RefreshRequest, ct);
+
+        // 401: the refresh token is unknown, used, revoked or expired, or the account is disabled
+        // or locked out. 400: it is malformed. Either way only a new sign-in helps; anything else
+        // (5xx, 429, a network failure) is reported as itself.
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.BadRequest)
+            throw CliAuthenticationException.SessionEnded(http.BaseAddress!);
+
         response.EnsureSuccessStatusCode();
 
-        var tokenResponse = await response.Content.ReadAsStringAsync();
+        var tokenResponse = await response.Content.ReadAsStringAsync(ct);
         var token = JsonSerializer.Deserialize(tokenResponse, SourceGenerationContext.Default.TokenResponse);
         return new TokenInfo
         {

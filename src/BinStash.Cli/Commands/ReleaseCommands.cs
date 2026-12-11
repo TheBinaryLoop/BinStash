@@ -43,7 +43,7 @@ public partial class ReleasesListCommand : TenantCommandBase
 
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         var repository = await ReleaseDownload.ResolveRepositoryAsync(client, GetTenantId(), RepositoryName);
                 
         var releases = await client.GetReleasesForRepoAsync(GetTenantId(), repository.Id);
@@ -96,7 +96,7 @@ public partial class ReleaseDownloadCommand : TenantCommandBase
         if (!string.IsNullOrEmpty(Version) && string.IsNullOrEmpty(RepositoryName)) throw new CommandException("You must specify a repository name when providing a version.");
         if (string.IsNullOrWhiteSpace(TargetFolder)) throw new CommandException("You must specify a target directory.");
         
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
 
         var (repository, release) = await ReleaseDownload.ResolveReleaseAsync(client, GetTenantId(), RepositoryName, Version);
         
@@ -137,7 +137,7 @@ public partial class ReleaseInstallCommand : TenantCommandBase
         if (!string.IsNullOrEmpty(Version) && string.IsNullOrEmpty(RepositoryName)) throw new CommandException("You must specify a repository name when providing a version.");
         if (string.IsNullOrWhiteSpace(TargetFolder)) throw new CommandException("You must specify a target directory.");
         
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, console: console, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, console: console, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
 
         var (repository, release) = await ReleaseDownload.ResolveReleaseAsync(client, GetTenantId(), RepositoryName, Version);
         
