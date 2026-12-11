@@ -146,6 +146,7 @@ public static class Program
         builder.Services.AddSingleton<ChunkStoreProbeCache>();
         builder.Services.AddSingleton<IEmailTemplateRenderer, EmailTemplateRenderer>(_ => new EmailTemplateRenderer(typeof(EmailTemplateRenderer).Assembly, "BinStash.Infrastructure"));
         builder.Services.AddHttpClient<BrevoEmailProvider>();
+        builder.Services.AddTransient<SmtpEmailProvider>();
         builder.Services.AddTransient<IEmailSender<BinStashUser>, EmailSenderImplementation>();
         builder.Services.AddTransient<ITenantEmailSender, EmailSenderImplementation>();
         builder.Services.AddTransient<IInstanceEmailTester, EmailSenderImplementation>();

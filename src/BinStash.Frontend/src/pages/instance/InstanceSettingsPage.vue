@@ -79,11 +79,15 @@ async function submitEmail() {
     await saveEmail({
       input: {
         provider: provider.value,
-        shared: { fromEmail: fromEmail.value, supportEmail: supportEmail.value },
+        // Blank addresses are left out rather than sent: the server rejects an empty address,
+        // which would otherwise block saving e.g. the None provider before any address is set.
+        shared: { fromEmail: fromEmail.value || undefined, supportEmail: supportEmail.value || undefined },
         brevo: { apiKey: brevoApiKey.value || undefined },
         smtp: {
           host: smtpHost.value,
-          port: smtpPort.value,
+          // v-model.number yields '' for a cleared field, which the Int input rejects;
+          // leaving it out keeps the stored port (or the default for the security mode).
+          port: Number.isInteger(smtpPort.value) ? smtpPort.value : undefined,
           username: smtpUsername.value,
           password: smtpPassword.value || undefined,
           security: smtpSecurity.value,
@@ -308,6 +312,7 @@ const secretHint = computed(
                   <SelectContent>
                     <SelectItem value="Smtp">SMTP</SelectItem>
                     <SelectItem value="Brevo">Brevo</SelectItem>
+                    <SelectItem value="None">None (email disabled)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -352,6 +357,7 @@ const secretHint = computed(
                 <div class="space-y-2">
                   <Label for="smtp-username">Username</Label>
                   <Input id="smtp-username" v-model.trim="smtpUsername" :disabled="savingEmail" />
+                  <p class="text-muted-foreground text-xs">Leave empty for a relay that accepts unauthenticated mail.</p>
                 </div>
                 <div class="space-y-2">
                   <Label for="smtp-password">Password</Label>
@@ -377,7 +383,7 @@ const secretHint = computed(
               </div>
             </template>
 
-            <div v-else class="space-y-2">
+            <div v-else-if="provider === 'Brevo'" class="space-y-2">
               <Label for="brevo-key">Brevo API key</Label>
               <Input id="brevo-key" v-model="brevoApiKey" type="password" :disabled="savingEmail" />
               <p class="text-muted-foreground text-xs">{{ secretHint }}</p>
