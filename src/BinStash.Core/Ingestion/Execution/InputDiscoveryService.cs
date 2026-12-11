@@ -73,9 +73,13 @@ public sealed class InputDiscoveryService : IInputDiscoveryService
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
     }
 
+    // Release paths are '/'-separated on every platform: the release package format splits them
+    // on '/' and takes the first segment as the component, so a Windows '\' would turn the whole
+    // path into the component name and break downloads. Only the platform separator is replaced,
+    // so a literal '\' in a Linux file name is left alone.
     private static string NormalizePath(string value)
     {
-        return value.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        return value.Replace(Path.DirectorySeparatorChar, '/');
     }
 
     private static bool IsVersionControlPath(string path)
