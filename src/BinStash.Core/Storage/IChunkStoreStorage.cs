@@ -77,6 +77,56 @@ public interface IChunkStoreStorage
     /// </summary>
     IReadOnlyList<string> LastRebuildFailures { get; }
 
+    /// <summary>
+    /// Damaged pack ranges the most recent rebuild skipped while re-indexing every valid entry
+    /// around them. Empty when no damage was found.
+    /// </summary>
+    IReadOnlyList<string> LastRebuildSkippedEntries => [];
+
+    /// <summary>
+    /// Buckets whose index is known to be incomplete (<c>category/prefix</c> → reason). Reads in
+    /// such a bucket still serve what the loaded index resolves, but GC purge and compaction are
+    /// refused for it until an index rebuild succeeds. Empty for a healthy store.
+    /// </summary>
+    IReadOnlyDictionary<string, string> DegradedBuckets => new Dictionary<string, string>();
+
+    /// <summary>
+    /// Read-only integrity scan of every pack entry: checksum, decompression, BLAKE3 of the content
+    /// against its key, and index ↔ pack consistency. Reports one <see cref="StoreVerifyBucketReport"/>
+    /// per bucket (empty buckets included, so progress can count to 8192). Never modifies the store.
+    /// </summary>
+    Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+        => throw new NotSupportedException("This chunk-store backend does not support verification.");
+
+    /// <summary>
+    /// Why the storage holding <paramref name="bucket"/> (<c>chunks/abc</c> or <c>fileDefs/abc</c>)
+    /// cannot be trusted right now — for a folder store: the root, category or bucket directory is
+    /// missing or empty — or <see langword="null"/> when it can. A read failure inside unavailable
+    /// storage says nothing about whether the object is lost.
+    /// </summary>
+    string? WhyBucketUnavailable(string bucket) => null;
+
+    /// <summary>Whether the index resolves <paramref name="hashHex"/> (no bytes are read).</summary>
+    Task<bool> ContainsChunkAsync(string hashHex)
+        => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
+
+    /// <summary>
+    /// The chunks among <paramref name="hashes"/> the store cannot serve, decided without reading
+    /// any chunk: not indexed, or indexed into a pack that is missing or too short. Damage inside an
+    /// entry is not visible to this check.
+    /// </summary>
+    Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)
+        => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
+
+    /// <summary>
+    /// Replaces the stored file definition for the file <paramref name="recordBlob"/> describes,
+    /// although the stored one is intact as bytes. Only for a caller that has proven the stored
+    /// definition does not reassemble to its file and that <paramref name="recordBlob"/> does.
+    /// </summary>
+    /// <returns>Whether a new entry was written.</returns>
+    Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> recordBlob, string reason)
+        => throw new NotSupportedException("This chunk-store backend cannot replace a stored file definition.");
+
     Task<Dictionary<string, object>> GetStorageStatsAsync();
 
     /// <summary>

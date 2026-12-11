@@ -31,6 +31,15 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
         _objectStore = ObjectStoreManager.GetOrCreateChunkStorage(basePath);
     }
 
+    /// <summary>
+    /// Wraps a store the caller opened and owns, bypassing the process-wide
+    /// <see cref="ObjectStoreManager"/> (which never releases a store). For tests.
+    /// </summary>
+    internal LocalFolderChunkStoreStorage(ObjectStore objectStore)
+    {
+        _objectStore = objectStore;
+    }
+
     public Task<ChunkStorePhysicalStats> GetPhysicalStatsAsync()
     {
         return _objectStore.GetPhysicalStatsAsync();
@@ -49,6 +58,30 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
 
     /// <inheritdoc/>
     public IReadOnlyList<string> LastRebuildFailures => _objectStore.RebuildFailures;
+
+    /// <inheritdoc/>
+    public IReadOnlyList<string> LastRebuildSkippedEntries => _objectStore.RebuildSkippedEntries;
+
+    /// <inheritdoc/>
+    public IReadOnlyDictionary<string, string> DegradedBuckets => _objectStore.Integrity.DegradedBuckets;
+
+    /// <inheritdoc/>
+    public Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+        => _objectStore.VerifyAsync(progress, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<bool> ContainsChunkAsync(string hashHex) => _objectStore.ContainsChunkAsync(hashHex);
+
+    /// <inheritdoc />
+    public string? WhyBucketUnavailable(string bucket) => _objectStore.WhyBucketUnavailable(bucket);
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)
+        => _objectStore.FindChunksNotStoredAsync(hashes, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> recordBlob, string reason)
+        => _objectStore.ReplaceFileDefinitionAsync(recordBlob, reason);
 
     /// <inheritdoc/>
     public IChunkStoreGarbageCollector? GarbageCollector => _objectStore.GarbageCollector;

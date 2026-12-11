@@ -29,6 +29,13 @@ const status = computed(() => progress.value?.status ?? props.job.status)
 const isGc = computed(() => props.job.jobType === 'ChunkStoreGc')
 
 /**
+ * A verify's outcome: what is broken, which releases it breaks, and how many catalogue rows it
+ * removed so that republishing those releases repairs the store. Only from the job record — the
+ * live payload carries bucket counts alone.
+ */
+const verify = computed(() => (props.job.jobType === 'ChunkStoreVerify' ? props.job.verifyProgress : null))
+
+/**
  * Collection reports a phase rather than one counter, because its two long phases count
  * different things: mark walks releases, sweep and reclaim walk buckets. Showing a single
  * "x / y" across both would jump backwards at the phase change.
@@ -87,9 +94,9 @@ const counters = computed(() => {
   }
 
   const buckets = {
-    processed: liveData?.processedBuckets ?? props.job.rebuildProgress?.processedBuckets ?? 0,
-    total: liveData?.totalBuckets ?? props.job.rebuildProgress?.totalBuckets ?? 0,
-    failed: liveData?.failedBuckets ?? props.job.rebuildProgress?.failedBuckets ?? 0,
+    processed: liveData?.processedBuckets ?? props.job.rebuildProgress?.processedBuckets ?? props.job.verifyProgress?.processedBuckets ?? 0,
+    total: liveData?.totalBuckets ?? props.job.rebuildProgress?.totalBuckets ?? props.job.verifyProgress?.totalBuckets ?? 0,
+    failed: liveData?.failedBuckets ?? props.job.rebuildProgress?.failedBuckets ?? props.job.verifyProgress?.bucketsWithFindings ?? 0,
   }
   const releases = {
     processed: liveData?.processedReleases ?? props.job.upgradeProgress?.processedReleases ?? 0,
@@ -234,9 +241,45 @@ const tone = computed(() => {
       if this keeps happening, the quarantine retention is too short for how long uploads run here.
     </p>
 
+    <dl
+      v-if="verify && !live"
+      class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4"
+      data-testid="verify-figures"
+    >
+      <div class="flex justify-between gap-2">
+        <dt class="text-muted-foreground">Bad objects</dt>
+        <dd class="font-mono tabular-nums">{{ formatNumber(verify.badObjects) }}</dd>
+      </div>
+      <div class="flex justify-between gap-2">
+        <dt class="text-muted-foreground">Missing chunks</dt>
+        <dd class="font-mono tabular-nums">{{ formatNumber(verify.missingChunks) }}</dd>
+      </div>
+      <div class="flex justify-between gap-2">
+        <dt class="text-muted-foreground">Affected releases</dt>
+        <dd class="font-mono tabular-nums">
+          {{ formatNumber(verify.affectedReleases) }} / {{ formatNumber(verify.totalReleases) }}
+        </dd>
+      </div>
+      <div class="flex justify-between gap-2">
+        <dt class="text-muted-foreground">Catalogue rows removed</dt>
+        <dd class="font-mono tabular-nums">{{ formatNumber(verify.catalogueRowsRemoved) }}</dd>
+      </div>
+    </dl>
+
+    <p v-if="verify && !live && verify.catalogueRowsRemoved > 0" class="text-warning text-xs">
+      The damaged objects' catalogue rows were removed. Republish the affected releases listed below
+      with the same content to repair the store, then verify again.
+    </p>
+
     <div v-if="!isGc" class="text-muted-foreground flex gap-4 text-xs">
-      <span v-if="counters.failed > 0" class="text-destructive">
-        {{ formatNumber(counters.failed) }} failed
+      <!-- A verify that completed reports buckets with findings only as warnings (unreferenced
+           damaged ranges); calling them "failed" would contradict the status. -->
+      <span
+        v-if="counters.failed > 0"
+        data-testid="bucket-findings"
+        :class="verify && status === 'Completed' ? 'text-warning' : 'text-destructive'"
+      >
+        {{ formatNumber(counters.failed) }} {{ verify ? 'with findings' : 'failed' }}
       </span>
       <span v-if="bytesSaved > 0">{{ formatBytes(bytesSaved) }} reclaimed</span>
     </div>

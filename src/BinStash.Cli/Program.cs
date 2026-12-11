@@ -29,9 +29,33 @@ namespace BinStash.Cli;
 
 public static class Program
 {
-    public static async Task<int> Main() =>
-        await new CommandLineApplicationBuilder()
+    public static async Task<int> Main()
+    {
+        var app = BuildApplication();
+
+        try
+        {
+            return await app.RunAsync();
+        }
+        catch (FormatException ex) when (IsCliFxStackTraceParseFailure(ex))
+        {
+            // CliFx renders unhandled exceptions as "ERROR", then the exception type and message,
+            // and only then parses the stack trace. Its parser does not understand the NativeAOT
+            // frame format ("at Type.Method(Args) + 0x1f"), so it throws after the message has
+            // already been written to stderr. Treat it as the failure it reports instead of
+            // letting it escape and crash the process.
+            return 1;
+        }
+    }
+
+    private static bool IsCliFxStackTraceParseFailure(FormatException ex) =>
+        ex.Message.StartsWith("Failed to parse stacktrace", StringComparison.Ordinal);
+
+    /// <param name="console">The console to use instead of the process's; for tests.</param>
+    internal static CommandLineApplication BuildApplication(CliFx.Infrastructure.IConsole? console = null) =>
+        new CommandLineApplicationBuilder()
             .AddCommandsFromThisAssembly()
+            .UseConsole(console ?? new CliFx.Infrastructure.SystemConsole())
             .UseTypeInstantiator(_ =>
             {
                 var services = new ServiceCollection();
@@ -47,6 +71,9 @@ public static class Program
 
                 services.AddSingleton<ZipArchiveInspector>();
                 services.AddSingleton<ZipEntryStreamFactory>();
+                // Every ZIP is stored byte for byte. Semantic extraction stays off: it is lossy and
+                // nothing can reconstruct or download its output.
+                services.AddSingleton(new ZipIngestionOptions { EnableSemanticExtraction = false });
                 services.AddSingleton<ZipMemberSelectionPolicy>();
                 services.AddSingleton<ZipReconstructionPlanner>();
                 services.AddSingleton<ZipRecipeBuilder>();
@@ -95,6 +122,5 @@ public static class Program
 #if DEBUG
             .AllowDebugMode()
 #endif
-            .Build()
-            .RunAsync();
+            .Build();
 }

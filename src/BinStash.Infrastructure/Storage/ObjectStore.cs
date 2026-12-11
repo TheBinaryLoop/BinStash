@@ -15,15 +15,18 @@
 
 using System.Collections.Concurrent;
 using BinStash.Contracts.Hashing;
+using BinStash.Core.Storage;
 using BinStash.Core.Storage.Gc;
 using BinStash.Core.Storage.Stats;
 using BinStash.Core.Entities;
+using BinStash.Infrastructure.Storage.Durability;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Infrastructure.Storage.Gc;
 using BinStash.Infrastructure.Storage.Indexing;
 using BinStash.Infrastructure.Storage.Packing;
 using BinStash.Infrastructure.Storage.Stats;
 using Blake3;
+using Microsoft.Extensions.Logging;
 
 namespace BinStash.Infrastructure.Storage;
 
@@ -49,6 +52,21 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     /// </summary>
     public IReadOnlyList<string> RebuildFailures => _rebuildFailures.ToArray();
 
+    private readonly ConcurrentBag<string> _rebuildSkipped = new();
+
+    /// <summary>
+    /// Damaged pack ranges the most recent rebuild skipped (<c>category/prefix: pack@offset+length: reason</c>).
+    /// The rebuild indexed every valid entry around them; objects whose bytes lay in a skipped
+    /// range are unreadable and must be re-uploaded.
+    /// </summary>
+    public IReadOnlyList<string> RebuildSkippedEntries => _rebuildSkipped.ToArray();
+
+    /// <summary>
+    /// Degraded buckets and crash repairs reported by this store's bucket handlers. A degraded
+    /// bucket refuses GC purge and compaction until an index rebuild of it succeeds.
+    /// </summary>
+    public StoreIntegrityMonitor Integrity { get; } = new(StoreDiagnostics.CreateLogger<ObjectStore>());
+
     /// <param name="basePath">Root directory of the store.</param>
     /// <param name="maxOpenHandlers">Upper bound on simultaneously open bucket handlers.</param>
     /// <param name="maxPackSize">
@@ -66,16 +84,60 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         _basePath = basePath;
         _maxPackSize = maxPackSize;
 
+        // First, before anything is read or written: one process per store. Everything below —
+        // and every write this instance will make — assumes it is the only writer.
+        _storeLock = StoreLock.Acquire(basePath);
+
+        try
+        {
+            // Safe only because the lock is held and no bucket handler exists yet (the handler
+            // cache is created below): no writer can be mid-write anywhere in this tree, so any
+            // temp file present now was stranded by a crash. This is the one point where that
+            // holds for the whole store — a bucket opened later could, in principle, race a
+            // handler for the same bucket that the LRU cache is still disposing.
+            //
+            // Release definitions, index logs, segments, bloom filters, degraded and retired
+            // markers and rewritten packs all go through DurableFile, so one sweep for its
+            // suffix covers them. A temp file is only ever the not-yet-renamed copy; the final
+            // file still holds its previous content (or does not exist yet), so deleting the temp
+            // can never lose data.
+            OrphanTempFilesRemoved = DurableFile.DeleteOrphanTempFiles(basePath)
+                                     + IndexedPackFileHandler.DeleteLegacyIndexTempFiles(basePath);
+
+            if (OrphanTempFilesRemoved > 0)
+                Integrity.Logger.LogWarning("Store {Store}: removed {Count} temp file(s) left by writes a crash interrupted", basePath, OrphanTempFilesRemoved);
+        }
+        catch
+        {
+            _storeLock.Dispose();
+            throw;
+        }
+
         _handlerCache = new AsyncLruHandlerCache<HandlerCacheKey>(maxOpenHandlers, CreateHandler);
     }
+
+    private const string ReleasesDirectoryName = "Releases";
+
+    private readonly StoreLock _storeLock;
+    private int _disposed;
+
+    /// <summary>The store root this instance was opened on.</summary>
+    public string BasePath => _basePath;
+
+    /// <summary>
+    /// How many temp files of interrupted durable writes (release definitions, index files,
+    /// markers, rewritten packs) were removed when this store was opened. Non-zero means the
+    /// previous process died mid-write.
+    /// </summary>
+    public int OrphanTempFilesRemoved { get; }
 
     private IndexedPackFileHandler CreateHandler(HandlerCacheKey key)
     {
         return key.Category switch
         {
-            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash),
+            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash, Integrity),
 
-            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash),
+            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash, Integrity),
 
             _ => throw new NotSupportedException($"Unknown handler category '{key.Category}'.")
         };
@@ -142,6 +204,7 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     public async Task<bool> RebuildStorageAsync()
     {
         _rebuildFailures.Clear();
+        _rebuildSkipped.Clear();
 
         // Phase 1: relocate any file-def entries that are in the wrong prefix bucket
         // (can happen when upgrading from the old StorageKey-keyed store to FileHash-keyed).
@@ -161,9 +224,134 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         return results.All(static x => x);
     }
     
+    /// <summary>
+    /// Read-only verification of every bucket (see <see cref="IndexedPackFileHandler.VerifyAsync"/>),
+    /// one report per bucket in prefix order, chunks first. Buckets without data report empty.
+    /// </summary>
+    public async Task VerifyAsync(IProgress<StoreVerifyBucketReport> progress, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(progress);
+
+        foreach (var category in new[] { GcObjectCategory.Chunk, GcObjectCategory.FileDefinition })
+        {
+            foreach (var prefix in Prefixes)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var bucket = new GcBucketId(category, prefix);
+                var name = $"{CategoryName(category)}/{prefix}";
+
+                if (!BucketHasData(bucket))
+                {
+                    progress.Report(new StoreVerifyBucketReport(name, 0, 0, []));
+                    continue;
+                }
+
+                StoreVerifyBucketReport report;
+                try
+                {
+                    using var lease = await AcquireGcHandlerAsync(bucket, cancellationToken).ConfigureAwait(false);
+                    report = await lease.Handler.VerifyAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    report = new StoreVerifyBucketReport(name, 0, 0,
+                        [new StoreVerifyFinding(name, StoreVerifyFindingKinds.UnreadableBucket, null, null, $"{ex.GetType().Name}: {ex.Message}")]);
+                }
+
+                progress.Report(report);
+            }
+        }
+    }
+
+    /// <inheritdoc cref="WhyBucketUnavailable(string, string)"/>
+    public string? WhyBucketUnavailable(string bucket) => WhyBucketUnavailable(_basePath, bucket);
+
+    /// <summary>
+    /// Why the directory holding <paramref name="bucket"/> (<c>chunks/abc</c> or <c>fileDefs/abc</c>)
+    /// cannot be trusted right now, or <see langword="null"/> when it can: the store root, the
+    /// category directory and the bucket directory must exist, and the bucket directory must not be
+    /// empty (its index lives there next to the packs).
+    /// </summary>
+    /// <remarks>
+    /// A read that fails because a pack is missing proves the object lost only while the storage
+    /// around it is present. When the directory itself is gone or emptied — an unmounted volume, a
+    /// wrong or swapped path, a share that dropped mid-run — every object in it fails the same way,
+    /// and acting on that as data loss would strip the catalogue of a whole store.
+    /// </remarks>
+    internal static string? WhyBucketUnavailable(string basePath, string bucket)
+    {
+        var slash = bucket.IndexOf('/');
+        var prefix = slash < 0 ? "" : bucket[(slash + 1)..];
+        var category = slash < 0 ? null : bucket[..slash] switch
+        {
+            "chunks" => "Chunks",
+            "fileDefs" => "FileDefs",
+            _ => null
+        };
+
+        if (category is null || prefix.Length < 2)
+            return $"'{bucket}' is not a bucket of this store";
+        if (!Directory.Exists(basePath))
+            return $"the store root '{basePath}' does not exist";
+
+        var categoryPath = Path.Combine(basePath, category);
+        if (!Directory.Exists(categoryPath))
+            return $"the store directory '{categoryPath}' does not exist";
+
+        var bucketPath = Path.Combine(categoryPath, prefix[..2]);
+        if (!Directory.Exists(bucketPath))
+            return $"the bucket directory '{bucketPath}' does not exist";
+        if (!Directory.EnumerateFileSystemEntries(bucketPath).Any())
+            return $"the bucket directory '{bucketPath}' is empty";
+
+        return null;
+    }
+
+    /// <summary>Whether the chunk index resolves <paramref name="hashHex"/>; reads no pack bytes.</summary>
+    public async Task<bool> ContainsChunkAsync(string hashHex)
+    {
+        using var lease = await AcquireChunkHandlerAsync(hashHex[..3]).ConfigureAwait(false);
+        return await lease.Handler.ContainsAsync(Hash32.FromHexString(hashHex)).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The chunks among <paramref name="hashes"/> the store cannot serve, decided from the index
+    /// and pack file lengths alone — no pack entry is read (see
+    /// <see cref="IndexedPackFileHandler.FindNotStoredAsync"/>). Lookups are grouped by bucket, so
+    /// each bucket handler is leased once per call, and buckets are visited in parallel.
+    /// </summary>
+    /// <remarks>
+    /// The lookups themselves take microseconds; what costs is opening a bucket that is not in the
+    /// handler cache (loading its index, validating its append-pack tail). A release of tens of
+    /// thousands of chunks touches nearly all 4096 chunk buckets, far more than the cache holds,
+    /// so the opens dominate and are spread over the cores.
+    /// </remarks>
+    public async Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(hashes);
+
+        var buckets = hashes.Distinct().GroupBy(static h => h.ToHexString()[..3], StringComparer.Ordinal).ToList();
+        var notStored = new ConcurrentBag<Hash32>();
+
+        await Parallel.ForEachAsync(buckets,
+            new ParallelOptions { MaxDegreeOfParallelism = LookupParallelism, CancellationToken = ct },
+            async (bucket, token) =>
+            {
+                using var lease = await AcquireChunkHandlerAsync(bucket.Key, token).ConfigureAwait(false);
+                foreach (var hash in await lease.Handler.FindNotStoredAsync(bucket, token).ConfigureAwait(false))
+                    notStored.Add(hash);
+            }).ConfigureAwait(false);
+
+        return notStored.ToList();
+    }
+
+    private static int LookupParallelism => Math.Clamp(Environment.ProcessorCount, 2, 16);
+
     public async Task<bool> RebuildStorageWithProgressAsync(IProgress<bool> progress, CancellationToken cancellationToken)
     {
         _rebuildFailures.Clear();
+        _rebuildSkipped.Clear();
 
         // Phase 1: relocate any file-def entries that are in the wrong prefix bucket.
         // Progress is not reported for this phase (it is a prerequisite scan, not a per-bucket step).
@@ -264,16 +452,16 @@ public class ObjectStore : IDisposable, IAsyncDisposable
 
                 foreach (var packFile in packFiles)
                 {
-                    await using var fs = new FileStream(
-                        packFile,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.Read,
-                        bufferSize: 128 * 1024,
-                        options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+                    // Tolerant scan: a torn tail or a rotted entry in one FileDef pack must not
+                    // abort the whole store rebuild before any bucket has been re-indexed.
+                    using var handle = File.OpenHandle(packFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+                    var packLength = RandomAccess.GetLength(handle);
 
-                    await foreach (var entry in PackFileEntry.ReadAllEntriesAsync(fs, ignoreChecks: true, cancellationToken).ConfigureAwait(false))
+                    await foreach (var entry in PackFileEntry.ScanAsync(handle, 0, packLength, decompress: true, cancellationToken).ConfigureAwait(false))
                     {
+                        if (!entry.IsValid)
+                            continue; // reported by the bucket's own index rebuild
+
                         Hash32 fileHash;
                         try
                         {
@@ -337,7 +525,12 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         try
         {
             using var lease = await _handlerCache.AcquireAsync(new HandlerCacheKey(category, prefix)).ConfigureAwait(false);
-            if (await lease.Handler.RebuildIndexFile().ConfigureAwait(false))
+            var ok = await lease.Handler.RebuildIndexFile().ConfigureAwait(false);
+
+            foreach (var skipped in lease.Handler.LastRebuildSkipped)
+                _rebuildSkipped.Add($"{category}/{prefix}: {skipped}");
+
+            if (ok)
                 return true;
 
             _rebuildFailures.Add(DescribeRebuildFailure(category, prefix, lease.Handler.LastRebuildError));
@@ -385,11 +578,36 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         return await lease.Handler.WriteIndexedDataAsync(hash, chunkData).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Reads a chunk and verifies that its bytes hash to <paramref name="hash"/>.
+    /// </summary>
+    /// <remarks>
+    /// The pack entry's own checksum only proves the entry is intact, not that it is the entry
+    /// that was asked for: an index entry pointing at another chunk's (intact) entry would
+    /// otherwise serve that chunk's bytes without any error. Hashing the decompressed bytes
+    /// closes that gap end to end. It is done after the lease is released, so the bucket
+    /// handler is not held while hashing.
+    /// </remarks>
+    /// <exception cref="ContentIntegrityException">The stored bytes do not hash to <paramref name="hash"/>.</exception>
     public async Task<byte[]> ReadChunkAsync(string hash)
     {
+        var expected = Hash32.FromHexString(hash);
         var prefix = hash[..3];
-        using var lease = await AcquireChunkHandlerAsync(prefix).ConfigureAwait(false);
-        return await lease.Handler.ReadIndexedDataAsync(Hash32.FromHexString(hash)).ConfigureAwait(false);
+
+        byte[] data;
+        using (var lease = await AcquireChunkHandlerAsync(prefix).ConfigureAwait(false))
+            data = await lease.Handler.ReadIndexedDataAsync(expected).ConfigureAwait(false);
+
+        var actual = ComputeHash(data);
+        if (actual != expected)
+        {
+            throw new ContentIntegrityException(ContentObjectKind.Chunk, expected, actual,
+                $"Chunk {expected.ToHexString()} failed content verification: the stored bytes " +
+                $"({data.Length} bytes) hash to {actual.ToHexString()}. The index entry points at the wrong " +
+                $"data or the stored entry is corrupt (store '{_basePath}').");
+        }
+
+        return data;
     }
 
     /// <summary>
@@ -416,39 +634,120 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// Replaces the stored file definition for the file <paramref name="blob"/> describes with
+    /// <paramref name="blob"/>, even though the stored one is an intact entry.
+    /// </summary>
+    /// <remarks>
+    /// Only for a caller that has proven the stored definition does not reassemble to its file
+    /// and that <paramref name="blob"/> does (the ingest paths do both before calling this). A
+    /// damaged entry needs no such proof: <see cref="WriteFileDefinitionAsync"/> repairs it.
+    /// </remarks>
+    /// <returns>Whether a new entry was written (identical bytes are not stored twice).</returns>
+    public async Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> blob, string reason)
+    {
+        var fileHash = FileDefinitionRecord.Deserialize(blob.Span).FileHash;
+        using var lease = await AcquireFileDefHandlerAsync(fileHash.ToHexString()[..3]).ConfigureAwait(false);
+        return await lease.Handler.ReplaceIndexedDataAsync(fileHash, blob, reason).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Retrieves the raw <c>FileDefinitionRecord</c> blob by its file-content hash
     /// (BLAKE3 of the original file bytes).
     /// </summary>
+    /// <remarks>
+    /// The record carries the file hash it describes, which is also its index key; a record whose
+    /// embedded hash differs from the one requested is another file's definition (a misdirected
+    /// index entry) and is rejected rather than returned. This cannot prove the chunk list itself
+    /// is right — that is checked when the file is reassembled and hashed.
+    /// </remarks>
+    /// <exception cref="ContentIntegrityException">The stored record describes a different file.</exception>
     public async Task<byte[]> ReadFileDefinitionBlobAsync(Hash32 fileHash)
     {
         var prefix = fileHash.ToHexString()[..3];
-        using var lease = await AcquireFileDefHandlerAsync(prefix).ConfigureAwait(false);
-        return await lease.Handler.ReadIndexedDataAsync(fileHash).ConfigureAwait(false);
+
+        byte[] blob;
+        using (var lease = await AcquireFileDefHandlerAsync(prefix).ConfigureAwait(false))
+            blob = await lease.Handler.ReadIndexedDataAsync(fileHash).ConfigureAwait(false);
+
+        var embedded = FileDefinitionRecord.Deserialize(blob).FileHash;
+        if (embedded != fileHash)
+        {
+            throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, embedded,
+                $"File definition {fileHash.ToHexString()} failed content verification: the stored record " +
+                $"describes file {embedded.ToHexString()} instead (store '{_basePath}').");
+        }
+
+        return blob;
     }
 
     // Keep the string-key overload for convenience (used by LocalFolderChunkStoreStorage).
     public Task<byte[]> ReadFileDefinitionBlobAsync(string fileHashHex)
         => ReadFileDefinitionBlobAsync(Hash32.FromHexString(fileHashHex));
 
-    public async Task WriteReleasePackageAsync(ReadOnlyMemory<byte> releasePackageData)
+    /// <summary>
+    /// Stores a release definition under its content address, BLAKE3 of its bytes.
+    /// </summary>
+    /// <remarks>
+    /// Durable on return (temp file, fsync, atomic rename, directory fsync — see
+    /// <see cref="DurableFile"/>). Callers commit the release row naming this hash only after
+    /// this returns: a row committed ahead of a definition still in the OS write-back cache is
+    /// exactly what a power loss turns into a release with no definition.
+    /// </remarks>
+    /// <returns>The content address (lower-case hex) the definition was stored under.</returns>
+    public async Task<string> WriteReleasePackageAsync(ReadOnlyMemory<byte> releasePackageData, CancellationToken ct = default)
     {
         var hash = ComputeHash(releasePackageData.Span).ToHexString();
-        var folder = Path.Join(_basePath, "Releases", hash[..3]);
-        Directory.CreateDirectory(folder);
-        var filePath = Path.Join(folder, $"{hash}.rdef");
-        await File.WriteAllBytesAsync(filePath, releasePackageData);
+        await DurableFile.WriteAsync(ReleasePackagePath(hash), releasePackageData, ct).ConfigureAwait(false);
+        return hash;
     }
 
+    /// <summary>
+    /// Reads a release definition and verifies it against its content address.
+    /// </summary>
+    /// <exception cref="ReleasePackageIntegrityException">
+    /// The bytes on disk do not hash to <paramref name="hash"/>. A definition is a dense binary
+    /// format in which most single-bit flips still decode into a different, valid-looking
+    /// release, so an unverified read would serve wrong paths, lengths or hashes silently.
+    /// </exception>
     public async Task<byte[]> ReadReleasePackageAsync(string hash)
     {
-        var folder = Path.Join(_basePath, "Releases", hash[..3]);
+        var folder = Path.Join(_basePath, ReleasesDirectoryName, hash[..3]);
         if (!Directory.Exists(folder))
             throw new DirectoryNotFoundException(folder);
         var filePath = Path.Join(folder, $"{hash}.rdef");
         if (!File.Exists(filePath))
             throw new FileNotFoundException(filePath);
-        return await File.ReadAllBytesAsync(filePath);
+
+        var data = await File.ReadAllBytesAsync(filePath).ConfigureAwait(false);
+        VerifyReleasePackage(hash, data, filePath);
+        return data;
     }
+
+    /// <summary>
+    /// Checks <paramref name="data"/> against the content address it was requested by.
+    /// </summary>
+    /// <remarks>
+    /// Every definition this store has written since it switched to BLAKE3 (July 2025) is named
+    /// by BLAKE3 of its bytes, and the release row records the same value, so this protects
+    /// every existing file without a format change. Definitions written before that switch were
+    /// named by SHA-256; they are accepted when SHA-256 matches instead, so such a store stays
+    /// readable.
+    /// </remarks>
+    internal static void VerifyReleasePackage(string expectedHash, ReadOnlySpan<byte> data, string pathForError)
+    {
+        var actual = ComputeHash(data).ToHexString();
+        if (string.Equals(actual, expectedHash, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var legacy = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+        if (string.Equals(legacy, expectedHash, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        throw new ReleasePackageIntegrityException(expectedHash, actual, pathForError);
+    }
+
+    private string ReleasePackagePath(string hash)
+        => Path.Join(_basePath, ReleasesDirectoryName, hash[..3], $"{hash}.rdef");
     
     /// <summary>
     /// Enumerates every stored release package. Streams the directory rather than materialising
@@ -780,6 +1079,25 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         // Malformed — stop gracefully
     }
     
-    public void Dispose() => _handlerCache.DisposeAsync().AsTask().GetAwaiter().GetResult();
-    public ValueTask DisposeAsync() => _handlerCache.DisposeAsync();
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        // A disposed store must not be handed out again by the process-wide cache: it would
+        // have no handlers and, more importantly, no lock.
+        ObjectStoreManager.Forget(this);
+
+        try
+        {
+            await _handlerCache.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            // Last: the lock covers every write the handlers might still flush on dispose.
+            _storeLock.Dispose();
+        }
+    }
 }

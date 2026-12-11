@@ -20,6 +20,7 @@ using BinStash.Server.GraphQL.Features.Jobs;
 using BinStash.Server.GraphQL.Features.Releases;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.StorageClasses;
 using BinStash.Server.GraphQL.Features.Tenants;
 using BinStash.Server.GraphQL.Features.Traffic;
@@ -90,6 +91,9 @@ public class Query
 
     public Task<GcConfigGql> GetGcConfig([Service] InstanceQueryService service)
         => service.GetGcConfigAsync();
+
+    public Task<SsoConfigGql> GetSsoConfig([Service] SsoConfigService service)
+        => service.GetConfigAsync();
 
     public Task<List<StorageClassDetailsGql>> GetStorageClasses([Service] StorageClassQueryService service, CancellationToken cancellationToken)
         => service.GetStorageClassesAsync(cancellationToken);

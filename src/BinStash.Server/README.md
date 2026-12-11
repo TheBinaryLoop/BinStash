@@ -1,5 +1,5 @@
 ﻿### Chunk Store
-The chunk store is a component of the BinStash server that manages the storage and retrieval of data chunks. Deduplication is only applied to chunks in the same chunk store. This means that chunks with the same hash will only be stored once within a chunk store. Chunk stores can be of type LocalStorage(local disk), S3(Amazon S3, or compatible storage).
+The chunk store is a component of the BinStash server that manages the storage and retrieval of data chunks. Deduplication is only applied to chunks in the same chunk store. This means that chunks with the same hash will only be stored once within a chunk store. The only chunk store type is `Local`: a folder on the server's disk, which must lie inside the configured `Storage:AllowedRootPath`. There is no S3 or other object-storage backend.
 
 ### Repository
 A repository is a logical grouping of releases. It can be thought of as a project or application. Each repository can have multiple releases, and each release can contain multiple files (binaries).

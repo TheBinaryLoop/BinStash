@@ -29,11 +29,19 @@ public partial class AnalyzeChunkerCommand : ICommand
     public async ValueTask ExecuteAsync(IConsole console)
     {
         if (!Directory.Exists(TargetFolder))
-            throw new DirectoryNotFoundException($"The specified target folder '{TargetFolder}' does not exist.");
+            throw new CommandException($"The specified target folder '{TargetFolder}' does not exist.");
 
-        var chunker = new FastCdcChunker(0, 0, 0);
-        var recommendation = await chunker.RecommendChunkerSettingsForTargetAsync(TargetFolder, ChunkAnalysisTarget.Dedupe, console.WriteLine, console.RegisterCancellationHandler());
-        
+        RecommendationResult recommendation;
+        try
+        {
+            recommendation = await FastCdcChunker.RecommendSettingsAsync(TargetFolder, ChunkAnalysisTarget.Dedupe, console.WriteLine, console.RegisterCancellationHandler());
+        }
+        catch (InvalidOperationException ex)
+        {
+            // No files, or only empty ones: a usage problem, not a crash.
+            throw new CommandException(ex.Message, innerException: ex);
+        }
+
         await console.Output.WriteLineAsync("Recommended Chunker Settings:");
         await console.Output.WriteLineAsync(recommendation.Summary);
     }

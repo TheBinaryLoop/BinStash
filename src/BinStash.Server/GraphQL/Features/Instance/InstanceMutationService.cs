@@ -16,6 +16,7 @@
 using System.Globalization;
 using BinStash.Core.Auth.Instance;
 using BinStash.Server.Email;
+using BinStash.Server.Email.Providers;
 using BinStash.Server.GraphQL.Auth;
 using Microsoft.AspNetCore.Authorization;
 
@@ -106,7 +107,15 @@ public sealed class InstanceMutationService
         {
             if (input.Smtp.Host is not null) updates["Email:Smtp:Host"] = input.Smtp.Host;
             if (input.Smtp.Username is not null) updates["Email:Smtp:Username"] = input.Smtp.Username;
-            if (input.Smtp.Security is not null) updates["Email:Smtp:Security"] = input.Smtp.Security;
+            if (input.Smtp.Security is not null)
+            {
+                // Rejected at save time rather than at the next send, where the only feedback
+                // would be a failed registration or password-reset mail.
+                if (!SmtpConnectionOptions.IsSupportedSecurity(input.Smtp.Security))
+                    errors.Add($"Security must be one of: {string.Join(", ", SmtpConnectionOptions.SupportedSecurityModes)}.");
+                else
+                    updates["Email:Smtp:Security"] = input.Smtp.Security;
+            }
             if (input.Smtp.Password is not null && !IsMask(input.Smtp.Password)) updates["Email:Smtp:Password"] = input.Smtp.Password;
             if (input.Smtp.Port is not null)
             {

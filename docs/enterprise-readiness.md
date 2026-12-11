@@ -66,6 +66,17 @@ store without its rows is opaque; rows without their store are dangling referenc
 Wanted: a documented procedure, a point-in-time-consistency approach, a rehearsed restore, and
 stated RPO/RTO. Until a restore has actually been performed, assume it does not work.
 
+**Status:** an offline procedure (stop → `pg_dump` → copy every store → start) with scripts in
+`tooling/backup/` is documented in [backup-and-restore.md](backup-and-restore.md), including
+why a live copy is not safe with the current code. It was rehearsed end to end on the dev harness
+(byte-identical downloads after a full destroy and restore). Still open: a rehearsal on the
+pilot's Linux/systemd host, and a lower-downtime (snapshot-based) variant for large stores.
+`backup.ps1` takes the same exclusive store lock the server holds (`.binstash.lock`), so it
+refuses to copy a store a running server has open, and no server can open the store mid-copy.
+After a restore, run the *Verify* chunk-store job: it checks every pack entry and index entry,
+names the releases affected by any damage, and removes the catalogue rows of the damaged objects so
+that republishing those releases repairs the store (data-integrity assessment F15, F16, B4).
+
 ### Deployment artifacts
 
 Today there is one `Dockerfile` with no `HEALTHCHECK`, no labels, no SBOM, no signing, and no
@@ -83,19 +94,32 @@ One Windows Jenkins pipeline, no container build or publish stage, no release ar
 
 ### Tests
 
-There are no integration or end-to-end tests. `Server.Tests` uses EF Core InMemory, which
+There are no integration or end-to-end tests in CI. `Server.Tests` uses EF Core InMemory, which
 **does not reproduce Npgsql query translation** — this has already cost one runtime failure
 that a full green suite did not catch (a projection into a named type before `GroupBy`). The
 on-disk format has no round-trip test across versions, and nothing exercises CLI → gRPC → pack
 → download end to end.
 
-Wanted: a Testcontainers-backed PostgreSQL suite for anything that issues a query, and one
-end-to-end ingest/download test.
+**Status (2026-12-11):**
+- **PostgreSQL.** The first PostgreSQL-backed tests exist:
+  `Ingest/CatalogueRowConflictTests.Postgres_*` create and drop a scratch database. They run
+  only when `BINSTASH_TEST_POSTGRES` names a server and are skipped otherwise, which today
+  includes CI.
+- **CLI.** A `BinStash.Cli.Tests` project now exists and runs in the Jenkins test stage.
+- **Storage.** The store's crash and damage handling has on-disk regression tests: torn tails,
+  degraded buckets, rebuild over damage, repair by re-upload, GC compaction over damage, and pack
+  rewrite.
+- **End to end.** The data-integrity fixes were verified against a real server, PostgreSQL and
+  the CLI by hand (see the data-integrity assessment). That run is not automated.
+
+Wanted: run the PostgreSQL tests in CI (Testcontainers, or a service container), extend them to
+anything that issues a query, and one automated end-to-end ingest/download test.
 
 ### Loose ends
 
 - `BinStash.StoreMigration` is not in `BinStash.slnx`, so the tool the backward-compatibility
-  guarantee depends on is neither built nor tested by CI.
+  guarantee depends on is neither built nor tested by CI. It does take the store lock for its
+  whole run, so it can no longer touch a store a server holds.
 - REST paths are unversioned and gRPC has no version negotiation. `VersionGateMiddleware`
   forces CLI upgrades but there is no reciprocal "server supports CLI N-1" contract.
 - Migrations auto-apply at startup with no down-path, so rollback after a schema change is
@@ -115,7 +139,9 @@ The two genuinely architectural pieces. They are independent and can run in para
 to a filesystem path with a memory-mapped LSM index and a process-local handle cache. Two
 server replicas cannot safely share one store, and capacity is capped at one volume.
 
-The CLI already advertises a backend that does not exist: `--type` help says `(Local, S3)`.
+The CLI's `chunk-store add --type` help used to advertise `(Local, S3)`; it now lists `Local`
+only, and any other value is rejected with the valid choices. Keep the help in step with
+`ChunkStoreType` when a second backend lands.
 
 This is not an adapter. The pack/idx design translates, but the LSM index, the 4 GiB rotation
 and the atomic temp-then-rename all assume POSIX semantics. Expect to rework the index layer,
@@ -123,7 +149,15 @@ not just implement `IChunkStoreStorage`.
 
 ### 3b. Multi-replica readiness
 
-Nothing coordinates today — no leader election, no advisory locks, no distributed anything.
+Almost nothing coordinates today — no leader election, no distributed anything. Two narrow
+exceptions:
+- A local chunk store is held exclusively by one process (`.binstash.lock`). A second replica
+  pointed at the same store refuses to start instead of corrupting it.
+- `ChunkStoreJobGate` checks and inserts GC, rebuild, verify and release-upgrade jobs under a
+  PostgreSQL advisory lock, so two replicas cannot queue conflicting maintenance jobs for one
+  store.
+
+Neither makes multiple replicas work; they only make the failure loud.
 
 | Component | Failure with two or more replicas |
 |---|---|
@@ -149,16 +183,20 @@ Each of these is a hard blocker for some class of customer.
 
 ### SSO — OIDC and SAML
 
-Zero references in the codebase. This is the first question on every enterprise procurement
-checklist. Also missing: SCIM provisioning and IdP group → tenant-role mapping.
+**OIDC is implemented** (`Auth/Sso/*`, CLI loopback login, see [sso-oidc.md](sso-oidc.md)),
+including just-in-time provisioning and an option to disable password login for non-admins.
+Still missing: SAML, SCIM provisioning, and IdP group → tenant-role mapping.
+
+Account lifecycle: instance admins can disable, enable and anonymise users, which ends sessions
+and revokes refresh tokens at once; disabled service accounts are refused. Local TOTP 2FA is
+not enforced at password login (see [iso27001-assessment.md](iso27001-assessment.md), G2), so
+MFA has to come from the IdP for now.
 
 ### SMTP
 
-`EmailSettings` has a full `Smtp` shape, the GraphQL mutation persists host, port, username,
-password and security, and the UI exposes it — but `EmailSenderImplementation.GetEmailProvider()`
-has cases for `"Brevo"` and `"None"` only, so selecting SMTP throws *Unsupported email provider*.
-An on-premises or air-gapped install cannot send mail at all, and it currently looks like a
-working feature to anyone evaluating it. Small fix, disproportionate impact.
+**Implemented** (`Email/Providers/SmtpEmailProvider.cs`, MailKit), so an on-premises install can
+send mail through its own relay. Admin-created users with an initial password also work without
+any mail setup.
 
 ### Secrets
 
@@ -172,8 +210,9 @@ encryptor configured` at startup). Acceptable if the database is encrypted at re
 
 ### JWT
 
-HS256 with a symmetric key from configuration, `ValidateAudience = false`, no `kid`, no
-rotation, no JWKS, and no access-token revocation path. Asymmetric signing with rotation is
+HS256 with a symmetric key from configuration, issuer `Auth:Jwt:Issuer` (default `binstash`), `ValidateAudience = false`, no `kid`, no
+rotation, no JWKS. Access tokens carry a hash of the security stamp, so disabling a user or
+changing a password invalidates them on the next request. Asymmetric signing with rotation is
 table stakes for an enterprise security review.
 
 ### Encryption at rest and CMK
@@ -194,15 +233,15 @@ employee's active tokens.
 
 ### Documentation
 
-`README.md` links `docs/architecture.md`, `docs/cli-reference.md`, `docs/file-format.md`,
-`docs/performance.md` and `docs/faq.md`. This file is currently the only thing in `docs/`.
-Also absent: install guide, ops runbook, security whitepaper, `SECURITY.md`, `CONTRIBUTING.md`,
+`README.md` no longer links the `docs/architecture.md`, `docs/cli-reference.md`,
+`docs/file-format.md`, `docs/performance.md` and `docs/faq.md` pages it used to promise; none of
+them were ever written, and the CLI reference is `--help` for now. Also absent: install guide, ops runbook, security whitepaper, `SECURITY.md`, `CONTRIBUTING.md`,
 `CHANGELOG.md`.
 
 ### Commercial and legal
 
-`LICENSE-COMMERCIAL.md` is a stub with a placeholder contact address (`lukas.essmann@example.com`,
-mirrored in `README.md`). There is no license-key or entitlement mechanism for **paid
+`LICENSE-COMMERCIAL.md` is a short notice with a contact address (also in `README.md`), not
+actual licence terms. There is no license-key or entitlement mechanism for **paid
 self-hosted** — the billing plugin is a SaaS metering path, not an entitlement check — so there
 is currently no way to sell or enforce a commercial on-premises licence. No ToS, DPA, privacy
 policy, SLA, sub-processor list or security whitepaper.

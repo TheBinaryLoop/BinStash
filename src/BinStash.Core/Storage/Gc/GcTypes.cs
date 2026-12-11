@@ -124,4 +124,14 @@ public readonly record struct GcReleasePackageRef(string HashHex, long Bytes, Da
 /// <param name="PacksDeleted">Pack files unlinked.</param>
 /// <param name="BytesFreed">Bytes returned to the filesystem.</param>
 /// <param name="PacksStillDraining">Pack files whose drain window has not elapsed yet.</param>
-public readonly record struct GcPurgeResult(int PacksDeleted, long BytesFreed, int PacksStillDraining);
+public readonly record struct GcPurgeResult(int PacksDeleted, long BytesFreed, int PacksStillDraining)
+{
+    /// <summary>
+    /// Buckets whose purge was refused because their index is known to be incomplete
+    /// (degraded). Nothing in them was deleted; they need an index rebuild first.
+    /// </summary>
+    public int BucketsRefused { get; init; }
+
+    /// <summary>The refused buckets (<c>category/prefix</c>), for the run's warnings.</summary>
+    public IReadOnlyList<string> RefusedBuckets { get; init; } = [];
+}

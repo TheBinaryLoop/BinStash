@@ -6,6 +6,8 @@
         <Nullable>enable</Nullable>
         <Configurations>Debug;Release</Configurations>
         <Platforms>AnyCPU;x64</Platforms>
+        <!-- LibraryImport (Storage/Durability/NativeFileSystem.cs) generates unsafe marshalling stubs. -->
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     </PropertyGroup>
 
     <ItemGroup>
@@ -14,10 +16,10 @@
 
     <ItemGroup>
       <PackageReference Include="Handlebars.Net" Version="2.4.3" />
-      <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" Version="10.0.12" />
-      <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="10.0.12" />
+      <PackageReference Include="Microsoft.AspNetCore.DataProtection.EntityFrameworkCore" Version="10.0.16" />
+      <PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" Version="10.0.16" />
       <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
-      <PackageReference Include="System.IO.Hashing" Version="10.0.12" />
+      <PackageReference Include="System.IO.Hashing" Version="10.0.16" />
       <PackageReference Include="ZstdNetNGX" Version="1.0.0" />
     </ItemGroup>
 
@@ -32,6 +34,11 @@
     <ItemGroup>
         <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
             <_Parameter1>BinStash.StoreMigration</_Parameter1>
+        </AssemblyAttribute>
+        <!-- Storage durability helpers (Storage/Durability) are internal; their crash-safety
+             properties are tested directly there, as there is no separate Infrastructure test project. -->
+        <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+            <_Parameter1>BinStash.Server.Tests</_Parameter1>
         </AssemblyAttribute>
         <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
             <_Parameter1>BinStash.RepackFileDefs</_Parameter1>

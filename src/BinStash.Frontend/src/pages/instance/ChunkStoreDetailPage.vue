@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Hammer, RefreshCw, ShieldOff, Trash2 } from '@lucide/vue'
+import { Hammer, RefreshCw, ShieldCheck, ShieldOff, Trash2 } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
@@ -24,6 +24,7 @@ import {
   GcConfigDocument,
   RebuildChunkStoreDocument,
   UpgradeChunkStoreDocument,
+  VerifyChunkStoreDocument,
 } from '@/graphql/generated'
 import { errorMessage } from '@/lib/errors'
 import { jobTypeLabel } from '@/lib/jobs'
@@ -104,10 +105,22 @@ const REFETCH = { refetchQueries: ['BackgroundJobs'] }
 const { mutate: rebuild, loading: rebuilding } = useMutation(RebuildChunkStoreDocument, REFETCH)
 const { mutate: upgrade, loading: upgrading } = useMutation(UpgradeChunkStoreDocument, REFETCH)
 const { mutate: collect, loading: collecting } = useMutation(CollectChunkStoreGarbageDocument, REFETCH)
+const { mutate: verify, loading: verifying } = useMutation(VerifyChunkStoreDocument, REFETCH)
 
 const rebuildOpen = ref(false)
 const upgradeOpen = ref(false)
 const collectOpen = ref(false)
+const verifyOpen = ref(false)
+
+async function confirmVerify() {
+  try {
+    await verify({ chunkStoreId: chunkStoreId.value })
+    verifyOpen.value = false
+    toast.success('Integrity verify started.')
+  } catch (caught) {
+    toast.error(errorMessage(caught, 'Could not start the verify.'))
+  }
+}
 
 async function confirmRebuild() {
   try {
@@ -214,6 +227,15 @@ async function confirmCollect({ dryRun, skipReclaim }: { dryRun: boolean; skipRe
             >
               <RefreshCw class="size-4" />
               Rebuild index
+            </Button>
+            <Button
+              variant="outline"
+              class="gap-2"
+              :disabled="verifying || !!activeJob"
+              @click="verifyOpen = true"
+            >
+              <ShieldCheck class="size-4" />
+              Verify integrity
             </Button>
             <Button class="gap-2" :disabled="upgrading || !!activeJob" @click="upgradeOpen = true">
               <Hammer class="size-4" />
@@ -389,7 +411,14 @@ async function confirmCollect({ dryRun, skipReclaim }: { dryRun: boolean; skipRe
 
               <JobProgress :job="job" />
 
-              <p v-if="job.errorDetails" class="text-destructive font-mono text-xs">
+              <!-- A job that completed can still carry details: warnings (a verify's unreferenced
+                   damaged ranges, a GC run that could not rewrite a pack). Those are not failures and
+                   must not read as one. -->
+              <p
+                v-if="job.errorDetails"
+                class="font-mono text-xs"
+                :class="job.status === 'Completed' ? 'text-warning' : 'text-destructive'"
+              >
                 {{ job.errorDetails }}
               </p>
             </li>
@@ -415,6 +444,21 @@ async function confirmCollect({ dryRun, skipReclaim }: { dryRun: boolean; skipRe
       <p class="text-muted-foreground text-sm">
         Re-reads every pack file to reconstruct the index. Existing releases stay readable while it
         runs, but the store will be under sustained I/O.
+      </p>
+    </ConfirmDialog>
+
+    <ConfirmDialog
+      v-model:open="verifyOpen"
+      title="Verify the store's integrity?"
+      confirm-label="Start verify"
+      @confirm="confirmVerify"
+    >
+      <p class="text-muted-foreground text-sm">
+        Reads every pack entry, checks its checksum and content hash, checks the index against the
+        packs, and lists the releases that reference a damaged or missing object. Stored data is not
+        changed; the catalogue entry of each object proven damaged or missing is removed, so
+        republishing the affected releases uploads it again and repairs the store. Findings and
+        affected releases appear in the job's details.
       </p>
     </ConfirmDialog>
 

@@ -65,7 +65,7 @@ public sealed class EmailSenderImplementation : IEmailSender<BinStashUser>, ITen
         
         var emailSettings = _emailSettings.CurrentValue;
         
-        var emailText = _templateRenderer.Render("PasswordResetLink", new
+        var emailText = _templateRenderer.Render("ResetPasswordLink", new
         {
             UserName = $"{user.FirstName} {(!string.IsNullOrEmpty(user.MiddleName) ? $"{user.MiddleName} " : string.Empty)}{user.LastName}",
             Email = email,
@@ -84,7 +84,7 @@ public sealed class EmailSenderImplementation : IEmailSender<BinStashUser>, ITen
         
         var emailSettings = _emailSettings.CurrentValue;
         
-        var emailText = _templateRenderer.Render("PasswordResetCode", new
+        var emailText = _templateRenderer.Render("ResetPasswordCode", new
         {
             UserName = $"{user.FirstName} {(!string.IsNullOrEmpty(user.MiddleName) ? $"{user.MiddleName} " : string.Empty)}{user.LastName}",
             Email = email,
@@ -134,53 +134,76 @@ public sealed class EmailSenderImplementation : IEmailSender<BinStashUser>, ITen
             "<p>This is a test email from BinStash.</p>" +
             "<p>If you received this message, your instance email configuration is working correctly.</p>";
 
-        return provider.SendEmailAsync("BinStash", emailSettings.Shared!.FromEmail!, recipientEmail, "BinStash email configuration test", emailText, emailSettings.Shared!.SupportEmail!);
+        return provider.SendEmailAsync("BinStash", emailSettings.Shared!.FromEmail!, recipientEmail, "BinStash email configuration test", emailText, emailSettings.Shared!.SupportEmail!, cancellationToken);
     }
 
 
     // Helpers
-    private IEmailProvider GetEmailProvider()
+
+    /// <summary>
+    /// Resolves and configures the provider for the settings as they are right now. Called per
+    /// send and read through <see cref="IOptionsMonitor{TOptions}.CurrentValue"/>, so a provider
+    /// change saved in the instance-settings UI applies without a restart.
+    /// </summary>
+    internal IEmailProvider GetEmailProvider()
     {
         var settings = _emailSettings.CurrentValue;
+        var providerName = settings.Provider?.Trim();
 
-        switch (settings.Provider)
+        if (string.Equals(providerName, "Brevo", StringComparison.OrdinalIgnoreCase))
         {
-            case "Brevo":
+            if (settings.Brevo == null)
             {
-                if (settings.Brevo == null)
-                {
-                    _logger.LogError("Brevo email provider selected but Brevo settings are missing.");
-                    throw new InvalidOperationException("Brevo settings must be provided when using the Brevo email provider.");
-                }
-                
-                EnsureSettingsPresent("Brevo",
-                    settings.Shared?.FromEmail,
-                    settings.Shared?.SupportEmail,
-                    settings.Brevo.ApiKey);
-
-                var provider = _serviceProvider.GetRequiredService<BrevoEmailProvider>();
-                provider.Setup(settings.Brevo.ApiKey);
-                
-                    /*new BrevoEmailProvider(
-                    _serviceProvider.GetRequiredService<ILogger<BrevoEmailProvider>>(),
-                    _serviceProvider.GetRequiredKeyedService<HttpClient>(typeof(BrevoEmailProvider)));*/
-                
-                
-                return provider;
+                _logger.LogError("Brevo email provider selected but Brevo settings are missing.");
+                throw new InvalidOperationException("Brevo settings must be provided when using the Brevo email provider.");
             }
-            case "None":
-                _logger.LogWarning("No email provider configured. Emails will not be sent.");
-                throw new InvalidOperationException("No email provider configured. Please configure an email provider to enable email functionality.");
-            
-            default:
-                _logger.LogError("Unsupported email provider configured: {Provider}", settings.Provider);
-                throw new InvalidOperationException($"Unsupported email provider: {settings.Provider}");
+
+            EnsureSettingsPresent("Brevo",
+                ("Email:Shared:FromEmail", settings.Shared?.FromEmail),
+                ("Email:Shared:SupportEmail", settings.Shared?.SupportEmail),
+                ("Email:Brevo:ApiKey", settings.Brevo.ApiKey));
+
+            var provider = _serviceProvider.GetRequiredService<BrevoEmailProvider>();
+            provider.Setup(settings.Brevo.ApiKey);
+            return provider;
         }
+
+        if (string.Equals(providerName, "Smtp", StringComparison.OrdinalIgnoreCase))
+        {
+            EnsureSettingsPresent("SMTP",
+                ("Email:Shared:FromEmail", settings.Shared?.FromEmail),
+                ("Email:Shared:SupportEmail", settings.Shared?.SupportEmail),
+                ("Email:Smtp:Host", settings.Smtp?.Host));
+
+            SmtpConnectionOptions options;
+            try
+            {
+                options = SmtpConnectionOptions.FromSettings(settings.Smtp);
+            }
+            catch (InvalidOperationException ex)
+            {
+                _logger.LogError(ex, "SMTP email provider selected but its settings are invalid.");
+                throw;
+            }
+
+            var provider = _serviceProvider.GetRequiredService<SmtpEmailProvider>();
+            provider.Setup(options);
+            return provider;
+        }
+
+        if (string.IsNullOrEmpty(providerName) || string.Equals(providerName, "None", StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogWarning("No email provider configured. Emails will not be sent.");
+            throw new InvalidOperationException("No email provider configured. Please configure an email provider to enable email functionality.");
+        }
+
+        _logger.LogError("Unsupported email provider configured: {Provider}", settings.Provider);
+        throw new InvalidOperationException($"Unsupported email provider: {settings.Provider}");
     }
-    
-    private void EnsureSettingsPresent(string provider, params string?[] requiredFields)
+
+    private void EnsureSettingsPresent(string provider, params (string Name, string? Value)[] requiredFields)
     {
-        var missingFields = requiredFields.Where(string.IsNullOrWhiteSpace).ToArray();
+        var missingFields = requiredFields.Where(f => string.IsNullOrWhiteSpace(f.Value)).Select(f => f.Name).ToArray();
         if (missingFields.Length > 0)
         {
             _logger.LogError("{Provider} email provider selected but the following required settings are missing: {MissingFields}", provider, string.Join(", ", missingFields));

@@ -26,6 +26,52 @@ namespace BinStash.Server.Auth.Tenant;
 
 public class TenantJoinService(BinStashDbContext db, IOptionsMonitor<TenancySettings> opt)
 {
+    /// <summary>
+    /// The tenant an account created by someone other than its owner (an instance admin) joins:
+    /// the default tenant in single-tenant mode, none in multi-tenant mode or before the setup
+    /// wizard has created the default tenant.
+    /// </summary>
+    /// <remarks>
+    /// Resolved separately from <see cref="JoinAsMemberAsync"/> so a caller can do it
+    /// before creating the account: InMemory does not enforce foreign keys, but PostgreSQL does,
+    /// and a membership that fails after the account exists would strand it.
+    /// </remarks>
+    public async Task<Guid?> ResolveDefaultTenantAsync(CancellationToken ct = default)
+    {
+        var tenancyOptions = opt.CurrentValue;
+        if (tenancyOptions.Mode != TenancyMode.Single || tenancyOptions.DefaultTenantId == Guid.Empty)
+            return null;
+
+        var tenantId = tenancyOptions.DefaultTenantId;
+        return await db.Tenants.AnyAsync(t => t.Id == tenantId, ct) ? tenantId : null;
+    }
+
+    /// <summary>
+    /// Adds the account to <paramref name="tenantId"/> as a member with no role assignment — the
+    /// lowest privilege there is (<c>TenantPermissionHandler</c> grants Member to any member).
+    /// </summary>
+    /// <remarks>
+    /// Deliberately not <see cref="JoinOnRegisterAsync"/>: that makes the first joiner of a
+    /// single-tenant instance its <c>TenantAdmin</c>, which is right for the person setting up a
+    /// fresh instance by registering, and wrong for an account someone else provisions. Roles
+    /// beyond Member are granted explicitly by an admin. Idempotent; returns whether a membership
+    /// was added.
+    /// </remarks>
+    public async Task<bool> JoinAsMemberAsync(Guid userId, Guid tenantId, CancellationToken ct = default)
+    {
+        if (await db.TenantMembers.AnyAsync(x => x.TenantId == tenantId && x.UserId == userId, ct))
+            return false;
+
+        db.TenantMembers.Add(new TenantMember
+        {
+            TenantId = tenantId,
+            UserId = userId,
+            JoinedAt = DateTimeOffset.UtcNow
+        });
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
+
     public async Task JoinOnRegisterAsync(Guid userId, RegisterRequest registerRequest, CancellationToken ct = default)
     {
         var tenancyOptions = opt.CurrentValue;

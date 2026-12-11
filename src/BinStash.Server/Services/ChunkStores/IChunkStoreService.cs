@@ -51,6 +51,23 @@ public interface IChunkStoreService
     /// </summary>
     IReadOnlyList<string> GetLastRebuildFailures(ChunkStore store) => Array.Empty<string>();
 
+    /// <summary>Damaged pack ranges the most recent rebuild of <paramref name="store"/> skipped.</summary>
+    IReadOnlyList<string> GetLastRebuildSkippedEntries(ChunkStore store) => Array.Empty<string>();
+
+    /// <summary>
+    /// The chunks among <paramref name="hashes"/> the store cannot serve, decided from its index and
+    /// pack file lengths without reading any chunk. Empty when the backend cannot tell.
+    /// </summary>
+    Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<Hash32>>([]);
+
+    /// <summary>
+    /// Replaces a stored file definition that is intact as bytes but proven wrong. See
+    /// <see cref="BinStash.Core.Storage.IChunkStoreStorage.ReplaceFileDefinitionAsync"/>.
+    /// </summary>
+    Task<bool> ReplaceFileDefinitionAsync(ChunkStore store, ReadOnlyMemory<byte> recordBlob, string reason)
+        => throw new NotSupportedException("This chunk-store backend cannot replace a stored file definition.");
+
     Task<Dictionary<string, byte[]>> RetrieveFileDefinitionsAsync(ChunkStore store, IReadOnlyCollection<string> fileHashes);
     Task<Dictionary<string, byte[]>> RetrieveReleasePackagesAsync(ChunkStore store, IReadOnlyCollection<string> packageIds);
     Task<ChunkStorePhysicalStats> GetPhysicalStatsAsync(ChunkStore store);

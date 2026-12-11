@@ -15,6 +15,7 @@
 
 using System.Diagnostics;
 using BinStash.Core.Entities;
+using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Helpers;
 using Microsoft.EntityFrameworkCore;
@@ -78,7 +79,8 @@ public sealed class ChunkStoreProbeService : BackgroundService
                     await semaphore.WaitAsync(stoppingToken);
                     try
                     {
-                        return await ProbeChunkStoreAsync(s, stoppingToken);
+                        var probe = await ProbeChunkStoreAsync(s, stoppingToken);
+                        return WithIntegrityStatus(s, probe);
                     }
                     finally
                     {
@@ -111,6 +113,36 @@ public sealed class ChunkStoreProbeService : BackgroundService
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
             // Normal shutdown
+        }
+    }
+
+    /// <summary>
+    /// Downgrades a healthy probe to Degraded when the store has buckets whose index is known to
+    /// be incomplete. The probe file round-trip says nothing about the index, and a degraded
+    /// bucket is exactly the state in which garbage collection used to destroy live data, so it
+    /// has to be visible on the health endpoint rather than only in the log.
+    /// </summary>
+    private ChunkStoreProbeResult WithIntegrityStatus(ChunkStore store, ChunkStoreProbeResult probe)
+    {
+        // Only an existing local store is asked: opening storage for a missing root would create it
+        // and hide the "RootPath does not exist" verdict.
+        if (probe.Status == "Unhealthy" || store.BackendSettings is not LocalFolderBackendSettings local || !Directory.Exists(local.Path))
+            return probe;
+
+        try
+        {
+            var degraded = _services.GetRequiredService<IChunkStoreStorageFactory>().Create(store).DegradedBuckets;
+            if (degraded.Count == 0)
+                return probe;
+
+            var detail = string.Join("; ", degraded.Take(5).Select(static kv => $"{kv.Key}: {kv.Value}"));
+            var message = $"{degraded.Count} bucket(s) degraded (index incomplete; GC purge and compaction refused until a rebuild succeeds): {detail}";
+            return probe with { Status = "Degraded", Error = probe.Error is null ? message : $"{probe.Error}; {message}" };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Could not read the integrity state of chunk store {StoreId}", store.Id);
+            return probe;
         }
     }
 

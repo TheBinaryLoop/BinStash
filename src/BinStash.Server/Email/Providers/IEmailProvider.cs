@@ -17,5 +17,5 @@ namespace BinStash.Server.Email.Providers;
 
 public interface IEmailProvider
 {
-    Task SendEmailAsync(string senderName, string senderEmail, string recipientEmail, string subject, string htmlContent, string replyToEmail);
+    Task SendEmailAsync(string senderName, string senderEmail, string recipientEmail, string subject, string htmlContent, string replyToEmail, CancellationToken cancellationToken = default);
 }

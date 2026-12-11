@@ -13,6 +13,9 @@
 //     You should have received a copy of the GNU Affero General Public License
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System.Text;
+using Microsoft.IdentityModel.Tokens;
+
 namespace BinStash.Server.Configuration;
 
 public sealed class JwtSettings
@@ -32,10 +35,26 @@ public sealed class JwtSettings
     /// </summary>
     public string Key { get; set; } = DevFallbackKey;
 
+    /// <summary>The issuer used when <see cref="Issuer"/> is not configured.</summary>
+    public const string DefaultIssuer = "binstash";
+
+    private string? _issuer;
+
     /// <summary>
-    /// The issuer claim embedded in every JWT and validated on inbound tokens.
+    /// The issuer claim embedded in every JWT and validated on inbound tokens. Optional:
+    /// unset or blank means <see cref="DefaultIssuer"/>. Set it to tell apart tokens of separate
+    /// BinStash deployments that (wrongly) share a signing key.
     /// </summary>
-    public string? Issuer { get; set; }
+    /// <remarks>
+    /// Issuing and validating both read this one value, so they always agree. Before the default,
+    /// an unset issuer issued tokens without an <c>iss</c> claim that validation (which requires
+    /// one) then rejected: logins succeeded and every bearer request was a silent 401.
+    /// </remarks>
+    public string Issuer
+    {
+        get => string.IsNullOrWhiteSpace(_issuer) ? DefaultIssuer : _issuer;
+        set => _issuer = value;
+    }
 
     /// <summary>
     /// True when <see cref="Key"/> was not explicitly configured and the
@@ -43,4 +62,19 @@ public sealed class JwtSettings
     /// at startup validation time; not bound from configuration.
     /// </summary>
     public bool IsUsingDevFallback => string.IsNullOrWhiteSpace(Key) || Key == DevFallbackKey;
+
+    /// <summary>
+    /// How inbound bearer tokens are validated: against the same key and <see cref="Issuer"/> that
+    /// <c>TokenService</c> signs them with.
+    /// </summary>
+    public TokenValidationParameters CreateValidationParameters() => new()
+    {
+        ValidateIssuer = true,
+        ValidIssuer = Issuer,
+        ValidateAudience = false,
+        ValidateIssuerSigningKey = true,
+        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(Key)),
+        ValidateLifetime = true,
+        ClockSkew = TimeSpan.FromMinutes(1)
+    };
 }

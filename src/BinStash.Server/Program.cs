@@ -26,9 +26,11 @@ using BinStash.Core.Traffic;
 using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage;
 using BinStash.Infrastructure.Templates;
+using BinStash.Server.Auth.Accounts;
 using BinStash.Server.Auth.ApiKeys;
 using BinStash.Server.Auth.Instance;
 using BinStash.Server.Auth.Repository;
+using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
 using BinStash.Server.Auth.Tokens;
 using BinStash.Server.Configuration;
@@ -45,6 +47,7 @@ using BinStash.Server.GraphQL.Features.Jobs;
 using BinStash.Server.GraphQL.Features.Releases;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.StorageClasses;
 using BinStash.Server.GraphQL.Features.Tenants;
 using BinStash.Server.GraphQL.Features.Traffic;
@@ -106,6 +109,7 @@ public static class Program
         builder.Services.Configure<EmailSettings>(builder.Configuration.GetSection("Email"));
         builder.Services.Configure<AuthSettings>(builder.Configuration.GetSection("Auth"));
         builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("Auth:Jwt"));
+        builder.Services.Configure<OidcSettings>(builder.Configuration.GetSection(OidcSettings.SectionName));
         builder.Services.AddSingleton<IValidateOptions<JwtSettings>, JwtSettingsValidator>();
         builder.Services.AddOptions<JwtSettings>().ValidateOnStart();
         builder.Services.Configure<StorageSettings>(builder.Configuration.GetSection("Storage"));
@@ -119,6 +123,7 @@ public static class Program
         builder.Services.Configure<BillingSettings>(builder.Configuration.GetSection(BillingSettings.SectionName));
         builder.Services.Configure<TrafficSettings>(builder.Configuration.GetSection(TrafficSettings.SectionName));
         builder.Services.Configure<ChunkStoreStatsSettings>(builder.Configuration.GetSection(ChunkStoreStatsSettings.SectionName));
+        builder.Services.Configure<ChunkStoreVerifySettings>(builder.Configuration.GetSection(ChunkStoreVerifySettings.SectionName));
 
         var requestLimits = builder.Configuration.GetSection(RequestLimitSettings.SectionName).Get<RequestLimitSettings>() ?? new RequestLimitSettings();
 
@@ -146,11 +151,16 @@ public static class Program
         builder.Services.AddSingleton<ChunkStoreProbeCache>();
         builder.Services.AddSingleton<IEmailTemplateRenderer, EmailTemplateRenderer>(_ => new EmailTemplateRenderer(typeof(EmailTemplateRenderer).Assembly, "BinStash.Infrastructure"));
         builder.Services.AddHttpClient<BrevoEmailProvider>();
+        builder.Services.AddTransient<SmtpEmailProvider>();
         builder.Services.AddTransient<IEmailSender<BinStashUser>, EmailSenderImplementation>();
         builder.Services.AddTransient<ITenantEmailSender, EmailSenderImplementation>();
         builder.Services.AddTransient<IInstanceEmailTester, EmailSenderImplementation>();
         builder.Services.AddScoped<ITokenService, TokenService>();
         builder.Services.AddScoped<TenantJoinService>();
+        builder.Services.AddScoped<ExternalLoginResolver>();
+        builder.Services.AddSingleton<SsoCliCodeService>();
+        builder.Services.AddMemoryCache();
+        builder.Services.AddSingleton<BinStash.Server.Services.Releases.ReleaseDownloadFailures>();
         builder.Services.AddScoped<ChunkStoreQueryService>();
         builder.Services.AddScoped<ChunkStoreMutationService>();
         builder.Services.AddScoped<ReleaseQueryService>();
@@ -161,9 +171,11 @@ public static class Program
         builder.Services.AddScoped<TenantMutationService>();
         builder.Services.AddScoped<TenantQueryService>();
         builder.Services.AddScoped<UserQueryService>();
+        builder.Services.AddScoped<UserAdminMutationService>();
         builder.Services.AddScoped<BackgroundJobService>();
         builder.Services.AddScoped<InstanceMutationService>();
         builder.Services.AddScoped<InstanceQueryService>();
+        builder.Services.AddScoped<SsoConfigService>();
         builder.Services.AddScoped<StorageClassQueryService>();
         builder.Services.AddScoped<StorageClassMutationService>();
         builder.Services.AddScoped<AuditQueryService>();
@@ -231,7 +243,9 @@ public static class Program
                 options.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(5);
             })
             .AddRoles<IdentityRole<Guid>>()
-            .AddEntityFrameworkStores<BinStashDbContext>();
+            .AddEntityFrameworkStores<BinStashDbContext>()
+            // Disabled accounts cannot sign in, and cookie sessions are re-checked on every request.
+            .AddBinStashAccountGate();
         
         builder.Services.AddAuthentication(options =>
             {
@@ -252,19 +266,13 @@ public static class Program
                     return IdentityConstants.ApplicationScheme;
                 };
             })
+            // Validation parameters are set below from IOptions<JwtSettings>, the same settings
+            // TokenService issues tokens from, so the two cannot disagree on key or issuer.
             .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
             {
-                var jwt = builder.Configuration.GetSection("Auth:Jwt").Get<JwtSettings>() ?? new JwtSettings();
-                options.TokenValidationParameters = new TokenValidationParameters
-                {
-                    ValidateIssuer = true,
-                    ValidIssuer = jwt.Issuer,
-                    ValidateAudience = false,
-                    ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key)),
-                    ValidateLifetime = true,
-                    ClockSkew = TimeSpan.FromMinutes(1)
-                };
+                // A signed, unexpired token is not enough: the account must still be active and
+                // its security stamp unchanged since the token was issued.
+                options.AddBinStashAccountGate();
             })
             .AddCookie(CookieAuthenticationDefaults.AuthenticationScheme, options =>
             {
@@ -291,7 +299,15 @@ public static class Program
 
                 options.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
                 options.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
-            });
+            })
+            // One OpenID Connect handler per configured provider. Read once, here: schemes cannot
+            // be re-registered on a running host, so provider wiring changes need a restart (the
+            // admin UI reports when one is pending). See docs/sso-oidc.md.
+            .AddBinStashOidc(
+                builder.Configuration.GetSection(OidcSettings.SectionName).Get<OidcSettings>() ?? new OidcSettings(),
+                builder.Environment.IsDevelopment());
+        builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .Configure<IOptions<JwtSettings>>((options, jwt) => options.TokenValidationParameters = jwt.Value.CreateValidationParameters());
         builder.Services.AddAuthorization(options =>
         {
             options.AddPolicy("Permission:Instance:Admin", p => p.AddRequirements(new InstancePermissionRequirement(InstancePermission.Admin)));
@@ -327,6 +343,10 @@ public static class Program
         builder.Services.AddSingleton<TenantFootprintRefreshQueue>();
         builder.Services.AddHostedService<TenantFootprintRefreshService>();
         
+        // GC, rebuild, verify and release upgrade exclude each other per chunk store; every path that
+        // queues one of them goes through this single gate (one instance: it holds the per-store locks).
+        builder.Services.AddSingleton<ChunkStoreJobGate>();
+
         // Release upgrade pipeline: Channel queue → BackgroundService → ReleaseUpgradeService
         builder.Services.AddSingleton(Channel.CreateUnbounded<Guid>(new UnboundedChannelOptions
         {
@@ -340,6 +360,11 @@ public static class Program
         builder.Services.AddSingleton<RebuildJobChannel>();
         builder.Services.AddScoped<IChunkStoreRebuildService, ChunkStoreRebuildService>();
         builder.Services.AddHostedService<ChunkStoreRebuildBackgroundService>();
+
+        // Chunk-store verify pipeline (integrity scan; removes catalogue rows of damaged objects): VerifyJobChannel → ChunkStoreVerifyBackgroundService → ChunkStoreVerifyService
+        builder.Services.AddSingleton<VerifyJobChannel>();
+        builder.Services.AddScoped<ChunkStoreVerifyService>();
+        builder.Services.AddHostedService<ChunkStoreVerifyBackgroundService>();
 
         // Chunk-store garbage collection: GcJobChannel → ChunkStoreGcBackgroundService → ChunkStoreGcService.
         // GcQuarantineService is on the ingest hot path too — it is what lets an ingest that was
@@ -394,6 +419,10 @@ public static class Program
 
         var app = builder.Build();
 
+        // Chunk stores live in a static cache outside DI; route their crash-repair and
+        // degraded-bucket logging into the host's logging pipeline.
+        StoreDiagnostics.LoggerFactory = app.Services.GetRequiredService<ILoggerFactory>();
+
         // `--export-schema <path>` writes the GraphQL SDL and exits. The frontend's typed codegen
         // runs against a committed schema.graphql so it works offline and in CI, where no server
         // (and no database) is available to introspect. Deliberately placed before the migration
@@ -408,7 +437,11 @@ public static class Program
             if (db.Database.IsRelational())
                 db.Database.Migrate(); // applies any pending migrations
         }
-        
+
+        // One process per chunk store: lock every store root now, before hosted services start,
+        // so a second instance on the same storage refuses to start instead of sharing it.
+        ChunkStoreLockBootstrapper.AcquireAll(app.Services, app.Logger);
+
         // Configure the HTTP request pipeline.
         if (app.Environment.IsDevelopment())
         {
@@ -441,6 +474,10 @@ public static class Program
         app.UseResponseCompression();
         app.UseStatusCodePages();
         app.UseMiddleware<RequestMetricsMiddleware>();
+        app.UseMiddleware<ReleaseIntegrityErrorMiddleware>();
+        // REST endpoints that delegate to the GraphQL services (CliApiEndpoints) answer their
+        // refusals as 403/404/400 problem+json rather than a body-less 500.
+        app.UseMiddleware<GraphQLErrorProblemMiddleware>();
 
         // Before the setup gate, which queries the database on every request until an instance is
         // initialized, and before authentication, so a credential-stuffing run is turned away

@@ -35,10 +35,13 @@ namespace BinStash.Server.Services.ReleaseUpgrade;
 ///   2. Deserialize with backward-compatible deserializer.
 ///   3. Re-serialize to latest version.
 ///   4. Compute BLAKE3 hash of the new bytes.
-///   5. Write new .rdef to storage (content-addressed, so a new hash = new file).
+///   5. Write new .rdef to storage (content-addressed, so a new hash = new file). The store
+///      makes it durable (fsync, atomic rename, directory fsync) before returning.
+///   5a. Read the new .rdef back and verify it: same bytes, same content hash, decodes to the
+///      same release. On failure the release is counted as failed and nothing below happens.
 ///   6. Update DB row (SerializerVersion, ReleaseDefinitionChecksum).
-///   7. Only AFTER the DB commit succeeds, delete the OLD .rdef file.
-///      If the old hash == new hash (content unchanged), skip deletion entirely.
+///   7. Only AFTER the DB commit succeeds, delete the OLD .rdef file — and only if no variant
+///      row references it any more. If the old hash == new hash, skip deletion entirely.
 ///   8. If deletion fails, log but do NOT roll back — the data is safe in the new file.
 /// </summary>
 public sealed class ReleaseUpgradeService : IReleaseUpgradeService
@@ -248,10 +251,18 @@ public sealed class ReleaseUpgradeService : IReleaseUpgradeService
                         else if (delta > 0)
                             progress.BytesGrown += delta;
 
-                        // Step 5: Write new .rdef to storage (idempotent if hash unchanged)
+                        // Step 5: Write new .rdef to storage (idempotent if hash unchanged).
+                        // The store makes it durable before returning (fsync + atomic rename +
+                        // directory fsync), and step 5a proves it reads back as written — both
+                        // before the row below is changed, because once the batch commits the
+                        // row names only the new file, and step 7 then deletes the old one.
                         if (oldHash != newHashHex)
                         {
                             await chunkStoreService.StoreReleasePackageAsync(store, newData);
+
+                            // Step 5a: verify. A failure throws into the per-release catch below
+                            // with the row still untouched and the old file still in place.
+                            await VerifyStoredPackageAsync(chunkStoreService, store, newHashHex, newData, package, cancellationToken);
                         }
 
                         // Step 6: Update DB row
@@ -286,6 +297,15 @@ public sealed class ReleaseUpgradeService : IReleaseUpgradeService
                         if (oldH == newH) continue; // Content unchanged, same file
                         try
                         {
+                            // Definitions are content-addressed, so another variant can name the
+                            // very same file. Only remove it once no row references it any more.
+                            var oldChecksum = Hash32.FromHexString(oldH);
+                            if (await db.ReleaseVariants.AnyAsync(v => v.ReleaseDefinitionChecksum == oldChecksum, cancellationToken))
+                            {
+                                _logger.LogInformation("Upgrade job {JobId}: old .rdef {Hash} is still referenced by another variant; kept", jobId, oldH);
+                                continue;
+                            }
+
                             await chunkStoreService.DeleteReleasePackageAsync(store, oldH);
                         }
                         catch (Exception ex)
@@ -324,6 +344,91 @@ public sealed class ReleaseUpgradeService : IReleaseUpgradeService
             await BroadcastProgress(job, jobData, CancellationToken.None);
             _logger.LogError(ex, "Upgrade job {JobId} failed with unhandled exception", jobId);
         }
+    }
+
+    /// <summary>
+    /// Proves a rewritten definition is in the store exactly as intended before anything is
+    /// allowed to depend on it: it reads back under its content address (the store re-hashes it
+    /// on read), byte-for-byte equal to what was written, and decodes into the same release.
+    /// </summary>
+    /// <exception cref="InvalidDataException">Any of the three checks failed.</exception>
+    internal static async Task VerifyStoredPackageAsync(
+        IChunkStoreService chunkStoreService,
+        ChunkStore store,
+        string newHashHex,
+        byte[] expectedBytes,
+        ReleasePackage expected,
+        CancellationToken ct)
+    {
+        var stored = await chunkStoreService.RetrieveReleasePackageAsync(store, newHashHex)
+                     ?? throw new InvalidDataException($"Rewritten release definition {newHashHex} is missing right after it was written.");
+
+        if (!stored.AsSpan().SequenceEqual(expectedBytes))
+            throw new InvalidDataException($"Rewritten release definition {newHashHex} does not read back as written.");
+
+        ReleasePackage roundTripped;
+        try
+        {
+            (roundTripped, _) = await ReleasePackageSerializer.DeserializeAsync(stored, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new InvalidDataException($"Rewritten release definition {newHashHex} does not decode: {ex.Message}", ex);
+        }
+
+        var difference = DescribeDifference(expected, roundTripped);
+        if (difference is not null)
+            throw new InvalidDataException($"Rewritten release definition {newHashHex} decodes to a different release: {difference}.");
+    }
+
+    /// <summary>
+    /// The first content difference between two packages that a download or a reachability walk
+    /// would notice, or null when they agree. Artifact order is not compared: the serializer sorts
+    /// artifacts by path.
+    /// </summary>
+    private static string? DescribeDifference(ReleasePackage expected, ReleasePackage actual)
+    {
+        if (!string.Equals(expected.Version, actual.Version, StringComparison.Ordinal)) return "version";
+        if (!string.Equals(expected.ReleaseId, actual.ReleaseId, StringComparison.Ordinal)) return "release id";
+        if (!string.Equals(expected.RepoId, actual.RepoId, StringComparison.Ordinal)) return "repository id";
+
+        if (expected.CustomProperties.Count != actual.CustomProperties.Count
+            || expected.CustomProperties.Any(kv => !actual.CustomProperties.TryGetValue(kv.Key, out var v) || v != kv.Value))
+            return "custom properties";
+
+        if (expected.OutputArtifacts.Count != actual.OutputArtifacts.Count)
+            return $"artifact count {expected.OutputArtifacts.Count} vs {actual.OutputArtifacts.Count}";
+
+        var left = expected.OutputArtifacts.OrderBy(a => a.Path, StringComparer.Ordinal).ToList();
+        var right = actual.OutputArtifacts.OrderBy(a => a.Path, StringComparer.Ordinal).ToList();
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            var (a, b) = (left[i], right[i]);
+            if (!string.Equals(a.Path, b.Path, StringComparison.Ordinal) || a.Kind != b.Kind)
+                return $"artifact '{a.Path}'";
+
+            switch (a.Backing, b.Backing)
+            {
+                case (OpaqueBlobBacking x, OpaqueBlobBacking y):
+                    if (x.ContentHash != y.ContentHash || x.Length != y.Length)
+                        return $"content of '{a.Path}'";
+                    break;
+
+                case (ReconstructedContainerBacking x, ReconstructedContainerBacking y):
+                    if (x.Members.Count != y.Members.Count
+                        || x.Members.Zip(y.Members).Any(m => m.First.EntryPath != m.Second.EntryPath
+                                                             || m.First.ContentHash != m.Second.ContentHash
+                                                             || m.First.Length != m.Second.Length))
+                        return $"members of '{a.Path}'";
+                    break;
+
+                default:
+                    return $"backing of '{a.Path}'";
+            }
+        }
+
+        return null;
     }
 
     private async Task CompleteJob(BinStashDbContext db, BackgroundJob job, ReleaseUpgradeProgressData progress, ReleaseUpgradeJobData? jobData, CancellationToken ct)

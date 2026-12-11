@@ -14,9 +14,11 @@
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using BinStash.Server.GraphQL.Features.Instance;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
 using BinStash.Server.GraphQL.Features.Tenants;
+using BinStash.Server.GraphQL.Features.Users;
 
 namespace BinStash.Server.GraphQL;
 
@@ -71,6 +73,16 @@ public sealed class MutationType : ObjectType<Mutation>
             .Field(x => x.DeleteServiceAccount(Guid.Empty, null!, CancellationToken.None))
             .Type<BooleanType>()
             .Authorize();
+
+        descriptor
+            .Field(x => x.DisableServiceAccount(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<ServiceAccountType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.EnableServiceAccount(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<ServiceAccountType>>()
+            .Authorize();
         
         descriptor
             .Field(x => x.CreateChunkStore(null!, null!, CancellationToken.None))
@@ -79,6 +91,11 @@ public sealed class MutationType : ObjectType<Mutation>
         
         descriptor
             .Field(x => x.RebuildChunkStore(Guid.Empty, null!, CancellationToken.None))
+            .Type<ObjectType<BackgroundJobGql>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.VerifyChunkStore(Guid.Empty, null!, CancellationToken.None))
             .Type<ObjectType<BackgroundJobGql>>()
             .Authorize();
         
@@ -120,6 +137,21 @@ public sealed class MutationType : ObjectType<Mutation>
         descriptor
             .Field(x => x.SetGcConfig(null!, null!))
             .Type<NonNullType<ObjectType<GcConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.SetSsoProvider(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.DeleteSsoProvider(null!, null!))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.SetSsoSettings(null!, null!))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
             .Authorize();
 
         descriptor
@@ -167,6 +199,44 @@ public sealed class MutationType : ObjectType<Mutation>
 
         descriptor
             .Field(x => x.DeleteTenant(Guid.Empty, null!, CancellationToken.None))
+            .Authorize();
+
+        // Instance-admin account administration. `.Authorize()` only requires a signed-in caller;
+        // the instance-admin check itself is the first thing UserAdminMutationService does, the
+        // same split every other instance-admin mutation uses.
+        descriptor
+            .Field(x => x.CreateUser(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<AdminUserPasswordResultGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.ConfirmUserEmail(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.ResetUserPassword(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<AdminUserPasswordResultGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.AddUserToTenant(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<TenantMemberGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.DisableUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.EnableUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.AnonymizeUser(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
             .Authorize();
     }
 }

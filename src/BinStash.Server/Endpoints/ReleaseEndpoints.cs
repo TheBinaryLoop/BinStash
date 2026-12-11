@@ -25,11 +25,15 @@ using BinStash.Core.Billing;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
 using BinStash.Core.Serialization;
+using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Server.Extensions;
 using BinStash.Server.Helpers;
+using BinStash.Server.Middlewares;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
+using BinStash.Server.Services.Releases;
 using BinStash.Core.Traffic;
 using BinStash.Server.Services.Usage;
 using BinStash.Server.Configuration;
@@ -66,11 +70,35 @@ public static class ReleaseEndpoints
             .Produces(StatusCodes.Status404NotFound)
             .Produces(StatusCodes.Status400BadRequest)
             .RequireRepoPermission(RepositoryPermission.Read);
-        
+
+        group.MapGet("/{id:guid}/download/{downloadId:guid}/failure", GetReleaseDownloadFailure)
+            .WithDescription("Why a download of this release was aborted after it had started streaming: the " +
+                             "integrity problem a refusal before streaming would have returned, or 404 if the " +
+                             "download (named by its " + ReleaseDownloadFailures.DownloadIdHeader + " response " +
+                             "header) was not aborted by an integrity failure, or that is no longer known.")
+            .WithSummary("Download Failure")
+            .ProducesProblem(StatusCodes.Status500InternalServerError)
+            .Produces(StatusCodes.Status404NotFound)
+            .RequireRepoPermission(RepositoryPermission.Read);
+
         return group;
     }
-    
-    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ILoggerFactory loggerFactory, CancellationToken ct)
+
+    /// <summary>See <see cref="ReleaseDownloadFailures"/>.</summary>
+    /// <remarks>Bound like the download itself: the release must belong to the authorised repository in the route tenant.</remarks>
+    private static async Task<IResult> GetReleaseDownloadFailure(Guid tenantId, Guid repoId, Guid id, Guid downloadId, BinStashDbContext db, ReleaseDownloadFailures failures, CancellationToken ct)
+    {
+        var releaseInRepo = await db.Releases.AsNoTracking()
+            .AnyAsync(r => r.Id == id && r.RepoId == repoId && r.Repository.TenantId == tenantId, ct);
+        if (!releaseInRepo)
+            return Results.NotFound();
+
+        return failures.Find(downloadId, tenantId, id) is { } failure
+            ? IntegrityProblem(failure)
+            : Results.NotFound();
+    }
+
+    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid repoId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ReleaseDownloadFailures downloadFailures, ILoggerFactory loggerFactory, CancellationToken ct)
     {
         if (!string.IsNullOrEmpty(file) && string.IsNullOrEmpty(component))
             return Results.BadRequest("Component must be specified when requesting a specific file.");
@@ -81,23 +109,32 @@ public static class ReleaseEndpoints
         if (!egressAdmission.IsAllowed)
             return egressAdmission.ToProblem();
 
-        var release = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id);
+        // The route filter authorized the caller for {repoId} in the request's tenant, and nothing
+        // else. Every object served is therefore bound to that repository, and the repository to
+        // the route's tenant, which is also the tenant metered and audited below. A release that
+        // exists elsewhere is answered exactly like one that does not exist at all, so the
+        // response does not confirm that an id is valid somewhere.
+        var repo = await db.Repositories
+            .Include(r => r.ChunkStore)
+            .FirstOrDefaultAsync(r => r.Id == repoId && r.TenantId == tenantId, ct);
+
+        if (repo == null)
+            return Results.NotFound();
+
+        var release = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id && r.RepoId == repo.Id, ct);
         if (release == null)
             return Results.NotFound();
 
         if (diffReleaseId is not null && diffReleaseId == release.Id)
             return Results.BadRequest("Cannot create a diff release against itself.");
 
-        var diffRelease = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == diffReleaseId);
-        if (diffReleaseId is not null && diffRelease is null)
-            return Results.NotFound("Diff release not found.");
-
-        var repo = await db.Repositories
-            .Include(r => r.ChunkStore)
-            .FirstOrDefaultAsync(r => r.Id == release.RepoId);
-
-        if (repo == null)
-            return Results.NotFound("Repository not found for the release.");
+        Release? diffRelease = null;
+        if (diffReleaseId is not null)
+        {
+            diffRelease = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == diffReleaseId && r.RepoId == repo.Id, ct);
+            if (diffRelease is null)
+                return Results.NotFound("Diff release not found.");
+        }
 
         var variantResult = await ResolveVariantAsync(db, release.Id, target);
         if (variantResult.Error is not null)
@@ -105,12 +142,7 @@ public static class ReleaseEndpoints
 
         var variant = variantResult.Variant!;
 
-        var packageData = await chunkStoreService.RetrieveReleasePackageAsync(
-            repo.ChunkStore,
-            variant.ReleaseDefinitionChecksum.ToHexString());
-
-        if (packageData == null)
-            return Results.NotFound("Release package not found in the chunk store.");
+        var packageData = await ReadReleaseDefinitionAsync(chunkStoreService, repo.ChunkStore, variant.ReleaseDefinitionChecksum, release.Id);
 
         var (releasePackage, _) = await ReleasePackageSerializer.DeserializeAsync(packageData);
 
@@ -132,6 +164,7 @@ public static class ReleaseEndpoints
                                       $"Unsupported artifacts: {string.Join(", ", unsupportedArtifacts.Select(x => x.Artifact.Path))}");
         }
 
+        var logger = loggerFactory.CreateLogger("BinStash.Server.Endpoints.ReleaseEndpoints");
         var sw = Stopwatch.StartNew();
 
         var opaqueArtifacts = artifacts
@@ -148,23 +181,22 @@ public static class ReleaseEndpoints
 
         var fileChunkMap = new ConcurrentDictionary<Hash32, List<(Hash32 Hash, int Length)>>();
         var storageKeyToFileHash = new ConcurrentDictionary<Hash32, Hash32>();
+        var fileLengthByKey = new ConcurrentDictionary<Hash32, long>();
 
-        using (var throttler = new SemaphoreSlim(32))
+        try
         {
+            using var throttler = new SemaphoreSlim(32);
             await Task.WhenAll(contentHashes.Select(async contentKey =>
             {
                 await throttler.WaitAsync();
                 try
                 {
-                    var fileDefinitionBlob = await chunkStoreService.RetrieveFileDefinitionAsync(
-                        repo.ChunkStore,
-                        contentKey.ToHexString());
-
-                    if (fileDefinitionBlob == null)
-                        throw new FileNotFoundException($"File definition for storage key {contentKey.ToHexString()} not found in the chunk store.");
+                    // Verified by the store: a record that describes another file is rejected.
+                    var fileDefinitionBlob = await ReadFileDefinitionAsync(chunkStoreService, repo.ChunkStore, contentKey);
 
                     var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
                     storageKeyToFileHash[contentKey] = record.FileHash;
+                    fileLengthByKey[contentKey] = record.FileLength;
 
                     var chunkList = record.ChunkHashes
                         .Select(static x => (x, -1))
@@ -177,6 +209,32 @@ public static class ReleaseEndpoints
                     throttler.Release();
                 }
             }));
+
+            // The release definition and the file definition were written independently; if they
+            // disagree on a file's length, one of them is wrong and the archive cannot be framed.
+            // Caught here, before a single byte is sent, rather than half-way through the stream.
+            // A recorded length of 0 on a definition that lists chunks means "unknown": that is how
+            // BinStash.StoreMigration converts legacy definitions whose catalogue row was missing.
+            // Those are still verified in full while streaming (length and content hash).
+            foreach (var entry in opaqueArtifacts)
+            {
+                if (entry.Backing.ContentHash is not { } key || entry.Backing.Length is not { } declared)
+                    continue;
+
+                if (fileLengthByKey.TryGetValue(key, out var recorded) && recorded != declared
+                    && !IngestContentValidator.IsLegacyUnknownLength(recorded, fileChunkMap[key].Count))
+                {
+                    throw new ContentIntegrityException(ContentObjectKind.FileDefinition, key, null,
+                        $"File definition {key.ToHexString()} records {recorded} bytes but the release " +
+                        $"definition declares {declared} bytes for '{entry.Artifact.Path}'.");
+                }
+            }
+        }
+        catch (ContentIntegrityException ex)
+        {
+            LogIntegrityFailure(logger, ex, repo, release, target: null);
+            await ForgetDamagedObjectAsync(db, repo, ex, logger);
+            return IntegrityProblem(ex);
         }
 
         var uniqueChunks = fileChunkMap.Values
@@ -190,16 +248,11 @@ public static class ReleaseEndpoints
 
         var chunkInfoMap = chunkInfos.ToDictionary(c => c.Checksum, c => c.Length);
 
-        foreach (var (_, chunkList) in fileChunkMap)
-        {
-            for (var i = 0; i < chunkList.Count; i++)
-            {
-                if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
-                    throw new FileNotFoundException("Chunk info not found in the database.");
-
-                chunkList[i] = (chunkList[i].Hash, chunkLength);
-            }
-        }
+        // A full download needs no chunk lengths from the catalogue (every chunk is read and
+        // verified as it is streamed), so a chunk whose row was removed after a failed read is
+        // simply read again: if it is intact after all — the earlier failure was an index that
+        // has since been rebuilt — the release downloads; if not, the read reports it.
+        FillChunkLengths(fileChunkMap.Values, chunkInfoMap, requireAll: false);
 
         Debug.WriteLine($"[ReleaseDownload] Built file-chunk map with {uniqueChunks.Count} unique chunks (in {sw.ElapsedMilliseconds} ms)");
         sw.Stop();
@@ -216,6 +269,11 @@ public static class ReleaseEndpoints
             Inline = false
         }.ToString();
 
+        // Sent with the headers, before the first body byte, so a client whose transfer is cut can
+        // still ask why (see ReleaseDownloadFailures).
+        var downloadId = Guid.NewGuid();
+        response.Headers[ReleaseDownloadFailures.DownloadIdHeader] = downloadId.ToString();
+
         // BILLING: Metered endpoints: release download. Counts actual bytes written to response
         // stream. NOT metered: health, OpenAPI, GraphQL.
         //
@@ -223,200 +281,45 @@ public static class ReleaseEndpoints
         // for minutes; if the process dies, the client disconnects, or the stream throws partway
         // through, everything served so far used to be billed as nothing. Now at most one
         // checkpoint's worth is lost.
-        var logger = loggerFactory.CreateLogger("BinStash.Server.Endpoints.ReleaseEndpoints");
         var countingBody = new MeteredResponseStream(response.Body, billingOptions.Value.EgressMeterCheckpointBytes, delta => RecordEgressSafely(meteringService, trafficRecorder, logger, tenantId, delta));
 
+        // Between the archive writers and the response. On failure it is switched off before the
+        // writers are disposed, so their disposal cannot complete the archive (see the type).
+        var gate = new DiscardableWriteStream(countingBody);
+
         var servedToCompletion = false;
+        string? currentEntry = null;
+        IResult? earlyResult = null;
+        Exception? streamFailure = null;
         try
         {
-        await using (var compressor = new CompressionStream(countingBody))
+        await using (var compressor = new CompressionStream(gate))
         await using (var tarWriter = new TarWriter(compressor))
         {
-
-        if (diffRelease is not null)
-        {
-            // Always the same target on both sides. A linux-to-windows delta is very nearly the
-            // whole payload, so producing one would be pure waste dressed up as an optimisation.
-            var diffVariant = await db.ReleaseVariants
-                .AsNoTracking()
-                .FirstOrDefaultAsync(v => v.ReleaseId == diffRelease.Id && v.TargetKey == variant.TargetKey);
-
-            if (diffVariant is null)
+            try
             {
-                return Results.BadRequest(
-                    $"Release '{diffRelease.Version}' has no '{variant.TargetKey}' variant, so it cannot be " +
-                    "used as a diff base for this download.");
+                earlyResult = await WriteArchiveAsync(tarWriter);
+            }
+            catch (Exception ex)
+            {
+                streamFailure = ex;
             }
 
-            var diffPackageData = await chunkStoreService.RetrieveReleasePackageAsync(
-                repo.ChunkStore,
-                diffVariant.ReleaseDefinitionChecksum.ToHexString());
-
-            if (diffPackageData == null)
-                return Results.NotFound("Diff release package not found in the chunk store.");
-
-            var (diffReleasePackage, _) = await ReleasePackageSerializer.DeserializeAsync(diffPackageData);
-
-            var diffArtifacts = ResolveDownloadArtifacts(diffReleasePackage, component, file).ToList();
-            if (diffArtifacts.Any(x => x.Artifact.Backing is not OpaqueBlobBacking))
-            {
-                return Results.BadRequest("Diff download currently only supports opaque-backed artifacts.");
-            }
-
-            var diffOpaqueArtifacts = diffArtifacts
-                .Select(x => (x.ComponentName, x.RelativePath, x.Artifact, Backing: (OpaqueBlobBacking)x.Artifact.Backing))
-                .ToList();
-
-            var diffContentHashes = diffOpaqueArtifacts
-                .Where(x => x.Backing.ContentHash != null)
-                .Select(x => x.Backing.ContentHash!.Value)
-                .Distinct()
-                .Except(contentHashes)
-                .ToList();
-
-            var diffFileChunkMap = new ConcurrentDictionary<Hash32, List<(Hash32 Hash, int Length)>>();
-            var diffStorageKeyToFileHash = new ConcurrentDictionary<Hash32, Hash32>();
-
-            using (var throttler = new SemaphoreSlim(32))
-            {
-                await Task.WhenAll(diffContentHashes.Select(async contentHash =>
-                {
-                    await throttler.WaitAsync();
-                    try
-                    {
-                        var fileDefinitionBlob = await chunkStoreService.RetrieveFileDefinitionAsync(
-                            repo.ChunkStore,
-                            contentHash.ToHexString());
-
-                        if (fileDefinitionBlob == null)
-                            throw new FileNotFoundException($"File definition for storage key {contentHash.ToHexString()} not found in the chunk store.");
-
-                        var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
-                        diffStorageKeyToFileHash[contentHash] = record.FileHash;
-
-                        var chunkList = record.ChunkHashes
-                            .Select(static x => (x, -1))
-                            .ToList();
-
-                        diffFileChunkMap[contentHash] = chunkList;
-                    }
-                    finally
-                    {
-                        throttler.Release();
-                    }
-                }));
-            }
-
-            var diffUniqueChunks = diffFileChunkMap.Values
-                .SelectMany(x => x.Select(c => c.Hash))
-                .Distinct()
-                .Except(uniqueChunks)
-                .ToList();
-
-            var diffChunkInfos = await db.Chunks.AsNoTracking()
-                .Where(c => c.ChunkStoreId == repo.ChunkStoreId && diffUniqueChunks.Contains(c.Checksum))
-                .ToListAsync();
-
-            chunkInfos.AddRange(diffChunkInfos);
-
-            foreach (var chunk in diffChunkInfos)
-                chunkInfoMap[chunk.Checksum] = chunk.Length;
-
-            foreach (var (_, chunkList) in diffFileChunkMap)
-            {
-                for (var i = 0; i < chunkList.Count; i++)
-                {
-                    if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
-                        throw new FileNotFoundException("Chunk info not found in the database.");
-
-                    chunkList[i] = (chunkList[i].Hash, chunkLength);
-                }
-            }
-
-            foreach (var kvp in diffFileChunkMap)
-                fileChunkMap.TryAdd(kvp.Key, kvp.Value);
-
-            var currentFiles = ToLegacyDeltaFiles(opaqueArtifacts, storageKeyToFileHash);
-            var baseFiles = ToLegacyDeltaFiles(diffOpaqueArtifacts, diffStorageKeyToFileHash);
-
-            var (deltaManifest, newChunkChecksums, newFileChecksums) = DeltaCalculator.ComputeDeltaManifest(
-                baseFiles,
-                currentFiles,
-                fileChunkMap.ToDictionary(),
-                chunkInfos);
-
-            deltaManifest = deltaManifest with
-            {
-                BaseReleaseId = diffRelease.Id.ToString(),
-                TargetReleaseId = release.Id.ToString(),
-            };
-
-            var deltaManifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(deltaManifest));
-            await tarWriter.WriteFileAsync("delta-manifest.json", deltaManifestBytes);
-
-            foreach (var newChunks in newChunkChecksums)
-            {
-                var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, newChunks.ToHexString());
-                if (chunkData == null)
-                    return Results.NotFound($"Chunk {newChunks} not found in the chunk store.");
-
-                await tarWriter.WriteFileAsync($"chunks/{newChunks.ToHexString()}", chunkData);
-            }
-
-            foreach (var newFileChecksum in newFileChecksums)
-            {
-                var fileDefinition = fileChunkMap[newFileChecksum];
-                await tarWriter.WriteFileAsync($"files/{newFileChecksum.ToHexString()}", async outputStream =>
-                {
-                    for (var i = 0; i < fileDefinition.Count; i++)
-                    {
-                        var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, fileDefinition[i].Hash.ToHexString());
-                        
-                        if (chunkData == null)
-                            throw new FileNotFoundException($"Chunk {fileDefinition[i].Hash} not found in the chunk store.");
-
-                        await outputStream.WriteAsync(chunkData, 0, fileDefinition[i].Length);
-                    }
-                }, fileDefinition.Sum(x => x.Length));
-            }
-        }
-        else
-        {
-            foreach (var artifactEntry in opaqueArtifacts)
-            {
-                var contentHash = artifactEntry.Backing.ContentHash
-                                  ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no storage key.");
-
-                var relativePath = artifactEntry.RelativePath.Replace('\\', '/');
-                if (string.IsNullOrEmpty(component))
-                    relativePath = $"{artifactEntry.ComponentName}/{relativePath}";
-                var totalSize = artifactEntry.Backing.Length
-                                ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no length.");
-
-                await tarWriter.WriteFileAsync(relativePath, async outputStream =>
-                {
-                    var currentFileChunkMap = fileChunkMap[contentHash];
-
-                    var chunksByIndex = new Dictionary<int, Hash32>(currentFileChunkMap.Count);
-                    for (var i = 0; i < currentFileChunkMap.Count; i++)
-                        chunksByIndex[i] = currentFileChunkMap[i].Hash;
-
-                    var chunkRefs = BuildSequentialChunkRefs(currentFileChunkMap);
-
-                    await WriteChunksWindowedAsync(
-                        outputStream,
-                        chunkRefs,
-                        chunksByIndex,
-                        chunkStoreService,
-                        repo.ChunkStore,
-                        windowSize: 32);
-                }, totalSize, release.CreatedAt.UtcDateTime);
-
-                var fileHash = storageKeyToFileHash[contentHash];
-                await tarWriter.WriteFileAsync($"{relativePath}.hash", fileHash.GetBytes());
-            }
-        }
+            // Either way, nothing more may reach the client: not the tar trailer, not the zstd
+            // epilogue — and for an early result, not the bytes that would start the response
+            // before the result gets to set its status code.
+            if (streamFailure is not null || earlyResult is not null)
+                gate.Discard();
         } // end await using tarWriter + compressor — flushes compressed bytes to countingBody
+
+        if (earlyResult is not null && countingBody.BytesWritten == 0 && !response.HasStarted)
+            return earlyResult;
+
+        if (earlyResult is not null)
+            streamFailure = new InvalidOperationException("The download could not be completed after streaming had started.");
+
+        if (streamFailure is not null)
+            return await HandleStreamFailureAsync(streamFailure);
 
         servedToCompletion = true;
         }
@@ -460,7 +363,309 @@ public static class ReleaseEndpoints
         }
 
         return Results.Empty;
+
+        // Decides how a failure surfaces. Before anything reached the client the status code can
+        // still say so; after that it cannot, and the only honest signal left is to abort the
+        // connection — a client then sees a failed transfer instead of a short file that ended
+        // "successfully".
+        async Task<IResult> HandleStreamFailureAsync(Exception ex)
+        {
+            var nothingSent = countingBody.BytesWritten == 0 && !response.HasStarted;
+
+            if (ex is ContentIntegrityException integrity)
+            {
+                LogIntegrityFailure(logger, integrity, repo, release, currentEntry);
+                await ForgetDamagedObjectAsync(db, repo, integrity, logger);
+                if (nothingSent)
+                    return IntegrityProblem(integrity);
+
+                // Recorded before the abort: the client asks the moment its transfer breaks off.
+                downloadFailures.Record(downloadId, tenantId, release.Id, integrity);
+            }
+            else if (ex is OperationCanceledException && ct.IsCancellationRequested)
+            {
+                logger.LogInformation("Download of release {ReleaseId} ({Repository} {Version}) was cancelled by the client after {Bytes} bytes.",
+                    release.Id, repo.Name, release.Version, countingBody.BytesWritten);
+            }
+            else
+            {
+                if (nothingSent)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+
+                logger.LogError(ex,
+                    "Download of release {ReleaseId} ({Repository} {Version}) from chunk store {ChunkStoreName} ({ChunkStoreId}) failed " +
+                    "while serving '{Entry}' after {Bytes} bytes; aborting the response.",
+                    release.Id, repo.Name, release.Version, repo.ChunkStore.Name, repo.ChunkStoreId, currentEntry, countingBody.BytesWritten);
+            }
+
+            response.HttpContext.Abort();
+            return Results.Empty;
+        }
+
+        // The archive body. Returns a result only for a request that turns out to be invalid
+        // before anything has been written; failures part-way through are thrown.
+        async Task<IResult?> WriteArchiveAsync(TarWriter tarWriter)
+        {
+        if (diffRelease is not null)
+        {
+            // Always the same target on both sides. A linux-to-windows delta is very nearly the
+            // whole payload, so producing one would be pure waste dressed up as an optimisation.
+            var diffVariant = await db.ReleaseVariants
+                .AsNoTracking()
+                .FirstOrDefaultAsync(v => v.ReleaseId == diffRelease.Id && v.TargetKey == variant.TargetKey);
+
+            if (diffVariant is null)
+            {
+                return Results.BadRequest(
+                    $"Release '{diffRelease.Version}' has no '{variant.TargetKey}' variant, so it cannot be " +
+                    "used as a diff base for this download.");
+            }
+
+            var diffPackageData = await ReadReleaseDefinitionAsync(chunkStoreService, repo.ChunkStore, diffVariant.ReleaseDefinitionChecksum, diffRelease.Id);
+
+            var (diffReleasePackage, _) = await ReleasePackageSerializer.DeserializeAsync(diffPackageData);
+
+            var diffArtifacts = ResolveDownloadArtifacts(diffReleasePackage, component, file).ToList();
+            if (diffArtifacts.Any(x => x.Artifact.Backing is not OpaqueBlobBacking))
+            {
+                return Results.BadRequest("Diff download currently only supports opaque-backed artifacts.");
+            }
+
+            var diffOpaqueArtifacts = diffArtifacts
+                .Select(x => (x.ComponentName, x.RelativePath, x.Artifact, Backing: (OpaqueBlobBacking)x.Artifact.Backing))
+                .ToList();
+
+            var diffContentHashes = diffOpaqueArtifacts
+                .Where(x => x.Backing.ContentHash != null)
+                .Select(x => x.Backing.ContentHash!.Value)
+                .Distinct()
+                .Except(contentHashes)
+                .ToList();
+
+            var diffFileChunkMap = new ConcurrentDictionary<Hash32, List<(Hash32 Hash, int Length)>>();
+            var diffStorageKeyToFileHash = new ConcurrentDictionary<Hash32, Hash32>();
+
+            using (var throttler = new SemaphoreSlim(32))
+            {
+                await Task.WhenAll(diffContentHashes.Select(async contentHash =>
+                {
+                    await throttler.WaitAsync();
+                    try
+                    {
+                        var fileDefinitionBlob = await ReadFileDefinitionAsync(chunkStoreService, repo.ChunkStore, contentHash);
+
+                        var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
+                        diffStorageKeyToFileHash[contentHash] = record.FileHash;
+
+                        var chunkList = record.ChunkHashes
+                            .Select(static x => (x, -1))
+                            .ToList();
+
+                        diffFileChunkMap[contentHash] = chunkList;
+                    }
+                    finally
+                    {
+                        throttler.Release();
+                    }
+                }));
+            }
+
+            var diffUniqueChunks = diffFileChunkMap.Values
+                .SelectMany(x => x.Select(c => c.Hash))
+                .Distinct()
+                .Except(uniqueChunks)
+                .ToList();
+
+            var diffChunkInfos = await db.Chunks.AsNoTracking()
+                .Where(c => c.ChunkStoreId == repo.ChunkStoreId && diffUniqueChunks.Contains(c.Checksum))
+                .ToListAsync();
+
+            chunkInfos.AddRange(diffChunkInfos);
+
+            foreach (var chunk in diffChunkInfos)
+                chunkInfoMap[chunk.Checksum] = chunk.Length;
+
+            FillChunkLengths(diffFileChunkMap.Values, chunkInfoMap, requireAll: true);
+
+            foreach (var kvp in diffFileChunkMap)
+                fileChunkMap.TryAdd(kvp.Key, kvp.Value);
+
+            var currentFiles = ToLegacyDeltaFiles(opaqueArtifacts, storageKeyToFileHash);
+            // The base release's files resolve through both maps: diffStorageKeyToFileHash only
+            // holds the content the current release does not also have. Resolving through it alone
+            // gave every unchanged file a zero hash on the base side, so it looked modified and the
+            // chunk-map lookup for that zero hash failed the whole diff download.
+            var baseKeyToFileHash = new Dictionary<Hash32, Hash32>(storageKeyToFileHash);
+            foreach (var (key, fileHash) in diffStorageKeyToFileHash)
+                baseKeyToFileHash[key] = fileHash;
+            var baseFiles = ToLegacyDeltaFiles(diffOpaqueArtifacts, baseKeyToFileHash);
+
+            var (deltaManifest, newChunkChecksums, newFileChecksums) = DeltaCalculator.ComputeDeltaManifest(
+                baseFiles,
+                currentFiles,
+                fileChunkMap.ToDictionary(),
+                chunkInfos);
+
+            deltaManifest = deltaManifest with
+            {
+                BaseReleaseId = diffRelease.Id.ToString(),
+                TargetReleaseId = release.Id.ToString(),
+            };
+
+            // Every entry of a diff archive carries its content hash like a full download does, so
+            // the same verifier accepts both: the manifest's is computed here, a chunk's is its
+            // address, and a file's is the file hash its entry is named after. No legacy .hash
+            // sidecars: diff archives never had them.
+            var deltaManifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(deltaManifest));
+            currentEntry = "delta-manifest.json";
+            await tarWriter.WriteFileAsync("delta-manifest.json", deltaManifestBytes, release.CreatedAt.UtcDateTime,
+                ReleaseArchiveFormat.FileAttributes(IngestContentValidator.HashChunk(deltaManifestBytes)));
+
+            foreach (var newChunks in newChunkChecksums)
+            {
+                currentEntry = $"chunks/{newChunks.ToHexString()}";
+
+                // Verified by the store against its hash; this is past the first write, so a
+                // missing chunk is a failed download, not a 404.
+                var chunkData = await ReadChunkAsync(newChunks, chunkStoreService, repo.ChunkStore, ct);
+
+                await tarWriter.WriteFileAsync(currentEntry, chunkData, release.CreatedAt.UtcDateTime,
+                    ReleaseArchiveFormat.FileAttributes(newChunks));
+            }
+
+            foreach (var newFileChecksum in newFileChecksums)
+            {
+                var fileDefinition = fileChunkMap[newFileChecksum];
+                var fileLength = fileDefinition.Sum(x => (long)x.Length);
+                currentEntry = $"files/{newFileChecksum.ToHexString()}";
+
+                await tarWriter.WriteFileAsync(currentEntry, async outputStream =>
+                {
+                    using var verifier = new FileContentVerifier(newFileChecksum, fileLength, currentEntry);
+
+                    for (var i = 0; i < fileDefinition.Count; i++)
+                    {
+                        var chunkData = await ReadChunkAsync(fileDefinition[i].Hash, chunkStoreService, repo.ChunkStore, ct);
+
+                        var slice = chunkData.AsMemory(0, fileDefinition[i].Length);
+                        verifier.Append(slice.Span);
+                        await outputStream.WriteAsync(slice);
+                    }
+
+                    verifier.Verify();
+                }, fileLength, release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.FileAttributes(newFileChecksum));
+            }
+        }
+        else
+        {
+            // Every path the archive will hold, so a legacy .hash sidecar is never written on top
+            // of a release file of the same name (see ReleaseArchiveFormat).
+            var archivePaths = ReleaseArchiveFormat.NewPathSet(
+                opaqueArtifacts.Select(a => ArchivePathFor(a.ComponentName, a.RelativePath, component)));
+
+            foreach (var artifactEntry in opaqueArtifacts)
+            {
+                var contentHash = artifactEntry.Backing.ContentHash
+                                  ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no storage key.");
+
+                var relativePath = ArchivePathFor(artifactEntry.ComponentName, artifactEntry.RelativePath, component);
+                var totalSize = artifactEntry.Backing.Length
+                                ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no length.");
+
+                var fileHash = storageKeyToFileHash[contentHash];
+                currentEntry = relativePath;
+
+                await tarWriter.WriteFileAsync(relativePath, async outputStream =>
+                {
+                    var currentFileChunkMap = fileChunkMap[contentHash];
+
+                    var chunksByIndex = new Dictionary<int, Hash32>(currentFileChunkMap.Count);
+                    for (var i = 0; i < currentFileChunkMap.Count; i++)
+                        chunksByIndex[i] = currentFileChunkMap[i].Hash;
+
+                    var chunkRefs = BuildSequentialChunkRefs(currentFileChunkMap);
+
+                    // Each chunk is verified by the store; this proves they add up to the file —
+                    // the right chunks, in the right order, all of them. Checked before the
+                    // .hash entry below is written, so a bad file never gets a sidecar.
+                    using var verifier = new FileContentVerifier(fileHash, totalSize, relativePath);
+
+                    await WriteChunksWindowedAsync(
+                        outputStream,
+                        chunkRefs,
+                        chunksByIndex,
+                        chunkStoreService,
+                        repo.ChunkStore,
+                        verifier,
+                        windowSize: 32);
+
+                    verifier.Verify();
+                }, totalSize, release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.FileAttributes(fileHash));
+
+                // For clients that predate the pax hash attribute; skipped where it would collide.
+                if (ReleaseArchiveFormat.CanWriteSidecar(relativePath, archivePaths))
+                {
+                    await tarWriter.WriteFileAsync(relativePath + ReleaseArchiveFormat.SidecarSuffix, fileHash.GetBytes(),
+                        release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.SidecarAttributes(relativePath));
+                }
+            }
+        }
+
+        return null;
+        }
     }
+
+    /// <summary>The path a file is written under in the download archive.</summary>
+    /// <remarks>
+    /// The single place the archive path is computed: the sidecar-collision set and the entry name
+    /// both come from here, so they cannot drift. The rules live in <see cref="ToArchivePath"/>.
+    /// </remarks>
+    private static string ArchivePathFor(string componentName, string relativePath, string? component)
+        => ToArchivePath(componentName, relativePath, component);
+
+    /// <summary>
+    /// Reads the release definition a release row names. Its absence is not a 404 — the release
+    /// exists, the client asked for it correctly, and the store lost its definition — so it is
+    /// raised as a <see cref="ReleasePackageIntegrityException"/>, which
+    /// <c>ReleaseIntegrityErrorMiddleware</c> logs and answers like a corrupt definition. The diff
+    /// path reaches this after the archive writer exists but before anything is written, so the
+    /// middleware still gets to set the status code.
+    /// </summary>
+    private static async Task<byte[]> ReadReleaseDefinitionAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 definitionChecksum, Guid releaseId)
+    {
+        var hash = definitionChecksum.ToHexString();
+        try
+        {
+            return await chunkStoreService.RetrieveReleasePackageAsync(store, hash)
+                   ?? throw ReleasePackageIntegrityException.Missing(hash, releaseId.ToString());
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw ReleasePackageIntegrityException.Missing(hash, releaseId.ToString(), ex);
+        }
+    }
+
+    private static void LogIntegrityFailure(ILogger logger, ContentIntegrityException ex, Repository repo, Release release, string? target)
+    {
+        logger.LogError(ex,
+            "INTEGRITY FAILURE serving release {ReleaseId} ({Repository} {Version}) from chunk store {ChunkStoreName} ({ChunkStoreId}): " +
+            "{Kind} {ExpectedHash} failed integrity verification (actual hash {ActualHash}) while serving '{Entry}': {Reason} The download was refused " +
+            "or aborted; the stored data needs repair.",
+            release.Id, repo.Name, release.Version, repo.ChunkStore.Name, repo.ChunkStoreId,
+            ex.Kind, ex.Expected.ToHexString(), ex.Actual?.ToHexString() ?? "n/a", target ?? "(before streaming)", ex.Message);
+    }
+
+    private static IResult IntegrityProblem(ContentIntegrityException ex)
+        => Results.Problem(
+            title: "Stored content failed integrity verification",
+            detail: $"{ex.Kind} {ex.Expected.ToHexString()} does not match its content hash. The download was refused " +
+                    "instead of serving wrong bytes; the server log has the details.",
+            statusCode: StatusCodes.Status500InternalServerError,
+            extensions: new Dictionary<string, object?>
+            {
+                [ReleaseIntegrityErrorMiddleware.IntegrityCodeExtension] = "stored-content-corrupt",
+                ["objectHash"] = ex.Expected.ToHexString()
+            });
 
     /// <summary>
     /// Reports egress without letting a meter failure break the download. A dropped meter event
@@ -582,7 +787,7 @@ public static class ReleaseEndpoints
         }
     }*/
     
-    private static async Task WriteChunksWindowedAsync(Stream outputStream, IReadOnlyList<ChunkRef> chunkRefs, IReadOnlyDictionary<int, Hash32> chunksByIndex, IChunkStoreService chunkStoreService, ChunkStore store, int windowSize = 32, CancellationToken cancellationToken = default)
+    private static async Task WriteChunksWindowedAsync(Stream outputStream, IReadOnlyList<ChunkRef> chunkRefs, IReadOnlyDictionary<int, Hash32> chunksByIndex, IChunkStoreService chunkStoreService, ChunkStore store, FileContentVerifier verifier, int windowSize = 32, CancellationToken cancellationToken = default)
     {
         if (windowSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(windowSize), "Window size must be greater than 0.");
@@ -612,6 +817,7 @@ public static class ReleaseEndpoints
             var chunkData = await inFlight[nextToWrite].ConfigureAwait(false);
             inFlight.Remove(nextToWrite);
 
+            verifier.Append(chunkData);
             await outputStream.WriteAsync(chunkData, cancellationToken).ConfigureAwait(false);
 
             var nextToSchedule = nextToWrite + windowSize;
@@ -620,15 +826,111 @@ public static class ReleaseEndpoints
         }
     }
 
+    /// <summary>
+    /// Reads a chunk for the archive. Every way the store can fail to produce it — not indexed, its
+    /// pack gone, a corrupt entry, another chunk's bytes — surfaces as a
+    /// <see cref="ContentIntegrityException"/> naming the chunk, so the failure is logged as an
+    /// integrity failure and the chunk's catalogue row is removed (see
+    /// <see cref="ForgetDamagedObjectAsync"/>). An I/O error that says nothing about the data (a
+    /// sharing violation) is passed through unchanged.
+    /// </summary>
     private static async Task<byte[]> ReadChunkAsync(Hash32 checksum, IChunkStoreService chunkStoreService, ChunkStore store, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var chunkData = await chunkStoreService.RetrieveChunkAsync(store, checksum.ToHexString()).ConfigureAwait(false);
-        if (chunkData == null)
-            throw new FileNotFoundException($"Chunk {checksum.ToHexString()} not found in the chunk store.");
+        byte[]? chunkData;
+        try
+        {
+            chunkData = await chunkStoreService.RetrieveChunkAsync(store, checksum.ToHexString()).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not ContentIntegrityException && StoredContentCheck.IsDamage(ex))
+        {
+            throw new ContentIntegrityException(ContentObjectKind.Chunk, checksum, null,
+                $"Chunk {checksum.ToHexString()} could not be read from the chunk store ({ex.GetType().Name}: {ex.Message}).");
+        }
 
-        return chunkData;
+        return chunkData ?? throw new ContentIntegrityException(ContentObjectKind.Chunk, checksum, null,
+            $"Chunk {checksum.ToHexString()} is not in the chunk store.");
+    }
+
+    /// <summary>Reads a file definition for the archive; damage surfaces as in <see cref="ReadChunkAsync"/>.</summary>
+    private static async Task<byte[]> ReadFileDefinitionAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 fileHash)
+    {
+        byte[]? blob;
+        try
+        {
+            blob = await chunkStoreService.RetrieveFileDefinitionAsync(store, fileHash.ToHexString()).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not ContentIntegrityException && StoredContentCheck.IsDamage(ex))
+        {
+            throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, null,
+                $"File definition {fileHash.ToHexString()} could not be read from the chunk store ({ex.GetType().Name}: {ex.Message}).");
+        }
+
+        return blob ?? throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, null,
+            $"File definition {fileHash.ToHexString()} is not in the chunk store.");
+    }
+
+    /// <summary>
+    /// Fills in every chunk's length from the catalogue. A chunk without a row was found missing or
+    /// damaged earlier (its row removed so the next publish re-uploads it) or was never stored.
+    /// With <paramref name="requireAll"/> (the diff download, which computes its manifest from the
+    /// lengths) that is an integrity failure, not a missing file; otherwise the length stays
+    /// unknown (-1) and the chunk read decides.
+    /// </summary>
+    private static void FillChunkLengths(IEnumerable<List<(Hash32 Hash, int Length)>> chunkLists, IReadOnlyDictionary<Hash32, int> chunkInfoMap, bool requireAll)
+    {
+        foreach (var chunkList in chunkLists)
+        {
+            for (var i = 0; i < chunkList.Count; i++)
+            {
+                if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
+                {
+                    if (!requireAll)
+                        continue;
+
+                    throw new ContentIntegrityException(ContentObjectKind.Chunk, chunkList[i].Hash, null,
+                        $"Chunk {chunkList[i].Hash.ToHexString()} is not in the catalogue: it was found missing or damaged earlier, " +
+                        "or was never stored. Publishing a release that contains the same content stores it again.");
+                }
+
+                chunkList[i] = (chunkList[i].Hash, chunkLength);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the catalogue row of an object a download found missing or damaged.
+    /// </summary>
+    /// <remarks>
+    /// The row is what tells a publishing client the object is already stored. Without it, the
+    /// next publish of the same content is asked for the object again (files/missing reports a
+    /// definition whose chunks lack rows; chunks/missing reports the chunk) and the upload stores a
+    /// fresh copy that the index is repointed to — the store never deduplicates against a damaged
+    /// entry. This is how a corruption found by a download is remembered across restarts without a
+    /// schema change. Only definitive damage gets here (see <see cref="StoredContentCheck.IsDamage"/>);
+    /// a failure to remove the row is logged and never fails the response further.
+    /// </remarks>
+    private static async Task ForgetDamagedObjectAsync(BinStashDbContext db, Repository repo, ContentIntegrityException ex, ILogger logger)
+    {
+        try
+        {
+            var removed = ex.Kind == ContentObjectKind.Chunk
+                ? await CatalogueRows.ForgetChunksAsync(db, repo.ChunkStoreId, [ex.Expected])
+                : await CatalogueRows.ForgetFileDefinitionsAsync(db, repo.ChunkStoreId, [ex.Expected]);
+
+            if (removed > 0)
+            {
+                logger.LogWarning(
+                    "Chunk store {ChunkStoreName} ({ChunkStoreId}): removed the catalogue row of damaged {Kind} {Hash}; the next publish of " +
+                    "content that contains it uploads it again and repairs the store",
+                    repo.ChunkStore.Name, repo.ChunkStoreId, ex.Kind, ex.Expected.ToHexString());
+            }
+        }
+        catch (Exception forgetError) when (forgetError is not OperationCanceledException)
+        {
+            logger.LogError(forgetError, "Could not remove the catalogue row of damaged {Kind} {Hash}", ex.Kind, ex.Expected.ToHexString());
+        }
     }
     
     /// <summary>
@@ -674,7 +976,21 @@ public static class ReleaseEndpoints
             $"Available: {string.Join(", ", variants.Select(v => v.TargetKey))}."));
     }
 
-    private static List<(string ComponentName, string RelativePath, OutputArtifact Artifact)> ResolveDownloadArtifacts(ReleasePackage releasePackage, string? component, string? file)
+    /// <summary>
+    /// The path a file gets inside the downloaded tar. A whole-release download prefixes the
+    /// component; the default component's relative path is already the full root-relative path
+    /// (see <see cref="GetRelativePathWithinComponent"/>), so prefixing it would add a folder level.
+    /// </summary>
+    internal static string ToArchivePath(string componentName, string relativePath, string? requestedComponent)
+    {
+        var path = relativePath.Replace('\\', '/');
+        if (string.IsNullOrEmpty(requestedComponent) && !ReleaseComponents.IsDefault(componentName))
+            path = $"{componentName}/{path}";
+
+        return path;
+    }
+
+    internal static List<(string ComponentName, string RelativePath, OutputArtifact Artifact)> ResolveDownloadArtifacts(ReleasePackage releasePackage, string? component, string? file)
     {
         var artifacts = releasePackage.OutputArtifacts
             .Where(x => x.Kind == OutputArtifactKind.File)

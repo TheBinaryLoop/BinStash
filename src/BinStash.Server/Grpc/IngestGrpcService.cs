@@ -20,17 +20,18 @@ using BinStash.Core.Billing;
 using BinStash.Core.Traffic;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization.Utils;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Grpc;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Auth;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
 using Grpc.Core;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Npgsql;
 using ZstdNet;
 
 namespace BinStash.Server.Grpc;
@@ -77,6 +78,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         if (ingestSession == null)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
 
+        var repo = await _db.Repositories.FindAsync(repoId);
+        if (repo == null)
+            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
+
+        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
+
+        if (!authResult.Succeeded)
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
+
+        // The session must be the repository's. Write on one repository says nothing about another
+        // repository's session, which this call would otherwise advance, count into and keep alive.
+        if (ingestSession.RepoId != repo.Id)
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
+
         if (ingestSession.State is IngestSessionState.Completed
             or IngestSessionState.Failed
             or IngestSessionState.Aborted
@@ -88,15 +103,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (ingestSession.State == IngestSessionState.Created)
             ingestSession.State = IngestSessionState.InProgress;
-
-        var repo = await _db.Repositories.FindAsync(repoId);
-        if (repo == null)
-            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
-
-        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
-
-        if (!authResult.Succeeded)
-            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
 
         var store = await _db.ChunkStores.FindAsync(repo.ChunkStoreId);
         if (store == null)
@@ -113,9 +119,16 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         while (await requestStream.MoveNext(context.CancellationToken))
         {
             var msg = requestStream.Current;
-            var batchPayload = msg.Payload.Memory.ToArray();
-
-            var batch = await DecodeFileDefinitionsBatchAsync(batchPayload, context.CancellationToken);
+            Dictionary<Hash32, (List<Hash32> Chunks, long Length)> batch;
+            try
+            {
+                await using var payloadStream = new MemoryStream(msg.Payload.Memory.ToArray(), writable: false);
+                batch = await FileDefinitionBatchCodec.DecodeAsync(payloadStream, context.CancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or ZstdException)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, $"Malformed file definition batch: {ex.Message}"));
+            }
 
             filesSeenTotal += batch.Count;
 
@@ -128,11 +141,14 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
             var existingSet = existingFiles.ToHashSet();
 
+            // Validated before any definition of the batch is stored: the store keeps the first
+            // definition written for a file hash forever, so a wrong one must never get there.
+            var toStore = new List<(Hash32 FileHash, long Length, List<Hash32> Chunks)>();
+            string? firstMissingChunkError = null;
+            var missingChunks = new List<MissingChunk>();
             foreach (var fileDefinition in batch)
             {
                 var fileHash = fileDefinition.Key;
-                var fileLength = fileDefinition.Value.Length;
-                var chunkList = fileDefinition.Value.Chunks;
 
                 if (!seenInRequest.Add(fileHash))
                     continue;
@@ -142,6 +158,38 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 if (existingSet.Contains(fileHash))
                     continue;
 
+                var check = await IngestContentValidator.CheckFileDefinitionAsync(
+                    _chunkStoreService, store, fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks, context.CancellationToken);
+                if (check.Error is not null)
+                {
+                    if (check.MissingChunks.Count == 0)
+                        throw new RpcException(new Status(StatusCode.InvalidArgument, check.Error));
+
+                    // Collected across the batch; see the REST endpoint for why.
+                    firstMissingChunkError ??= check.Error;
+                    missingChunks.AddRange(check.MissingChunks);
+                    continue;
+                }
+
+                toStore.Add((fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks));
+            }
+
+            if (firstMissingChunkError is not null)
+            {
+                var lost = await LostChunkTriage.TriageAsync(_db, store, missingChunks, ingestId, repo.Id, _logger, context.CancellationToken);
+                if (lost is null)
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, firstMissingChunkError));
+
+                // DATA_LOSS, not INVALID_ARGUMENT: the store lost data the client had every reason to
+                // believe was there. The trailer tells a current client that re-uploading the listed
+                // chunks (they are now reported missing again) and retrying will succeed.
+                throw new RpcException(
+                    new Status(StatusCode.DataLoss, lost.Describe()),
+                    new Metadata { { LostChunks.TrailerKey, lost.ListedHex() } });
+            }
+
+            foreach (var (fileHash, fileLength, chunkList) in toStore)
+            {
                 var record = new FileDefinitionRecord
                 {
                     FileHash    = fileHash,
@@ -157,6 +205,21 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
                 if (!storeResult.Success)
                     throw new RpcException(new Status(StatusCode.Internal, $"Failed to store file definition ({fileHash.ToHexString()}) in chunk store."));
+
+                if (!storeResult.WasNew)
+                {
+                    // The address was taken by an intact entry (a damaged one would have been
+                    // replaced by the write). That blob predates this check or came from a crashed
+                    // request; adopt it only if it is valid too, and otherwise replace it with the
+                    // definition just validated.
+                    var storedError = await IngestContentValidator.ValidateStoredFileDefinitionAsync(
+                        _chunkStoreService, store, fileHash, blob, context.CancellationToken);
+                    if (storedError is not null &&
+                        await IngestContentValidator.TryReplaceStoredFileDefinitionAsync(_chunkStoreService, store, fileHash, blob, storedError, _logger) is { } replaceError)
+                    {
+                        throw new RpcException(new Status(StatusCode.Internal, replaceError));
+                    }
+                }
 
                 if (storeResult.WasNew)
                 {
@@ -185,34 +248,19 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         ingestSession.LastUpdatedAt = DateTimeOffset.UtcNow;
         ingestSession.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
 
+        // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
+        // behind would let a later reclaim pass delete bytes this session now depends on.
         if (fileDefinitionsToAdd.Count > 0)
         {
-            _db.FileDefinitions.AddRange(fileDefinitionsToAdd);
-
-            // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
-            // behind would let a later reclaim pass delete bytes this session now depends on.
             await _quarantine.ResurrectAsync(
                 store.Id, GcObjectCategory.FileDefinition,
                 fileDefinitionsToAdd.Select(static f => f.Checksum).ToList(),
                 context.CancellationToken);
         }
 
-        try
-        {
-            await _db.SaveChangesAsync(context.CancellationToken);
-        }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            _db.ChangeTracker.Clear();
-
-            var reloaded = await _db.IngestSessions.FindAsync([ingestId], context.CancellationToken);
-            if (reloaded != null)
-            {
-                reloaded.LastUpdatedAt = DateTimeOffset.UtcNow;
-                reloaded.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
-                await _db.SaveChangesAsync(context.CancellationToken);
-            }
-        }
+        // A concurrent session that catalogued the same definition first is not an error, and must
+        // not cost this call its other rows (see CatalogueRows).
+        await CatalogueRows.SaveWithFileDefinitionRowsAsync(_db, fileDefinitionsToAdd, context.CancellationToken);
 
         return new UploadFileDefinitionsReply
         {
@@ -244,6 +292,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         if (ingestSession == null)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
 
+        var repo = await _db.Repositories.FindAsync(repoId);
+        if (repo == null)
+            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
+
+        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
+
+        if (!authResult.Succeeded)
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
+
+        // The session must be the repository's. Write on one repository says nothing about another
+        // repository's session, which this call would otherwise advance, count into and keep alive.
+        if (ingestSession.RepoId != repo.Id)
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
+
         if (ingestSession.State is IngestSessionState.Completed
             or IngestSessionState.Failed
             or IngestSessionState.Aborted
@@ -255,15 +317,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (ingestSession.State == IngestSessionState.Created)
             ingestSession.State = IngestSessionState.InProgress;
-        
-        var repo = await _db.Repositories.FindAsync(repoId);
-        if (repo == null)
-            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
-
-        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
-
-        if (!authResult.Succeeded)
-            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
 
         var store = await _db.ChunkStores.FindAsync(repo.ChunkStoreId);
         if (store == null)
@@ -279,6 +332,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         var chunksWrittenNew = 0;
 
         // Buffer incoming chunks and process in batches to minimise per-chunk DB round trips.
+        //
+        // A call is not all-or-nothing, deliberately. Each full batch is written to the store as
+        // soon as it is verified, but catalogue rows are only collected and saved once, after the
+        // whole stream has been read. So when a later message fails (a checksum mismatch, a store
+        // error, a cancelled call), the earlier batches leave bytes without catalogue rows, and
+        // never the reverse: this call never saves a row for bytes it did not store. Bytes without
+        // a row are recoverable: chunks/missing still reports them missing, the client uploads
+        // them again, the store deduplicates the write (WasNew=false) and the row is written then.
+        // Bytes nothing ever references are unreachable to garbage collection like any other
+        // unreferenced object (its interplay with a concurrent re-upload is F09 in
+        // docs/data-integrity-assessment.md, not specific to this path). Holding a whole call in
+        // memory to make it atomic would buy nothing over that and cost a call's worth of chunk
+        // data in RAM. Rows are inserted conflict-tolerantly at the end (CatalogueRows), so a row
+        // another session wrote first never costs this call the rest of its rows.
         const int batchSize = 64;
         var pendingBatch = new List<(Hash32 Hash, byte[] Data)>(batchSize);
 
@@ -297,11 +364,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 if (alreadyKnownSet.Contains(hash))
                     continue;
 
-                var actualHash = new Hash32(Blake3.Hasher.Hash(data).AsSpan());
-                if (actualHash != hash)
-                    throw new RpcException(new Status(StatusCode.InvalidArgument, "Checksum mismatch for chunk."));
-
-                var (success, wasNew, bytesWritten) = await _chunkStoreService.StoreChunkAsync(store, actualHash.ToHexString(), data);
+                // The bytes were verified against `hash` when the message arrived.
+                var (success, wasNew, bytesWritten) = await _chunkStoreService.StoreChunkAsync(store, hash.ToHexString(), data);
                 if (!success)
                     throw new RpcException(new Status(StatusCode.Internal, "Failed to store chunk."));
 
@@ -341,7 +405,23 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             // meter on purpose — this one buffers in memory and is never read to bill anyone.
             _trafficRecorder.RecordIngress(repo.TenantId, msg.Data.Length);
 
+            if (msg.Checksum.Length != Hash32.Size)
+                throw new RpcException(new Status(StatusCode.InvalidArgument, $"Chunk checksum must be {Hash32.Size} bytes."));
+
+            if (msg.Data.IsEmpty)
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Chunk data cannot be empty."));
+
             var hash = new Hash32(msg.Checksum.Span);
+
+            // Every message is verified, duplicates and already-stored chunks included, and before
+            // anything of its batch is stored: bytes that do not hash to their claimed checksum
+            // are a client error regardless of what the store already holds.
+            var actualHash = IngestContentValidator.HashChunk(msg.Data.Span);
+            if (actualHash != hash)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument,
+                    $"Checksum mismatch for chunk: claimed {hash.ToHexString()}, actual {actualHash.ToHexString()}."));
+            }
 
             if (!seenInRequest.Add(hash))
                 continue;
@@ -366,30 +446,17 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (chunksToAdd.Count > 0)
         {
-            _db.Chunks.AddRange(chunksToAdd);
-
             await _quarantine.ResurrectAsync(
                 store.Id, GcObjectCategory.Chunk,
                 chunksToAdd.Select(static c => c.Checksum).ToList(),
                 context.CancellationToken);
         }
 
-        try
-        {
-            await _db.SaveChangesAsync(context.CancellationToken);
-        }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            _db.ChangeTracker.Clear();
-
-            var reloaded = await _db.IngestSessions.FindAsync([ingestId], context.CancellationToken);
-            if (reloaded != null)
-            {
-                reloaded.LastUpdatedAt = DateTimeOffset.UtcNow;
-                reloaded.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
-                await _db.SaveChangesAsync(context.CancellationToken);
-            }
-        }
+        // Rows another session inserted first (two builds uploading the same chunks) are skipped;
+        // every other row of this call, the session counters and the quarantine lifts are kept.
+        // This used to drop all of them on the first unique violation, leaving this call's bytes
+        // without rows and failing finalize.
+        await CatalogueRows.SaveWithChunkRowsAsync(_db, chunksToAdd, context.CancellationToken);
 
         return new UploadChunksReply
         {
@@ -399,43 +466,5 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             NewUniqueLogicalBytes = newlyWrittenLogicalBytes.Values.Sum(),
             NewCompressedBytes = newlyWrittenCompressedBytes.Values.Sum()
         };
-    }
-    
-    private static async Task<Dictionary<Hash32, (List<Hash32> Chunks, long Length)>> DecodeFileDefinitionsBatchAsync(byte[] payload, CancellationToken cancellationToken = default)
-    {
-        var result = new Dictionary<Hash32, (List<Hash32> Chunks, long Length)>();
-
-        await using var payloadStream = new MemoryStream(payload, writable: false);
-        await using var decompressionStream = new DecompressionStream(payloadStream);
-        using var reader = new BinaryReader(decompressionStream, Encoding.UTF8, leaveOpen: true);
-
-        var chunkChecksums = await ChecksumCompressor.TransposeDecompressHashesAsync(decompressionStream, cancellationToken);
-        var batchCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-
-        for (var i = 0; i < batchCount; i++)
-        {
-            var fileChecksumBytes = reader.ReadBytes(32);
-            if (fileChecksumBytes.Length != 32)
-                throw new InvalidOperationException("Invalid file checksum length in batch payload.");
-
-            var fileChecksum = new Hash32(fileChecksumBytes);
-            var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
-            var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-
-            var chunks = new List<Hash32>(chunkCount);
-
-            for (var j = 0; j < chunkCount; j++)
-            {
-                var chunkIndex = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-                if (chunkIndex < 0 || chunkIndex >= chunkChecksums.Count)
-                    throw new InvalidOperationException("Invalid chunk index in batch payload.");
-
-                chunks.Add(chunkChecksums[chunkIndex]);
-            }
-
-            result[fileChecksum] = (chunks, fileLength);
-        }
-
-        return result;
     }
 }

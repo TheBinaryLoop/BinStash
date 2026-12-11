@@ -80,18 +80,34 @@ public sealed class ReleaseAddOrchestrator
                     request.RootFolder,
                     log);
 
-                if (componentMap.Count == 0)
-                    throw new InvalidOperationException("No components found in the specified folder.");
+                // Without a component map every top-level folder is a component and the files that
+                // sit directly in the root folder go to the default component. A component map is
+                // an explicit selection, so it alone decides what is published.
+                var usesFolderComponents = string.IsNullOrWhiteSpace(request.ComponentMapFile);
+
+                if (componentMap.Count == 0 && !usesFolderComponents)
+                    throw new InvalidOperationException("The component map does not contain any components.");
 
                 log?.Invoke($"Component map contains {componentMap.Count} components");
 
                 ctx.Status("Discovering files...");
-                var inputs = _inputDiscoveryService.DiscoverFiles(request.RootFolder, componentMap);
+                var inputs = _inputDiscoveryService.DiscoverFiles(request.RootFolder, componentMap, includeRootFiles: usesFolderComponents);
+
+                if (inputs.Count == 0)
+                    throw new InvalidOperationException("No files found in the specified folder.");
+
+                var rootFileCount = inputs.Count(x => !x.RelativePath.Contains('/'));
+                if (usesFolderComponents && rootFileCount > 0)
+                    log?.Invoke($"Added {rootFileCount} files from the root folder to the '{ReleaseComponents.DefaultName}' component");
 
                 log?.Invoke($"Discovered {inputs.Count} files");
 
                 ctx.Status("Building ingestion graph...");
                 var ingestionResult = await _releaseIngestionEngine.IngestAsync(inputs, componentMap, ct);
+
+                // Stop before anything is sent if the release could not give every file back byte
+                // for byte.
+                IngestionResultValidator.EnsureEveryInputIsStoredByteExact(inputs, ingestionResult);
 
                 log?.Invoke($"Ingestion produced {ingestionResult.OutputArtifacts.Count} output artifacts");
                 log?.Invoke($"Ingestion produced {ingestionResult.StorageWorkItems.Count} storage work items");
@@ -128,6 +144,8 @@ public sealed class ReleaseAddOrchestrator
 
                     bindContext.BindStoredContent(workItem, item.Hash, item.Length);
                 }
+
+                IngestionResultValidator.EnsureContentBound(inputs, ingestionResult);
 
                 log?.Invoke($"Computed {hashingResult.ContentHashes.Count} unique stored content hashes");
 
@@ -180,17 +198,37 @@ public sealed class ReleaseAddOrchestrator
 
                 if (uploadPlan.FileDefinitions.Count > 0)
                 {
-                    ctx.Status("Uploading file definitions...");
-                    await grpcClient.UploadFileDefinitionsAsync(
-                        repository.Id,
-                        ingestSessionId,
-                        uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
-                        progressCallback: (uploaded, total) =>
+                    await LostChunkRecovery.UploadFileDefinitionsAsync(
+                        async () =>
                         {
-                            ctx.Status($"Uploading file definitions ({uploaded}/{total}, {(double)uploaded / total:P2})...");
-                            return Task.CompletedTask;
+                            ctx.Status("Uploading file definitions...");
+                            await grpcClient.UploadFileDefinitionsAsync(
+                                repository.Id,
+                                ingestSessionId,
+                                uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
+                                progressCallback: (uploaded, total) =>
+                                {
+                                    ctx.Status($"Uploading file definitions ({uploaded}/{total}, {(double)uploaded / total:P2})...");
+                                    return Task.CompletedTask;
+                                },
+                                cancellationToken: ct);
                         },
-                        cancellationToken: ct);
+                        async () =>
+                        {
+                            ctx.Status("Re-uploading chunks lost by the server...");
+                            var replan = await _serverUploadPlanner.CreateAsync(
+                                restClient, request.TenantId, repository.Id, ingestSessionId, hashingResult, chunkMapResult, ct);
+
+                            if (replan.MissingChunkEntries.Count > 0)
+                            {
+                                await grpcClient.UploadChunksAsync(
+                                    repository.Id, ingestSessionId, chunker, replan.MissingChunkEntries.ToList(), cancellationToken: ct);
+                            }
+
+                            console.MarkupLineInterpolated($"[yellow]The server had lost {replan.MissingChunkEntries.Count} chunk(s) of this release; they were uploaded again.[/]");
+                            return replan.MissingChunkEntries.Count;
+                        },
+                        log);
                 }
 
                 var releasePackage = _releasePackageBuilder.Build(

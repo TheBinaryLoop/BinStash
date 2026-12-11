@@ -16,8 +16,12 @@
 using System.Collections.Concurrent;
 using BinStash.Contracts.Hashing;
 using BinStash.Core.Serialization.Utils;
+using BinStash.Core.Storage;
 using BinStash.Core.Storage.Gc;
+using BinStash.Infrastructure.Storage.Durability;
 using BinStash.Infrastructure.Storage.Packing;
+using Microsoft.Extensions.Logging;
+using Microsoft.Win32.SafeHandles;
 
 namespace BinStash.Infrastructure.Storage.Indexing;
 
@@ -91,6 +95,54 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// <summary>Filename suffix of a compaction output that has not been published yet.</summary>
     internal const string CompactionTempSuffix = ".packtmp";
 
+    /// <summary>
+    /// Temp names the previous atomic-write helper used for index files: the final name plus a
+    /// fixed <c>.tmp</c>. Each is only ever the not-yet-renamed copy of a file that is derived
+    /// from the packs, so one left by a crash holds nothing the store needs.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately not <c>*.pack.tmp</c>: the old pack rewrite deleted the pack <em>before</em>
+    /// renaming its temp file over it, so after a crash in between that temp file is the only
+    /// copy of the data. Those are left alone.
+    /// </remarks>
+    private static readonly string[] LegacyIndexTempSuffixes = [".log.tmp", ".idx.tmp", ".bloom.tmp", DegradedMarkerSuffix + ".tmp"];
+
+    /// <summary>
+    /// Deletes index temp files the previous atomic-write helper left under the store's
+    /// <c>Chunks</c> and <c>FileDefs</c> trees. Same precondition as
+    /// <see cref="DurableFile.DeleteOrphanTempFiles"/>: only while the store lock is held and no
+    /// bucket handler is open.
+    /// </summary>
+    /// <returns>The number of files removed.</returns>
+    internal static int DeleteLegacyIndexTempFiles(string storeRoot)
+    {
+        var removed = 0;
+        foreach (var category in new[] { "Chunks", "FileDefs" })
+        {
+            var root = Path.Combine(storeRoot, category);
+            if (!Directory.Exists(root))
+                continue;
+
+            foreach (var path in Directory.EnumerateFiles(root, "*.tmp", SearchOption.AllDirectories))
+            {
+                if (!LegacyIndexTempSuffixes.Any(s => path.EndsWith(s, StringComparison.Ordinal)))
+                    continue;
+
+                try
+                {
+                    File.Delete(path);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Harmless where it is; the next open tries again.
+                }
+            }
+        }
+
+        return removed;
+    }
+
     // -----------------------------------------------------------------------
     // Identityf
 
@@ -100,6 +152,26 @@ internal sealed class IndexedPackFileHandler : IDisposable
     private readonly string _dataFilePrefix;
     private readonly string _indexFilePrefix; // same as _dataFilePrefix — used as a name prefix for all index files
     private readonly Func<ReadOnlySpan<byte>, Hash32> _computeHash;
+    private readonly string _bucketName;
+    private readonly StoreIntegrityMonitor _monitor;
+
+    // -----------------------------------------------------------------------
+    // Crash recovery and degraded state
+
+    /// <summary>Repairs detected at load that must be made durable before the next append.</summary>
+    private readonly PendingRepairState _pending = new();
+
+    /// <summary>Why this bucket's index is known to be incomplete. Lock on the list itself.</summary>
+    private readonly List<string> _degradedReasons = [];
+
+    /// <summary>Segment files present on disk that are not part of <see cref="_segments"/>.</summary>
+    private readonly ConcurrentDictionary<string, byte> _unloadedSegments = new(StringComparer.Ordinal);
+
+    /// <summary>Index-log records dropped at load because their bytes are not a valid entry: location, reason, beyond end of pack.</summary>
+    private readonly ConcurrentDictionary<Hash32, (string Location, string Problem, bool BeyondEnd)> _droppedAtLoad = new();
+
+    /// <summary>When a read miss last re-checked the segment files on disk (ticks).</summary>
+    private long _lastSegmentRecheckTicks;
 
     // -----------------------------------------------------------------------
     // Initialization guard
@@ -196,6 +268,11 @@ internal sealed class IndexedPackFileHandler : IDisposable
     // Constructor
 
     public IndexedPackFileHandler(string directoryPath, string dataFileName, string prefix, long maxPackFileSize, Func<ReadOnlySpan<byte>, Hash32> computeHash)
+        : this(directoryPath, dataFileName, prefix, maxPackFileSize, computeHash, monitor: null)
+    {
+    }
+
+    internal IndexedPackFileHandler(string directoryPath, string dataFileName, string prefix, long maxPackFileSize, Func<ReadOnlySpan<byte>, Hash32> computeHash, StoreIntegrityMonitor? monitor)
     {
         _maxPackFileSize = maxPackFileSize;
         _computeHash     = computeHash ?? throw new ArgumentNullException(nameof(computeHash));
@@ -206,10 +283,27 @@ internal sealed class IndexedPackFileHandler : IDisposable
         _dataFilePrefix  = Path.Combine(directoryPath, $"{dataFileName}{prefix}");
         _indexFilePrefix = _dataFilePrefix; // segment/log files are named <dataFilePrefix>.seg-NNN.idx etc.
         _logFilePath     = _indexFilePrefix + ".log";
+        _bucketName      = $"{dataFileName}/{prefix}";
+        _monitor         = monitor ?? new StoreIntegrityMonitor(StoreDiagnostics.CreateLogger<IndexedPackFileHandler>());
     }
 
     // -----------------------------------------------------------------------
     // Initialization
+    //
+    // Opening a bucket validates what a crash can leave behind, in two strictly separated steps.
+    //
+    // DETECTION happens here, at load, and only ever changes the in-memory view: a torn or
+    // garbage tail of the index log is not parsed into the index, log records that point at
+    // bytes which are not a valid entry are dropped, and valid pack entries that were appended
+    // but never logged are re-indexed. Nothing on disk changes, so a read-only caller (a read,
+    // the verify job) never modifies the store.
+    //
+    // REPAIR happens under the write lock immediately before the first operation that would
+    // append to the log or the pack (see ApplyPendingRepairsUnderLockAsync), in the only safe
+    // order: persist the degraded marker if information is being discarded, rewrite the log so it
+    // no longer references anything beyond the valid pack end, and only then truncate the pack's
+    // torn tail. Appending after a torn log record is what made later records unreadable after
+    // the next restart; appending after a torn pack tail is what made the bucket un-rebuildable.
 
     private async Task EnsureIndexLoadedAsync()
     {
@@ -222,10 +316,29 @@ internal sealed class IndexedPackFileHandler : IDisposable
             if (_initialIndexLoadDone)
                 return;
 
-            _segments      = LoadExistingSegments();
-            _logDict       = LoadLogDict();
-            _logEntryCount = _logDict.Count;
+            _segments = await LoadExistingSegmentsAsync().ConfigureAwait(false);
 
+            var marker = TryReadDegradedMarker();
+            if (marker is not null)
+                MarkDegraded($"degraded marker present ({marker.Trim()})", persist: false);
+
+            var packLengths = SnapshotPackLengths();
+            _logDict = await LoadLogDictAsync(packLengths).ConfigureAwait(false);
+
+            try
+            {
+                await ValidateAppendPackTailAsync(packLengths, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Could not read the append pack right now. That is not evidence of damage, so
+                // nothing is dropped or truncated; the check is simply repeated under the write
+                // lock before anything is appended.
+                Logger.LogWarning(ex, "Bucket {Bucket}: could not validate the append pack tail at load; will retry before the next append", _bucketName);
+                _pending.TailValidationOutstanding = true;
+            }
+
+            _logEntryCount = _logDict.Count;
             _initialIndexLoadDone = true;
         }
         finally
@@ -234,12 +347,14 @@ internal sealed class IndexedPackFileHandler : IDisposable
         }
     }
 
-    private SegmentList LoadExistingSegments()
+    private ILogger Logger => _monitor.Logger;
+
+    /// <summary>Attempts at opening a segment before it is declared unloadable.</summary>
+    private const int SegmentLoadAttempts = 3;
+
+    private async Task<SegmentList> LoadExistingSegmentsAsync()
     {
-        var segFilePattern = Path.GetFileName(_indexFilePrefix) + ".seg-*.idx";
-        var segFiles = Directory.EnumerateFiles(_directory, segFilePattern)
-            .OrderByDescending(static f => f, StringComparer.Ordinal) // newest-first
-            .ToArray();
+        var segFiles = OrderNewestFirst(EnumerateSegmentFiles(), static f => f).ToArray();
 
         if (segFiles.Length == 0)
             return SegmentList.Empty;
@@ -247,61 +362,654 @@ internal sealed class IndexedPackFileHandler : IDisposable
         var entries = new List<SegmentEntry>(segFiles.Length);
         foreach (var path in segFiles)
         {
-            var bloomPath = Path.ChangeExtension(path, ".bloom");
-            try
-            {
-                var segment = new SortedIndexSegment(path);
-
-                PackIndexBloomFilter? bloom = null;
-                if (File.Exists(bloomPath))
-                    bloom = PackIndexBloomFilter.Deserialize(File.ReadAllBytes(bloomPath));
-
-                entries.Add(new SegmentEntry(path, segment, bloom));
-            }
-            catch
-            {
-                // Corrupt segment — skip; will be rebuilt on next RebuildIndexFile()
-            }
+            var loaded = await TryLoadSegmentAsync(path).ConfigureAwait(false);
+            if (loaded is not null)
+                entries.Add(loaded);
         }
 
         return new SegmentList(entries.ToArray());
     }
 
-    private ConcurrentDictionary<Hash32, IndexEntry> LoadLogDict()
+    /// <summary>
+    /// Orders segments newest-first, which is the order lookups must consult them in.
+    /// </summary>
+    /// <remarks>
+    /// A hash can be indexed more than once: a re-upload that repairs a damaged entry appends a
+    /// fresh copy and indexes it again (see <see cref="WriteIndexedDataAsync"/>), and only the
+    /// newest entry is right. The file name alone does not give that order — sorted as text,
+    /// <c>seg-1NN</c> comes before <c>seg-0NN</c> — so it is derived from how segments are made:
+    /// a log flush writes level 0, and compaction folds the <em>oldest</em> segments of a level
+    /// into the next one. Every level-0 segment is therefore newer than every level-1 segment,
+    /// and so on; within a level a higher sequence number is newer. A publish (rebuild, GC)
+    /// replaces all segments with one, which keeps that true.
+    /// </remarks>
+    private static IEnumerable<T> OrderNewestFirst<T>(IEnumerable<T> items, Func<T, string> pathOf)
+        => items
+            .OrderBy(item => SortedIndexSegment.GetLevel(Path.GetFileName(pathOf(item))))
+            .ThenByDescending(item => SegmentSequence(pathOf(item)))
+            .ThenByDescending(item => pathOf(item), StringComparer.Ordinal);
+
+    /// <summary>The sequence number of a segment within its level (<c>chunks000.seg-012</c> → 12).</summary>
+    private static int SegmentSequence(string path)
     {
-        var map = new ConcurrentDictionary<Hash32, IndexEntry>();
+        var name = Path.GetFileNameWithoutExtension(path);
+        var dotSeg = name.IndexOf(".seg-", StringComparison.Ordinal);
+        var start = dotSeg >= 0 ? dotSeg + 6 : name.StartsWith("seg-", StringComparison.Ordinal) ? 5 : -1;
+        return start > 0 && start < name.Length && int.TryParse(name.AsSpan(start), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var seq) ? seq : -1;
+    }
 
-        if (!File.Exists(_logFilePath))
-            return map;
+    private IEnumerable<string> EnumerateSegmentFiles()
+        => Directory.EnumerateFiles(_directory, Path.GetFileName(_indexFilePrefix) + ".seg-*.idx")
+            .Where(static f => f.EndsWith(".idx", StringComparison.OrdinalIgnoreCase));
 
-        var fi = new FileInfo(_logFilePath);
-        if (fi.Length == 0)
-            return map;
+    /// <summary>
+    /// Loads one segment, retrying transient I/O failures. A segment that still cannot be
+    /// loaded marks the bucket degraded — silently skipping it is what let a GC purge delete live
+    /// packs (audit F05/F06): every object it indexed would look unreferenced.
+    /// </summary>
+    private async Task<SegmentEntry?> TryLoadSegmentAsync(string path)
+    {
+        Exception? lastError = null;
+
+        for (var attempt = 1; attempt <= SegmentLoadAttempts; attempt++)
+        {
+            try
+            {
+                var segment = new SortedIndexSegment(path);
+                _unloadedSegments.TryRemove(path, out _);
+                return new SegmentEntry(path, segment, TryLoadBloom(path));
+            }
+            catch (FileNotFoundException)
+            {
+                // Deleted between enumeration and open (a concurrent publish in another
+                // process would be F16 territory); nothing to load.
+                return null;
+            }
+            catch (InvalidDataException ex)
+            {
+                // Corrupt content does not get better by retrying.
+                lastError = ex;
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Sharing violations from antivirus or backup agents are typically gone within
+                // milliseconds.
+                lastError = ex;
+                if (attempt < SegmentLoadAttempts)
+                    await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt)).ConfigureAwait(false);
+            }
+        }
+
+        // Reported once per segment, not on every retry a read miss triggers.
+        if (!_unloadedSegments.TryAdd(path, 0))
+            return null;
+
+        MarkDegraded($"index segment {Path.GetFileName(path)} could not be loaded ({lastError?.GetType().Name}: {lastError?.Message})", persist: false);
+        return null;
+    }
+
+    /// <summary>
+    /// The bloom filter is only an accelerator, so a damaged one must not take its segment down
+    /// with it: without a filter every lookup simply binary-searches the segment.
+    /// </summary>
+    private PackIndexBloomFilter? TryLoadBloom(string segmentPath)
+    {
+        var bloomPath = Path.ChangeExtension(segmentPath, ".bloom");
+        if (!File.Exists(bloomPath))
+            return null;
 
         try
         {
-            using var fs     = new FileStream(_logFilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
-            using var reader = new BinaryReader(fs, System.Text.Encoding.UTF8, leaveOpen: true);
-
-            while (fs.Position < fs.Length)
-            {
-                var hashBytes = reader.ReadBytes(32);
-                if (hashBytes.Length < 32)
-                    break; // truncated record
-
-                var fileNo = VarIntUtils.ReadVarInt<int>(reader);
-                var offset = VarIntUtils.ReadVarInt<long>(reader);
-                var length = VarIntUtils.ReadVarInt<int>(reader);
-
-                map[new Hash32(hashBytes)] = new IndexEntry(fileNo, offset, length);
-            }
+            return PackIndexBloomFilter.Deserialize(File.ReadAllBytes(bloomPath));
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
         {
-            // Corrupt log — return partial; fixed on next flush/rebuild
+            Logger.LogWarning(ex, "Bucket {Bucket}: bloom filter {Bloom} could not be loaded; its segment is searched without it", _bucketName, Path.GetFileName(bloomPath));
+            return null;
+        }
+    }
+
+    /// <summary>Lengths of every pack file in the bucket, retired ones included.</summary>
+    private Dictionary<int, long> SnapshotPackLengths()
+    {
+        var lengths = new Dictionary<int, long>();
+        foreach (var fileNo in EnumeratePackFileNumbers(includeRetired: true))
+        {
+            var info = new FileInfo(PackFilePath(fileNo));
+            if (info.Exists)
+                lengths[fileNo] = info.Length;
+        }
+
+        return lengths;
+    }
+
+    /// <summary>Upper bound on the encoded size of one log record: hash + three zig-zag varints.</summary>
+    private const int MaxLogRecordSize = 32 + 5 + 10 + 5;
+
+    private async Task<ConcurrentDictionary<Hash32, IndexEntry>> LoadLogDictAsync(IReadOnlyDictionary<int, long> packLengths)
+    {
+        var map = new ConcurrentDictionary<Hash32, IndexEntry>();
+
+        var bytes = await ReadLogBytesAsync().ConfigureAwait(false);
+        if (bytes.Length == 0)
+            return map;
+
+        var parse = IndexLogParser.Parse(bytes, packLengths, HeaderSizeOfPackEntry);
+        foreach (var (hash, entry) in parse.Records)
+            map[hash] = entry;
+
+        if (parse.ValidLength == bytes.Length)
+            return map;
+
+        // Everything from the first invalid record on is excluded from the index. Records after a
+        // torn one cannot be trusted: without a record checksum a misaligned parse produces
+        // plausible-looking garbage (the audit saw an entry pointing at "-773720.pack").
+        var dropped = bytes.Length - parse.ValidLength;
+        var appendPack = packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))).DefaultIfEmpty(int.MinValue).Max();
+        var benign = IndexLogParser.IsBenignTail(bytes.AsSpan((int)parse.ValidLength), appendPack, packLengths.GetValueOrDefault(appendPack), HeaderSizeOfPackEntry);
+
+        if (parse.Rejected is { } rejected && !map.ContainsKey(rejected.Hash))
+        {
+            var (hash, entry) = rejected;
+            var beyondEnd = !packLengths.TryGetValue(entry.FileNo, out var len) || entry.Offset + entry.Length > len;
+            _droppedAtLoad[hash] = ($"{Path.GetFileName(PackFilePath(entry.FileNo))}@{entry.Offset}+{entry.Length}", parse.Problem ?? "invalid record", beyondEnd);
+        }
+
+        _pending.RewriteLog = true;
+        _pending.Descriptions.Add(
+            $"index log {Path.GetFileName(_logFilePath)}: discarded {dropped} byte(s) after offset {parse.ValidLength} ({parse.Problem})");
+
+        if (benign)
+        {
+            Logger.Log(_monitor.DetectionLevel(_bucketName, "torn-log"), 
+                "Bucket {Bucket}: index log {Log} has a torn tail — {Problem}. {Dropped} byte(s) after offset {Offset} are excluded and will be truncated before the next append",
+                _bucketName, Path.GetFileName(_logFilePath), parse.Problem, dropped, parse.ValidLength);
+        }
+        else
+        {
+            // More than a torn final record was lost, and it may have indexed sealed packs that
+            // nothing else references any more. Until a rebuild re-derives the index from the
+            // packs, nothing may be deleted on the strength of this index — and that has to
+            // survive the repair, which erases the evidence.
+            var reason = $"index log {Path.GetFileName(_logFilePath)} was damaged before its tail: {parse.Problem}; {dropped} byte(s) after offset {parse.ValidLength} could not be parsed";
+            MarkDegraded(reason, persist: true);
         }
 
         return map;
+    }
+
+    private async Task<byte[]> ReadLogBytesAsync()
+    {
+        const int attempts = 3;
+
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                if (!File.Exists(_logFilePath))
+                    return [];
+
+                await using var fs = new FileStream(_logFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 64 * 1024, FileOptions.SequentialScan);
+                var buffer = new byte[fs.Length];
+                await fs.ReadExactlyAsync(buffer).ConfigureAwait(false);
+                return buffer;
+            }
+            catch (FileNotFoundException)
+            {
+                return [];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < attempts)
+            {
+                // An unreadable log is not an empty log. Retrying covers sharing violations; if
+                // it keeps failing the load fails loudly rather than hiding every logged object.
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt)).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private const int HeaderSizeOfPackEntry = PackFileEntry.EntryHeaderSize;
+
+    /// <summary>
+    /// Validates the tail of the pack the next append will go to, starting at the end of the
+    /// last indexed entry: log records whose bytes are not a valid entry are dropped, valid
+    /// entries that were written but never indexed (crash between the pack append and the log
+    /// append) are re-indexed, and a trailing range that holds no valid entry is scheduled for
+    /// truncation. Changes only the in-memory index; see <see cref="ApplyPendingRepairsUnderLockAsync"/>.
+    /// </summary>
+    private async Task ValidateAppendPackTailAsync(IReadOnlyDictionary<int, long> packLengths, CancellationToken ct)
+    {
+        _pending.TailValidationOutstanding = false;
+
+        var appendPack = packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))).DefaultIfEmpty(int.MinValue).Max();
+        if (appendPack == int.MinValue)
+            return;
+
+        var packPath = PackFilePath(appendPack);
+
+        using var handle = File.OpenHandle(packPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+        var packLength = RandomAccess.GetLength(handle);
+
+        // 1. The scan must start at a verified entry boundary. The newest log records in this
+        //    pack are the last things appended; walk them newest-first and drop any whose bytes
+        //    are not the valid entry the record describes (the pack lost them, or never had them).
+        long start = -1;
+        foreach (var (hash, entry) in _logDict.Where(kv => kv.Value.FileNo == appendPack).OrderByDescending(static kv => kv.Value.Offset).ToArray())
+        {
+            var probe = entry.Offset >= 0 && entry.Offset + entry.Length <= packLength
+                ? await PackFileEntry.ProbeAtAsync(handle, entry.Offset, packLength, decompress: false, ct).ConfigureAwait(false)
+                : PackEntryProbe.Invalid("record points beyond the end of the pack");
+
+            if (probe.IsValid && probe.Length == entry.Length)
+            {
+                start = entry.Offset + entry.Length;
+                break;
+            }
+
+            _logDict.TryRemove(hash, out _);
+            _droppedAtLoad[hash] = ($"{Path.GetFileName(packPath)}@{entry.Offset}+{entry.Length}", probe.Problem ?? "length mismatch", entry.Offset + entry.Length > packLength);
+            _pending.RewriteLog = true;
+            _pending.Descriptions.Add($"dropped index-log record for {hash.ToHexString()} at {Path.GetFileName(packPath)}@{entry.Offset}+{entry.Length}: {probe.Problem ?? "length mismatch"}");
+            Logger.LogError(
+                "Bucket {Bucket}: index-log record for {Hash} points at {Pack}@{Offset} (+{Length}) but the bytes there are not that entry ({Problem}); the record is dropped and the object must be re-uploaded",
+                _bucketName, hash.ToHexString(), Path.GetFileName(packPath), entry.Offset, entry.Length, probe.Problem ?? "length mismatch");
+        }
+
+        if (start < 0)
+        {
+            if (!_unloadedSegments.IsEmpty)
+            {
+                // The end of the indexed region may live in the segment that failed to load;
+                // scanning from an earlier point would only cost time, but guessing is not
+                // worth it on a bucket that already needs a rebuild.
+                Logger.LogWarning("Bucket {Bucket}: append-pack tail not validated because an index segment is unavailable", _bucketName);
+                return;
+            }
+
+            var segmentEnd = MaxIndexedEndInSegments(appendPack);
+            if (segmentEnd is { } last)
+            {
+                var probe = last.Offset + last.Length <= packLength
+                    ? await PackFileEntry.ProbeAtAsync(handle, last.Offset, packLength, decompress: false, ct).ConfigureAwait(false)
+                    : PackEntryProbe.Invalid("segment entry points beyond the end of the pack");
+
+                if (!probe.IsValid || probe.Length != last.Length)
+                {
+                    // A segment entry cannot be dropped in place. Leave the pack alone; reads of
+                    // that object fail loudly and the verify job and a rebuild will report it.
+                    Logger.LogError(
+                        "Bucket {Bucket}: the last indexed entry of {Pack} (@{Offset}+{Length}) is not valid ({Problem}); tail not repaired — run a verify and rebuild",
+                        _bucketName, Path.GetFileName(packPath), last.Offset, last.Length, probe.Problem ?? "length mismatch");
+                    return;
+                }
+
+                start = last.Offset + last.Length;
+            }
+            else
+            {
+                start = 0;
+            }
+        }
+
+        if (start >= packLength)
+            return;
+
+        // 2. Walk everything after the last indexed entry.
+        PackScanItem? trailing = null;
+        var recovered = 0;
+
+        await foreach (var item in PackFileEntry.ScanAsync(handle, start, packLength, decompress: true, ct).ConfigureAwait(false))
+        {
+            trailing = item;
+
+            if (!item.IsValid)
+            {
+                Logger.Log(_monitor.DetectionLevel(_bucketName, "unreadable-tail"), 
+                    "Bucket {Bucket}: {Pack} has {Length} unreadable byte(s) at offset {Offset} after the last indexed entry ({Problem})",
+                    _bucketName, Path.GetFileName(packPath), item.Length, item.Offset, item.Problem);
+                continue;
+            }
+
+            Hash32 hash;
+            try
+            {
+                hash = _computeHash(item.Data);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or FormatException or EndOfStreamException or ArgumentException)
+            {
+                // Valid pack bytes this category cannot key (a pre-LSM file definition). Never
+                // truncated — they are valid — just not indexable here.
+                Logger.LogWarning("Bucket {Bucket}: unindexed entry {Pack}@{Offset} cannot be keyed ({Error}); left in place", _bucketName, Path.GetFileName(packPath), item.Offset, ex.Message);
+                continue;
+            }
+
+            if (TryFindInIndex(hash, out _))
+                continue;
+
+            _logDict[hash] = new IndexEntry(appendPack, item.Offset, (int)item.Length);
+            recovered++;
+        }
+
+        if (recovered > 0)
+        {
+            _pending.RewriteLog = true;
+            _pending.Descriptions.Add($"re-indexed {recovered} valid entr{(recovered == 1 ? "y" : "ies")} found after the last indexed entry of {Path.GetFileName(packPath)}");
+            Logger.Log(_monitor.DetectionLevel(_bucketName, "reindexed"), "Bucket {Bucket}: re-indexed {Count} valid entries of {Pack} that had been written but never logged", _bucketName, recovered, Path.GetFileName(packPath));
+        }
+
+        // 3. Only a trailing range holding no valid entry is torn tail. Damage followed by valid
+        //    entries is mid-pack damage: those entries must stay where they are.
+        if (trailing is { IsValid: false } torn)
+        {
+            _pending.PackFileNo = appendPack;
+            _pending.PackExpectedLength = packLength;
+            _pending.PackTruncateTo = torn.Offset;
+            _pending.Descriptions.Add($"{Path.GetFileName(packPath)}: torn tail of {torn.Length} byte(s) at offset {torn.Offset} ({torn.Problem}) to be truncated");
+            Logger.Log(_monitor.DetectionLevel(_bucketName, "torn-pack"), 
+                "Bucket {Bucket}: {Pack} has a torn tail of {Length} byte(s) at offset {Offset} ({Problem}); it will be truncated before the next append",
+                _bucketName, Path.GetFileName(packPath), torn.Length, torn.Offset, torn.Problem);
+        }
+    }
+
+    /// <summary>The indexed entry of <paramref name="fileNo"/> with the highest offset among the loaded segments.</summary>
+    private IndexEntry? MaxIndexedEndInSegments(int fileNo)
+    {
+        IndexEntry? best = null;
+        foreach (var seg in _segments.Entries)
+        {
+            foreach (var (_, entry) in seg.Segment.ReadAllEntries())
+            {
+                if (entry.FileNo == fileNo && (best is null || entry.Offset > best.Value.Offset))
+                    best = entry;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    /// Makes the repairs detected at load durable. Must run under <see cref="_writeLock"/>
+    /// before anything is appended to the log or the append pack.
+    /// </summary>
+    private async Task ApplyPendingRepairsUnderLockAsync()
+    {
+        if (!_pending.HasWork)
+            return;
+
+        if (_pending.TailValidationOutstanding)
+        {
+            // Throws if the pack is still unreadable, failing the write rather than appending
+            // after a tail nobody has looked at.
+            await ValidateAppendPackTailAsync(SnapshotPackLengths(), CancellationToken.None).ConfigureAwait(false);
+            _logEntryCount = _logDict.Count;
+        }
+
+        // 1. Information is about to be discarded: record that the index is incomplete first,
+        //    so a crash part-way through cannot leave a quietly "healthy" bucket behind.
+        if (_pending.PersistDegradedReason is { } reason)
+        {
+            await WriteDegradedMarkerAsync(reason).ConfigureAwait(false);
+            _pending.PersistDegradedReason = null;
+        }
+
+        // 2. Rewrite the log from the validated in-memory view, so it can never reference bytes
+        //    beyond the valid pack end that the next append will reuse.
+        if (_pending.RewriteLog)
+        {
+            CloseLogAppendStream();
+            await RewriteLogFromMemoryAsync().ConfigureAwait(false);
+            _pending.RewriteLog = false;
+        }
+
+        // 3. Only now cut the torn pack tail.
+        if (_pending.PackFileNo >= 0)
+        {
+            TruncatePackTail(_pending.PackFileNo, _pending.PackExpectedLength, _pending.PackTruncateTo);
+            _pending.PackFileNo = -1;
+        }
+
+        foreach (var description in _pending.Descriptions)
+            _monitor.ReportRepair(_bucketName, description);
+
+        _pending.Descriptions.Clear();
+    }
+
+    private async Task RewriteLogFromMemoryAsync()
+    {
+        using var buffer = new MemoryStream(_logDict.Count * 45);
+        await using (var writer = new BinaryWriter(buffer, System.Text.Encoding.UTF8, leaveOpen: true))
+        {
+            foreach (var (hash, entry) in _logDict.OrderBy(static kv => kv.Value.FileNo).ThenBy(static kv => kv.Value.Offset))
+                WriteLogRecord(writer, hash, entry.FileNo, entry.Offset, entry.Length);
+        }
+
+        var before = File.Exists(_logFilePath) ? new FileInfo(_logFilePath).Length : 0;
+        // Durable before the pack tail is cut (step 3 of the repair): a rewritten log that a power
+        // loss could still undo would again reference bytes the truncation removed.
+        var bytes = buffer.ToArray();
+        await RetryIoAsync(() => DurableFile.WriteAsync(_logFilePath, bytes)).ConfigureAwait(false);
+
+        Logger.LogWarning("Bucket {Bucket}: rewrote index log {Log} ({Before} -> {After} bytes, {Records} records)",
+            _bucketName, Path.GetFileName(_logFilePath), before, buffer.Length, _logDict.Count);
+    }
+
+    private void TruncatePackTail(int fileNo, long expectedLength, long truncateTo)
+    {
+        if (_currentFileNumber == fileNo && _currentStream is not null)
+        {
+            _currentStream.Dispose();
+            _currentStream = null;
+        }
+
+        var path = PackFilePath(fileNo);
+        using var fs = OpenWithRetry(path);
+
+        if (fs.Length != expectedLength)
+        {
+            // Someone else changed the file since it was validated; the observation is stale and
+            // acting on it could cut real data.
+            Logger.LogError(
+                "Bucket {Bucket}: not truncating {Pack}: its length changed from {Expected} to {Actual} bytes since it was validated",
+                _bucketName, Path.GetFileName(path), expectedLength, fs.Length);
+            return;
+        }
+
+        fs.SetLength(truncateTo);
+        fs.Flush(flushToDisk: true);
+
+        Logger.LogWarning("Bucket {Bucket}: truncated torn tail of {Pack} from {Before} to {After} bytes ({Removed} bytes removed)",
+            _bucketName, Path.GetFileName(path), expectedLength, truncateTo, expectedLength - truncateTo);
+    }
+
+    /// <summary>Opens a pack for truncation, riding out the brief sharing violations antivirus scanners cause.</summary>
+    private static FileStream OpenWithRetry(string path)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.Read | FileShare.Delete);
+            }
+            catch (IOException) when (attempt < 10)
+            {
+                Thread.Sleep(50 * attempt);
+            }
+        }
+    }
+
+    private static async Task RetryIoAsync(Func<Task> action)
+    {
+        const int attempts = 5;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await action().ConfigureAwait(false);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < attempts)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50 * attempt)).ConfigureAwait(false);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Degraded state
+
+    private string DegradedMarkerPath => _indexFilePrefix + DegradedMarkerSuffix;
+
+    /// <summary>Filename suffix of the marker that persists a bucket's degraded state across restarts.</summary>
+    internal const string DegradedMarkerSuffix = ".degraded";
+
+    /// <summary>
+    /// Whether this bucket's index is known to be incomplete. Destructive operations that rely
+    /// on "unreferenced means garbage" are refused while it is.
+    /// </summary>
+    public bool IsDegraded
+    {
+        get
+        {
+            lock (_degradedReasons)
+            {
+                if (_degradedReasons.Count > 0)
+                    return true;
+            }
+
+            return _monitor.IsDegraded(_bucketName);
+        }
+    }
+
+    /// <summary>Why this bucket is degraded; empty when it is not.</summary>
+    public IReadOnlyList<string> DegradedReasons
+    {
+        get
+        {
+            lock (_degradedReasons)
+                return _degradedReasons.ToArray();
+        }
+    }
+
+    private void MarkDegraded(string reason, bool persist)
+    {
+        lock (_degradedReasons)
+        {
+            if (!_degradedReasons.Contains(reason))
+                _degradedReasons.Add(reason);
+        }
+
+        if (persist)
+            _pending.PersistDegradedReason = reason;
+
+        _monitor.ReportDegraded(_bucketName, reason);
+    }
+
+    private string? TryReadDegradedMarker()
+    {
+        try
+        {
+            return File.Exists(DegradedMarkerPath) ? File.ReadAllText(DegradedMarkerPath) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Cannot tell — assume the worst.
+            return $"marker unreadable: {ex.Message}";
+        }
+    }
+
+    private async Task WriteDegradedMarkerAsync(string reason)
+    {
+        var text = $"{DateTimeOffset.UtcNow:O} {reason}{Environment.NewLine}";
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text);
+        await RetryIoAsync(() => DurableFile.WriteAsync(DegradedMarkerPath, bytes)).ConfigureAwait(false);
+    }
+
+    private void ClearDegradedAfterRebuild()
+    {
+        lock (_degradedReasons)
+            _degradedReasons.Clear();
+
+        _unloadedSegments.Clear();
+        _pending.PersistDegradedReason = null;
+        TryDeleteFile(DegradedMarkerPath);
+        _monitor.ClearDegraded(_bucketName);
+    }
+
+    /// <summary>Minimum interval between two segment re-checks triggered by read misses.</summary>
+    private static readonly TimeSpan SegmentRecheckInterval = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Called on a read miss: picks up segment files that exist on disk but are not loaded —
+    /// one that failed to load (a transient antivirus or backup-agent lock), or one that was not
+    /// visible when the bucket was opened. Without this, such a segment's objects stayed
+    /// unreadable for as long as the handler lived (audit E12), even after the file was fine.
+    /// </summary>
+    /// <returns><see langword="true"/> when at least one segment was added.</returns>
+    /// <remarks>
+    /// Late segments are appended <em>behind</em> every loaded one, so they can only answer
+    /// lookups nothing else answers — a stale leftover can never shadow a current entry. The
+    /// bucket stays degraded: its index was incomplete for a while, and only a rebuild proves
+    /// it is whole again. Rate-limited because a miss is also what an unknown hash looks like.
+    /// </remarks>
+    private async Task<bool> RecheckSegmentFilesAsync()
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastSegmentRecheckTicks);
+        if (now - last < SegmentRecheckInterval.Ticks || Interlocked.CompareExchange(ref _lastSegmentRecheckTicks, now, last) != last)
+            return false;
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var loaded = _segments.Entries.Select(static e => e.SegmentPath).ToHashSet(StringComparer.Ordinal);
+            var added = new List<SegmentEntry>();
+
+            foreach (var path in EnumerateSegmentFiles().Where(p => !loaded.Contains(p)).OrderByDescending(static p => p, StringComparer.Ordinal))
+            {
+                var failedBefore = _unloadedSegments.ContainsKey(path);
+                var entry = await TryLoadSegmentAsync(path).ConfigureAwait(false);
+                if (entry is null)
+                    continue;
+
+                added.Add(entry);
+                Logger.LogWarning("Bucket {Bucket}: index segment {Segment} loaded late after a read miss ({Count} entries)", _bucketName, Path.GetFileName(path), entry.Segment.EntryCount);
+
+                if (!failedBefore)
+                    MarkDegraded($"index segment {Path.GetFileName(path)} was not visible when the bucket was opened", persist: false);
+            }
+
+            if (added.Count == 0)
+                return false;
+
+            _segments = new SegmentList([.. _segments.Entries, .. added]);
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Turns a lookup miss into an <see cref="IncompleteIndexException"/> while a segment file of
+    /// this bucket exists but is not loaded: the object may be in it, so the miss must not read as
+    /// "not stored" to anything that acts on a loss.
+    /// </summary>
+    private void ThrowIfIndexIncomplete(Hash32 hash)
+    {
+        if (_unloadedSegments.IsEmpty)
+            return;
+
+        throw new IncompleteIndexException(
+            $"No data with index {hash.ToHexString()} in the loaded part of bucket {_bucketName}'s index; " +
+            $"{_unloadedSegments.Count} index segment(s) of the bucket could not be loaded ({string.Join(", ", _unloadedSegments.Keys.Select(Path.GetFileName))}). " +
+            "The object may be stored; retry, or run an index rebuild if this persists.");
+    }
+
+    private string RefusalReason()
+    {
+        var reasons = DegradedReasons;
+        return reasons.Count > 0 ? string.Join("; ", reasons) : "bucket flagged degraded earlier in this process";
     }
 
     // -----------------------------------------------------------------------
@@ -326,15 +1034,15 @@ internal sealed class IndexedPackFileHandler : IDisposable
         _logWriter = new BinaryWriter(_logAppendStream, System.Text.Encoding.UTF8, leaveOpen: true);
     }
 
+    private static void WriteLogRecord(BinaryWriter writer, Hash32 hash, int fileNo, long offset, int length)
+        => IndexLogParser.WriteRecord(writer, hash, fileNo, offset, length);
+
     private void AppendLogEntry(Hash32 hash, int fileNo, long offset, int length)
     {
         EnsureLogAppendStreamOpen();
 
-        _logWriter!.Write(hash.GetBytes());
-        VarIntUtils.WriteVarInt(_logWriter, fileNo);
-        VarIntUtils.WriteVarInt(_logWriter, offset);
-        VarIntUtils.WriteVarInt(_logWriter, length);
-        _logWriter.Flush();
+        WriteLogRecord(_logWriter!, hash, fileNo, offset, length);
+        _logWriter!.Flush();
         _logAppendStream!.Flush(flushToDisk: true);
     }
 
@@ -393,7 +1101,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
         foreach (var (hash, _) in sorted)
             bloom.Add(hash);
 
-        await FileAtomicHelper.WriteAtomicAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+        // Both durable (directory entry included) before the log is emptied below: otherwise a
+        // power loss could keep the truncation and drop the segment that replaced the log.
+        await DurableFile.WriteAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
         await SortedIndexSegment.WriteAsync(segPath, sorted, ct).ConfigureAwait(false);
 
         var newSegment = new SortedIndexSegment(segPath);
@@ -401,9 +1111,10 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         // Truncate log and reset in-memory state
         CloseLogAppendStream();
-        await File.WriteAllBytesAsync(_logFilePath, Array.Empty<byte>(), ct).ConfigureAwait(false);
+        DurableFile.Truncate(_logFilePath, createIfMissing: true);
         _logDict       = new ConcurrentDictionary<Hash32, IndexEntry>();
         _logEntryCount = 0;
+        _pending.RewriteLog = false; // the log now matches memory: both are empty
     }
 
     private string NextSegmentPath(int level)
@@ -411,6 +1122,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
         var namePrefix = Path.GetFileName(_indexFilePrefix);
         var segPattern = $"{namePrefix}.seg-{level}??.idx";
         var highest = Directory.EnumerateFiles(_directory, segPattern)
+            .Where(static f => f.EndsWith(".idx", StringComparison.OrdinalIgnoreCase)) // never a temp or sidecar
             .Select(f => Path.GetFileNameWithoutExtension(f))
             .Select(name =>
             {
@@ -436,6 +1148,10 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
     private async Task CompactLevelAsync(int level, CancellationToken ct)
     {
+        // Deliberately NOT refused on a degraded bucket: a merge only deletes segments it loaded
+        // and fully copied into its output, and never touches a segment that failed to load
+        // (that one is not in _segments, and NextSegmentPath steps over its file name). Refusing
+        // would instead let level-0 segments pile up past the two-digit sequence in their names.
         var allSegs = _segments.Entries;
 
         // Collect segments at this level (oldest = tail, since list is newest-first)
@@ -460,18 +1176,20 @@ internal sealed class IndexedPackFileHandler : IDisposable
         foreach (var (hash, _) in merged)
             bloom.Add(hash);
 
-        await FileAtomicHelper.WriteAtomicAsync(outBloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+        // Durable before the merged inputs are deleted below.
+        await DurableFile.WriteAsync(outBloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
         await SortedIndexSegment.WriteAsync(outSegPath, merged, ct).ConfigureAwait(false);
 
         var newSeg = new SortedIndexSegment(outSegPath);
 
-        // Rebuild segment list: remove merged, prepend new
+        // Rebuild segment list: remove merged, add the output where it belongs. Not simply in
+        // front: the remaining level-N segments are newer than everything just merged, and a
+        // hash indexed again by a repair must keep resolving to its newest entry.
         var remaining = allSegs
             .Where(e => !toMerge.Contains(e))
-            .Prepend(new SegmentEntry(outSegPath, newSeg, bloom))
-            .ToArray();
+            .Append(new SegmentEntry(outSegPath, newSeg, bloom));
 
-        _segments = new SegmentList(remaining);
+        _segments = new SegmentList(OrderNewestFirst(remaining, static e => e.SegmentPath).ToArray());
 
         // Close + delete old segment files
         foreach (var seg in toMerge)
@@ -484,7 +1202,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
     private static List<(Hash32 Hash, IndexEntry Entry)> MergeSegments(SortedIndexSegment[] segments)
     {
-        // Read all entries from all segments, sort, de-duplicate
+        // Read all entries from all segments, sort, de-duplicate. The sort is stable and the
+        // segments arrive newest-first, so the entry kept for a hash indexed twice (a repaired
+        // one) is the newest — the same one a lookup resolves.
         var all = segments
             .SelectMany(static seg => seg.ReadAllEntries())
             .OrderBy(static e => e.Hash)
@@ -521,46 +1241,207 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// duplicate reported nothing, the caller would have no size to write and the catalogue
     /// would stay permanently out of step with the store.
     /// </para>
+    /// <para>
+    /// A duplicate is only accepted once the existing entry has been read back and found intact
+    /// (see <see cref="ExistingEntryProblemAsync"/>). When it is not — the pack is gone or
+    /// truncated, the entry is corrupt, or the index points at another object's bytes — the
+    /// upload is stored as a fresh entry and the index is repointed to it, and <c>WasNew</c> is
+    /// <see langword="true"/>. Without this, re-uploading the content of a damaged object was
+    /// deduplicated against the dead entry and repaired nothing (audit F14, experiment E11). An
+    /// intact entry is never replaced.
+    /// </para>
+    /// <para>
+    /// The read-back costs one entry read, decompression and hash per duplicate. Callers in the
+    /// server only write what the catalogue reports missing, so a duplicate here is the rare case
+    /// (a catalogue row lost in a crash or dropped by GC quarantine, two sessions racing on the
+    /// same object, or a repair) — not every deduplicated chunk of every release.
+    /// </para>
     /// </returns>
+    /// <exception cref="IOException">
+    /// The existing entry could not be read to decide whether it is intact. That is not evidence
+    /// of damage, so nothing is repointed and the write fails instead of quietly keeping an entry
+    /// nobody has looked at.
+    /// </exception>
     public async Task<(bool WasNew, int Length)> WriteIndexedDataAsync(Hash32 hash, ReadOnlyMemory<byte> data)
     {
         ThrowIfDisposed();
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
 
-        // Fast-path: lock-free duplicate check
-        if (TryFindInIndex(hash, out var existing))
+        // Fast path: lock-free duplicate check, trusted only once the stored copy checks out.
+        if (TryFindInIndex(hash, out var existing) && await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null)
             return (false, existing.Length);
 
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            // Double-check under write lock
-            if (TryFindInIndex(hash, out existing))
-                return (false, existing.Length);
-
-            var dataStream = await GetWritableDataFileAsync().ConfigureAwait(false);
-            var fileNo     = _currentFileNumber;
-
-            var (offset, length) = await PackFileEntry.WriteAsync(dataStream, data).ConfigureAwait(false);
-            dataStream.Flush(flushToDisk: true);
-            _currentStreamLength += length;
-
-            var entry = new IndexEntry(fileNo, offset, length);
-            _logDict.TryAdd(hash, entry);
-            AppendLogEntry(hash, fileNo, offset, length);
-            _logEntryCount++;
-
-            if (_logEntryCount >= LogFlushThreshold)
+            // Double-check under the write lock: another writer may have stored or repaired it.
+            string? problem = null;
+            var supersedes = TryFindInIndex(hash, out existing);
+            if (supersedes)
             {
-                await FlushLogToSegmentAsync().ConfigureAwait(false);
-                await RunCompactionIfNeededAsync().ConfigureAwait(false);
+                problem = await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false);
+                if (problem is null)
+                    return (false, existing.Length);
             }
 
+            var length = await AppendAndIndexUnderLockAsync(hash, data, supersedes ? existing : null, problem).ConfigureAwait(false);
             return (true, length);
         }
         finally
         {
             _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Stores <paramref name="data"/> as a fresh entry for <paramref name="hash"/> even though the
+    /// index may resolve the hash to an entry that is intact as bytes, and repoints the index to
+    /// the new one.
+    /// </summary>
+    /// <remarks>
+    /// For the one case the store cannot judge on its own: an object whose bytes are a valid entry
+    /// with the right key but whose <em>meaning</em> is wrong — a file definition whose chunk list
+    /// does not reassemble to the file it names. Only a caller that has proven both that the stored
+    /// object is wrong and that <paramref name="data"/> is right may call this; everything else goes
+    /// through <see cref="WriteIndexedDataAsync"/>, which never replaces an intact entry. Identical
+    /// bytes are not stored twice.
+    /// </remarks>
+    /// <returns><see langword="false"/> when the stored entry already holds exactly <paramref name="data"/>.</returns>
+    public async Task<bool> ReplaceIndexedDataAsync(Hash32 hash, ReadOnlyMemory<byte> data, string reason)
+    {
+        ThrowIfDisposed();
+        await EnsureIndexLoadedAsync().ConfigureAwait(false);
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            IndexEntry? superseded = null;
+            if (TryFindInIndex(hash, out var existing))
+            {
+                superseded = existing;
+                if (await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null &&
+                    (await ReadEntryAsync(existing).ConfigureAwait(false)).AsSpan().SequenceEqual(data.Span))
+                {
+                    return false;
+                }
+            }
+
+            await AppendAndIndexUnderLockAsync(hash, data, superseded, reason).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task<byte[]?> ReadEntryAsync(IndexEntry entry)
+    {
+        await using var fs = new FileStream(PackFilePath(entry.FileNo), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
+        return await PackFileEntry.ReadAtAsync(fs.SafeFileHandle, entry.Offset).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Appends <paramref name="data"/> to the append pack and indexes it under
+    /// <paramref name="hash"/>, superseding <paramref name="superseded"/> when given. Must run
+    /// under <see cref="_writeLock"/>.
+    /// </summary>
+    /// <returns>The physical length of the new entry.</returns>
+    private async Task<int> AppendAndIndexUnderLockAsync(Hash32 hash, ReadOnlyMemory<byte> data, IndexEntry? superseded, string? problem)
+    {
+        // Crash damage found at load must be cleaned up before anything is appended after it.
+        await ApplyPendingRepairsUnderLockAsync().ConfigureAwait(false);
+
+        var dataStream = await GetWritableDataFileAsync().ConfigureAwait(false);
+        var fileNo     = _currentFileNumber;
+
+        var (offset, length) = await PackFileEntry.WriteAsync(dataStream, data).ConfigureAwait(false);
+        dataStream.Flush(flushToDisk: true);
+        _currentStreamLength += length;
+
+        var entry = new IndexEntry(fileNo, offset, length);
+
+        // Newest wins everywhere a hash can be indexed twice: the log (memory and replay), the
+        // log over the segments, and newer segments over older ones (OrderNewestFirst).
+        var supersededInLog = _logDict.ContainsKey(hash);
+        _logDict[hash] = entry;
+
+        if (supersededInLog)
+        {
+            // The log on disk still holds the old record. If that record points at a pack that
+            // is gone or shorter than it says, replaying the log on the next open stops there
+            // and would drop this record and everything after it; rewrite the log without it.
+            CloseLogAppendStream();
+            await RewriteLogFromMemoryAsync().ConfigureAwait(false);
+            _logEntryCount = _logDict.Count;
+        }
+        else
+        {
+            AppendLogEntry(hash, fileNo, offset, length);
+            _logEntryCount++;
+        }
+
+        if (superseded is { } old)
+        {
+            var description = $"re-indexed {hash.ToHexString()} to a fresh copy at {Path.GetFileName(PackFilePath(fileNo))}@{offset}+{length}; " +
+                              $"the previous entry {Path.GetFileName(PackFilePath(old.FileNo))}@{old.Offset}+{old.Length} was unusable ({problem})";
+            Logger.LogWarning("Bucket {Bucket}: repaired by upload — {Repair}", _bucketName, description);
+            _monitor.ReportRepair(_bucketName, description);
+            _droppedAtLoad.TryRemove(hash, out _);
+        }
+
+        if (_logEntryCount >= LogFlushThreshold)
+        {
+            await FlushLogToSegmentAsync().ConfigureAwait(false);
+            await RunCompactionIfNeededAsync().ConfigureAwait(false);
+        }
+
+        return length;
+    }
+
+    /// <summary>
+    /// Why the indexed entry for <paramref name="hash"/> cannot serve it, or <see langword="null"/>
+    /// when it is intact: its pack exists, the entry lies inside it, is a valid checksummed entry
+    /// of the indexed length, and its content re-derives to <paramref name="hash"/>.
+    /// </summary>
+    /// <exception cref="IOException">The pack exists but could not be read (not evidence of damage).</exception>
+    private async Task<string?> ExistingEntryProblemAsync(Hash32 hash, IndexEntry entry)
+    {
+        SafeFileHandle handle;
+        try
+        {
+            handle = File.OpenHandle(PackFilePath(entry.FileNo), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.RandomAccess);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return "its pack file does not exist";
+        }
+
+        using (handle)
+        {
+            var packLength = RandomAccess.GetLength(handle);
+            if (entry.Offset < 0 || entry.Offset + entry.Length > packLength)
+                return $"it lies beyond the end of its pack ({packLength} bytes)";
+
+            var probe = await PackFileEntry.ProbeAtAsync(handle, entry.Offset, packLength, decompress: true).ConfigureAwait(false);
+            if (!probe.IsValid)
+                return probe.Problem;
+
+            if (probe.Length != entry.Length)
+                return $"the entry there is {probe.Length} bytes, the index says {entry.Length}";
+
+            Hash32 key;
+            try
+            {
+                key = _computeHash(probe.Data);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or FormatException or EndOfStreamException or ArgumentException)
+            {
+                return $"its payload cannot be read as this kind of object ({ex.Message})";
+            }
+
+            return key == hash ? null : $"its content is another object's ({key.ToHexString()})";
         }
     }
 
@@ -572,8 +1453,12 @@ internal sealed class IndexedPackFileHandler : IDisposable
         ThrowIfDisposed();
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
 
-        if (!TryFindInIndex(hash, out var entry))
+        if (!TryFindInIndex(hash, out var entry) &&
+            (!await RecheckSegmentFilesAsync().ConfigureAwait(false) || !TryFindInIndex(hash, out entry)))
+        {
+            ThrowIfIndexIncomplete(hash);
             throw new KeyNotFoundException($"No data with index {hash.ToHexString()}.");
+        }
 
         var path = $"{_dataFilePrefix}-{entry.FileNo}.pack";
 
@@ -601,60 +1486,33 @@ internal sealed class IndexedPackFileHandler : IDisposable
     public Exception? LastRebuildError { get; private set; }
 
     /// <summary>
+    /// Damaged pack ranges the most recent <see cref="RebuildIndexFile"/> skipped, one line each
+    /// (<c>pack@offset+length: reason</c>). Their bytes are not valid entries and were not
+    /// indexed; every valid entry around them was.
+    /// </summary>
+    public IReadOnlyList<string> LastRebuildSkipped { get; private set; } = [];
+
+    /// <summary>
     /// Scans all pack files for this prefix, rebuilds the index from scratch,
     /// and writes a single sorted segment (choosing the level based on entry count).
+    ///
+    /// <para>
+    /// Damaged entries are skipped and reported in <see cref="LastRebuildSkipped"/> instead of
+    /// failing the bucket: one rotted or torn entry used to make every intact object in the
+    /// bucket un-re-indexable (audit F04/F14, E3/E11/E13). The rebuild still fails — leaving
+    /// the current index untouched — when a pack cannot be <em>read</em> (an I/O error is not
+    /// evidence of damage, and indexing around it would drop a whole pack), or when valid
+    /// entries cannot be keyed (a pre-LSM file-definition bucket; see StoreMigration).
+    /// </para>
     /// </summary>
     public async Task<bool> RebuildIndexFile()
     {
-        LastRebuildError = null;
-
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
         await _writeLock.WaitAsync().ConfigureAwait(false);
 
         try
         {
-            // Retired packs hold only entries that compaction already copied forward;
-            // re-indexing them would resurrect the garbage the copy-forward dropped.
-            var dataFiles = EnumeratePackFileNumbers(includeRetired: false)
-                .Order()
-                .Select(PackFilePath)
-                .ToArray();
-
-            var rebuilt = new ConcurrentDictionary<Hash32, IndexEntry>();
-
-            foreach (var dataFile in dataFiles)
-            {
-                await using var fs = new FileStream(
-                    dataFile,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    bufferSize: 128 * 1024,
-                    options: FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-                var fileNo = ParsePackFileNumber(dataFile);
-                if (fileNo < 0) continue;
-
-                await foreach (var packEntry in PackFileEntry.ReadAllEntriesAsync(fs).ConfigureAwait(false))
-                {
-                    var hash = _computeHash(packEntry.Data);
-                    rebuilt.TryAdd(hash, new IndexEntry(fileNo, packEntry.Offset, packEntry.Length));
-                }
-            }
-
-            // Swap the freshly derived index in without ever leaving the bucket unindexed —
-            // a rebuild runs against a live store, and a reader that lands in the gap would be
-            // told a perfectly healthy object does not exist.
-            await PublishIndexUnderLockAsync(
-                rebuilt.ToDictionary(static kvp => kvp.Key, static kvp => kvp.Value),
-                CancellationToken.None).ConfigureAwait(false);
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            LastRebuildError = ex;
-            return false;
+            return await RebuildIndexUnderLockAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -663,76 +1521,252 @@ internal sealed class IndexedPackFileHandler : IDisposable
     }
 
     /// <summary>
-    /// Rewrites all pack files to remove orphaned / corrupt entries, then
-    /// calls <see cref="RebuildIndexFile"/>.
+    /// The body of <see cref="RebuildIndexFile"/>. Must run under <see cref="_writeLock"/>, which
+    /// is not re-entrant: a caller that already holds it (the pack rewrite) calls this directly
+    /// instead of <see cref="RebuildIndexFile"/>, which would wait on its own lock forever
+    /// (audit F17, experiment E9).
+    /// </summary>
+    private async Task<bool> RebuildIndexUnderLockAsync()
+    {
+        LastRebuildError = null;
+        LastRebuildSkipped = [];
+
+        try
+        {
+            // Retired packs hold only entries that compaction already copied forward;
+            // re-indexing them would resurrect the garbage the copy-forward dropped.
+            var fileNumbers = EnumeratePackFileNumbers(includeRetired: false)
+                .Order()
+                .ToArray();
+
+            // A bucket with no data at all has nothing to rebuild; publishing would only
+            // create index files for it.
+            if (fileNumbers.Length == 0 && _segments.Entries.Count == 0 && _logDict.IsEmpty && _unloadedSegments.IsEmpty && !File.Exists(_logFilePath))
+            {
+                ClearDegradedAfterRebuild();
+                return true;
+            }
+
+            var rebuilt = new Dictionary<Hash32, IndexEntry>();
+            var skipped = new List<string>();
+
+            foreach (var fileNo in fileNumbers)
+            {
+                var dataFile = PackFilePath(fileNo);
+
+                using var handle = File.OpenHandle(dataFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+                var length = RandomAccess.GetLength(handle);
+
+                await foreach (var item in PackFileEntry.ScanAsync(handle, 0, length, decompress: true).ConfigureAwait(false))
+                {
+                    if (!item.IsValid)
+                    {
+                        skipped.Add($"{Path.GetFileName(dataFile)}@{item.Offset}+{item.Length}: {item.Problem}");
+                        continue;
+                    }
+
+                    var hash = _computeHash(item.Data);
+                    rebuilt.TryAdd(hash, new IndexEntry(fileNo, item.Offset, (int)item.Length));
+                }
+            }
+
+            foreach (var line in skipped)
+                Logger.LogError("Bucket {Bucket}: rebuild skipped damaged pack range {Range}; every valid entry around it was indexed", _bucketName, line);
+
+            // Swap the freshly derived index in without ever leaving the bucket unindexed —
+            // a rebuild runs against a live store, and a reader that lands in the gap would be
+            // told a perfectly healthy object does not exist.
+            await PublishIndexUnderLockAsync(rebuilt, CancellationToken.None).ConfigureAwait(false);
+
+            LastRebuildSkipped = skipped;
+
+            // The index now covers every valid entry in every pack, so it is whole again.
+            ClearDegradedAfterRebuild();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastRebuildError = ex;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Rewrites all pack files (keeping every valid entry), then rebuilds the index.
     /// </summary>
     public Task<bool> RebuildPackFilesAsync()
         => RebuildPackFilesAsync(shouldKeep: null);
 
     /// <summary>
-    /// Rewrites all pack files, optionally filtering entries via <paramref name="shouldKeep"/>,
-    /// then calls <see cref="RebuildIndexFile"/>.
-    /// Entries for which <paramref name="shouldKeep"/> returns <c>false</c> are silently dropped.
-    /// Pass <c>null</c> to keep all entries (equivalent to <see cref="RebuildPackFilesAsync()"/>).
+    /// Rewrites the bucket's pack files without the entries <paramref name="shouldKeep"/> rejects,
+    /// then rebuilds the index. Pass <c>null</c> to keep every entry.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Only reached through <c>RepackFileDefsAsync</c> on legacy stores with misrouted file
+    /// definitions. It used to deadlock on its own write lock (audit F17, experiment E9), replace
+    /// packs with a delete followed by a move (a crash in between lost the pack), and copy entries
+    /// with checks disabled, which re-checksummed corrupt entries into valid-looking ones.
+    /// </para>
+    /// <para>
+    /// Now a pack is only rewritten when it is entirely valid and at least one entry is dropped;
+    /// a pack holding any damaged range is left byte-for-byte untouched and reported (the index
+    /// rebuild that follows indexes every valid entry around the damage). A rewrite goes to a
+    /// temp file that is flushed to disk and then atomically replaces the pack (see
+    /// <see cref="DurableFile.Replace"/>). Because a rewritten pack invalidates the offsets the
+    /// current index holds, the bucket is marked degraded — durably, before the first pack is
+    /// replaced — and only the index rebuild at the end clears it, so a crash in between can
+    /// never leave a bucket that looks healthy but points at the wrong bytes.
+    /// </para>
+    /// </remarks>
     public async Task<bool> RebuildPackFilesAsync(Func<byte[], bool>? shouldKeep)
     {
+        ThrowIfDisposed();
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
-        await _writeLock.WaitAsync().ConfigureAwait(false);
 
+        if (IsDegraded)
+        {
+            Logger.LogError("Bucket {Bucket}: pack rewrite REFUSED because the bucket is degraded ({Reason})", _bucketName, RefusalReason());
+            return false;
+        }
+
+        await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var dataFiles = EnumeratePackFileNumbers(includeRetired: false)
-                .Order()
-                .Select(PackFilePath)
-                .ToArray();
-
-            foreach (var dataFile in dataFiles)
+            if (IsDegraded)
             {
-                var tmpDataFile = dataFile + ".tmp";
-
-                await using var fs = new FileStream(
-                    dataFile,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    bufferSize: 128 * 1024,
-                    options: FileOptions.Asynchronous | FileOptions.SequentialScan);
-
-                await using var tmpFs = new FileStream(
-                    tmpDataFile,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None,
-                    bufferSize: 128 * 1024,
-                    options: FileOptions.Asynchronous);
-
-                await foreach (var entry in PackFileEntry.ReadAllEntriesAsync(fs, ignoreChecks: true).ConfigureAwait(false))
-                {
-                    if (shouldKeep is null || shouldKeep(entry.Data))
-                        await PackFileEntry.WriteAsync(tmpFs, entry.Data).ConfigureAwait(false);
-                }
-
-                await tmpFs.FlushAsync().ConfigureAwait(false);
-                tmpFs.Flush(flushToDisk: true);
-                fs.Close();
-                tmpFs.Close();
-
-                File.Delete(dataFile);
-                File.Move(tmpDataFile, dataFile);
+                Logger.LogError("Bucket {Bucket}: pack rewrite REFUSED because the bucket is degraded ({Reason})", _bucketName, RefusalReason());
+                return false;
             }
 
+            // A torn append-pack tail found at load is cut before anything is rewritten, exactly as
+            // it would be before the next append.
+            await ApplyPendingRepairsUnderLockAsync().ConfigureAwait(false);
+
+            // The append stream holds the newest pack open without FILE_SHARE_DELETE; on Windows
+            // replacing that pack would fail with a sharing violation. The write lock is held, so
+            // nothing can append until the next write reopens it.
             _currentStream?.Dispose();
             _currentStream       = null;
             _currentFileNumber   = int.MinValue;
             _currentStreamLength = 0;
 
-            return await RebuildIndexFile().ConfigureAwait(false);
+            Exception? rewriteError = null;
+            try
+            {
+                var fileNumbers = EnumeratePackFileNumbers(includeRetired: false).Order().ToArray();
+                var markedDegraded = false;
+
+                foreach (var fileNo in fileNumbers)
+                {
+                    var dataFile = PackFilePath(fileNo);
+                    var tempFile = await WriteFilteredPackAsync(dataFile, shouldKeep).ConfigureAwait(false);
+                    if (tempFile is null)
+                        continue;
+
+                    if (!markedDegraded)
+                    {
+                        // From the first replace until the index rebuild below, the index points at
+                        // offsets that no longer hold the entries it names.
+                        const string reason = "pack rewrite in progress: the index does not match the rewritten packs until the index rebuild completes";
+                        MarkDegraded(reason, persist: false);
+                        await WriteDegradedMarkerAsync(reason).ConfigureAwait(false);
+                        markedDegraded = true;
+                    }
+
+                    try
+                    {
+                        await RetryIoAsync(() =>
+                        {
+                            DurableFile.Replace(tempFile, dataFile);
+                            return Task.CompletedTask;
+                        }).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        TryDeleteFile(tempFile);
+                        throw;
+                    }
+
+                    Logger.LogWarning("Bucket {Bucket}: rewrote pack {Pack} without the entries that no longer belong to it", _bucketName, Path.GetFileName(dataFile));
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Rebuild the index anyway: whatever was already replaced must be indexed at its new
+                // offsets, and a failed rebuild leaves the bucket degraded, which is the truth.
+                rewriteError = ex;
+                Logger.LogError(ex, "Bucket {Bucket}: pack rewrite failed; rebuilding the index over the packs as they are", _bucketName);
+            }
+
+            var rebuilt = await RebuildIndexUnderLockAsync().ConfigureAwait(false);
+            return rebuilt && rewriteError is null;
         }
         finally
         {
             _writeLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Copies the valid entries of <paramref name="dataFile"/> that <paramref name="shouldKeep"/>
+    /// accepts into a new, fsynced temp file next to it.
+    /// </summary>
+    /// <returns>
+    /// The temp file, or <see langword="null"/> when the pack must stay as it is: nothing would be
+    /// dropped, or the pack holds a damaged range (copying around it would launder or lose it).
+    /// </returns>
+    private async Task<string?> WriteFilteredPackAsync(string dataFile, Func<byte[], bool>? shouldKeep)
+    {
+        var tempFile = $"{dataFile}.{Guid.NewGuid():N}{DurableFile.TempSuffix}";
+        var dropped = 0;
+        var keep = true;
+
+        try
+        {
+            using (var handle = File.OpenHandle(dataFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan))
+            await using (var target = new FileStream(tempFile, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 128 * 1024, FileOptions.Asynchronous))
+            {
+                var length = RandomAccess.GetLength(handle);
+
+                await foreach (var item in PackFileEntry.ScanAsync(handle, 0, length, decompress: true).ConfigureAwait(false))
+                {
+                    if (!item.IsValid)
+                    {
+                        Logger.LogError(
+                            "Bucket {Bucket}: pack {Pack} left unrewritten because it holds a damaged range at {Offset}+{Length} ({Problem})",
+                            _bucketName, Path.GetFileName(dataFile), item.Offset, item.Length, item.Problem);
+                        keep = false;
+                        break;
+                    }
+
+                    if (shouldKeep is not null && !shouldKeep(item.Data!))
+                    {
+                        dropped++;
+                        continue;
+                    }
+
+                    await PackFileEntry.WriteAsync(target, item.Data).ConfigureAwait(false);
+                }
+
+                if (keep && dropped > 0)
+                {
+                    await target.FlushAsync().ConfigureAwait(false);
+                    target.Flush(flushToDisk: true);
+                }
+            }
+        }
+        catch
+        {
+            TryDeleteFile(tempFile);
+            throw;
+        }
+
+        if (keep && dropped > 0)
+            return tempFile;
+
+        TryDeleteFile(tempFile);
+        return null;
     }
 
     // -----------------------------------------------------------------------
@@ -845,6 +1879,16 @@ internal sealed class IndexedPackFileHandler : IDisposable
             return result;
 
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
+
+        if (IsDegraded)
+        {
+            // Compaction republishes the bucket index from what is loaded and retires the
+            // sources; with part of the index missing, that would drop live objects with them.
+            Logger.LogError("Bucket {Bucket}: compaction REFUSED because the bucket is degraded ({Reason}); run an index rebuild", _bucketName, RefusalReason());
+            result.DeferredObjects = doomed.Count;
+            result.Warnings.Add($"bucket is degraded, reclaim refused until an index rebuild succeeds: {RefusalReason()}");
+            return result;
+        }
 
         var doomedByPack = doomed
             .GroupBy(static d => d.FileNo)
@@ -1059,6 +2103,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
             if (current != fileNo)
                 return false;
 
+            // A torn tail must be cut before the pack is sealed for good.
+            await ApplyPendingRepairsUnderLockAsync().ConfigureAwait(false);
+
             _currentStream?.Dispose();
             _currentStream = null;
 
@@ -1115,6 +2162,12 @@ internal sealed class IndexedPackFileHandler : IDisposable
         var processed   = new List<int>(sourceFileNos.Count);
         long freedBytes = 0;
 
+        // Which offsets of each source the index still resolves a live (not doomed) object to.
+        // Damage under one of those means the object's only indexed copy is damaged: the pack is
+        // left exactly as it is. Damage nothing live points into is garbage — typically the
+        // copy a repair-by-upload superseded — and is dropped, never copied.
+        var liveOffsets = await LiveOffsetsBySourceAsync(sourceFileNos, deadByPack, ct).ConfigureAwait(false);
+
         try
         {
             await using var target = new FileStream(
@@ -1128,40 +2181,79 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
                 var deadEntries = deadByPack.TryGetValue(fileNo, out var dead) ? dead : [];
                 var deadOffsets = deadEntries.Select(static d => d.Offset).ToHashSet();
+                var live = liveOffsets.GetValueOrDefault(fileNo) ?? [];
 
-                await using var source = new FileStream(
-                    PackFilePath(fileNo), FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-                    bufferSize: 256 * 1024,
-                    options: FileOptions.Asynchronous | FileOptions.SequentialScan);
+                // Everything this source contributes is written after this point, so leaving the
+                // source untouched is a matter of cutting the output back to here.
+                var sourceStart = target.Position;
+                var sourceRelocations = new List<(Hash32 Hash, int SourceFileNo, IndexEntry Entry)>();
+                long sourceFreed = 0;
+                string? leaveReason = null;
 
-                // ignoreChecks: a corrupt entry must not abort the whole pass. Entries that fail
-                // to parse are treated as garbage and dropped, which is the only way a store with
-                // historic corruption can ever be cleaned up.
-                await foreach (var entry in PackFileEntry.ReadAllEntriesAsync(source, ignoreChecks: true, ct).ConfigureAwait(false))
+                using var source = File.OpenHandle(PackFilePath(fileNo), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+                var sourceLength = RandomAccess.GetLength(source);
+
+                // The validating scan: a damaged range is reported as such and never comes back as
+                // an entry. Reading with checks off — as this used to — copied a corrupt entry into
+                // the output with a fresh, valid checksum, so the damage became undetectable.
+                await foreach (var item in PackFileEntry.ScanAsync(source, 0, sourceLength, decompress: true, ct).ConfigureAwait(false))
                 {
-                    if (deadOffsets.Contains(entry.Offset))
+                    var location = $"{Path.GetFileName(PackFilePath(fileNo))}@{item.Offset}+{item.Length}";
+
+                    if (!item.IsValid)
                     {
-                        freedBytes += entry.Length;
+                        if (live.GetViewBetween(item.Offset, item.Offset + item.Length - 1).Count > 0)
+                        {
+                            leaveReason = $"damaged range {location} ({item.Problem}) holds an object the index still points at";
+                            break;
+                        }
+
+                        sourceFreed += item.Length;
+                        warnings.Add($"dropped damaged range {location} ({item.Problem}); nothing references it");
+                        Logger.LogWarning("Bucket {Bucket}: compaction dropped damaged range {Range} ({Problem}); no index entry points into it", _bucketName, location, item.Problem);
+                        continue;
+                    }
+
+                    if (deadOffsets.Contains(item.Offset))
+                    {
+                        sourceFreed += item.Length;
                         continue;
                     }
 
                     Hash32 hash;
                     try
                     {
-                        hash = _computeHash(entry.Data);
+                        hash = _computeHash(item.Data);
                     }
-                    catch
+                    catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or FormatException or EndOfStreamException or ArgumentException)
                     {
-                        // Unparseable payload: not referenced by anything that can read it.
-                        freedBytes += entry.Length;
-                        continue;
+                        // A valid entry this category cannot key (a pre-LSM file definition). It is
+                        // not garbage just because this code cannot read it; StoreMigration can.
+                        leaveReason = $"valid entry {location} cannot be keyed ({ex.Message})";
+                        break;
                     }
 
-                    var (newOffset, newLength) = await PackFileEntry.WriteAsync(target, entry.Data, ct).ConfigureAwait(false);
-                    relocations.Add((hash, fileNo, new IndexEntry(outputFileNo, newOffset, newLength)));
-                    rewritten.Add(fileNo);
+                    var (newOffset, newLength) = await PackFileEntry.WriteAsync(target, item.Data, ct).ConfigureAwait(false);
+                    sourceRelocations.Add((hash, fileNo, new IndexEntry(outputFileNo, newOffset, newLength)));
                 }
 
+                if (leaveReason is not null)
+                {
+                    await target.FlushAsync(ct).ConfigureAwait(false);
+                    target.SetLength(sourceStart);
+                    target.Position = sourceStart;
+
+                    warnings.Add($"left {Path.GetFileName(PackFilePath(fileNo))} untouched: {leaveReason}; run the verify job, and re-upload the affected content to repair it");
+                    Logger.LogError(
+                        "Bucket {Bucket}: compaction left {Pack} untouched: {Reason}. Its doomed objects stay until the damage is repaired",
+                        _bucketName, Path.GetFileName(PackFilePath(fileNo)), leaveReason);
+                    continue;
+                }
+
+                relocations.AddRange(sourceRelocations);
+                if (sourceRelocations.Count > 0)
+                    rewritten.Add(fileNo);
+                freedBytes += sourceFreed;
                 processed.Add(fileNo);
             }
 
@@ -1183,11 +2275,29 @@ internal sealed class IndexedPackFileHandler : IDisposable
             throw;
         }
 
+        if (processed.Count == 0)
+        {
+            // Every source was left untouched because of damage; there is nothing to publish.
+            TryDeleteFile(tempPath);
+            await ReleaseFileNumberAsync(outputFileNo).ConfigureAwait(false);
+            return null;
+        }
+
         // Phase B — publish. Short and under the write lock: rename the output into place,
         // rebuild the bucket index around the relocations, then retire the sources.
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // Re-checked at the point of no return: the bucket may have become degraded while
+            // Phase A streamed (a segment found missing on a read miss, for instance).
+            if (IsDegraded)
+            {
+                TryDeleteFile(tempPath);
+                _reservedFileNumbers.Remove(outputFileNo);
+                warnings.Add($"bucket became degraded during compaction; nothing was published ({RefusalReason()})");
+                return null;
+            }
+
             var index = await SnapshotIndexAsync(ct).ConfigureAwait(false);
             var removed = new List<Hash32>();
 
@@ -1220,8 +2330,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
                     index[hash] = entry;
             }
 
+            // The pack's directory entry must be durable before the index that points into it.
             if (relocations.Count > 0)
-                File.Move(tempPath, outputPath, overwrite: true);
+                DurableFile.Replace(tempPath, outputPath);
             else
                 TryDeleteFile(tempPath);
 
@@ -1234,9 +2345,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
             // above leaves a consistent store — at worst some space stays occupied.
             foreach (var fileNo in processed)
             {
-                await File.WriteAllTextAsync(
+                await DurableFile.WriteAsync(
                     RetiredMarkerPath(fileNo),
-                    DateTimeOffset.UtcNow.ToString("O"),
+                    System.Text.Encoding.UTF8.GetBytes(DateTimeOffset.UtcNow.ToString("O")),
                     ct).ConfigureAwait(false);
             }
 
@@ -1253,6 +2364,34 @@ internal sealed class IndexedPackFileHandler : IDisposable
     }
 
     /// <summary>
+    /// For each of <paramref name="sourceFileNos"/>, the offsets the index currently resolves a
+    /// hash to, minus the entries being reclaimed.
+    /// </summary>
+    private async Task<Dictionary<int, SortedSet<long>>> LiveOffsetsBySourceAsync(
+        IReadOnlyList<int> sourceFileNos, Dictionary<int, List<GcObjectRef>> deadByPack, CancellationToken ct)
+    {
+        var sources = sourceFileNos.ToHashSet();
+        var result = sources.ToDictionary(static n => n, static _ => new SortedSet<long>());
+
+        foreach (var (_, entry) in await SnapshotIndexAsync(ct).ConfigureAwait(false))
+        {
+            if (sources.Contains(entry.FileNo))
+                result[entry.FileNo].Add(entry.Offset);
+        }
+
+        foreach (var (fileNo, dead) in deadByPack)
+        {
+            if (!result.TryGetValue(fileNo, out var offsets))
+                continue;
+
+            foreach (var d in dead)
+                offsets.Remove(d.Offset);
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Replaces the whole bucket index with a single sorted segment built from
     /// <paramref name="index"/>, and empties the append log.
     ///
@@ -1260,8 +2399,8 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// Collapsing to one segment is what keeps relocation correct. Segment lookup order is
     /// positional, so an entry that moved could otherwise stay shadowed by a stale copy in an
     /// older tier. With exactly one segment and an empty log there is nowhere for a stale copy
-    /// to hide, and because ordinary writes never overwrite an existing hash, no duplicate can
-    /// reappear afterwards.
+    /// to hide. A later repair that indexes a hash again goes to the log, which lookups consult
+    /// before every segment, so it shadows the published entry as it should.
     /// </para>
     /// </summary>
     private async Task PublishIndexUnderLockAsync(Dictionary<Hash32, IndexEntry> index, CancellationToken ct)
@@ -1294,10 +2433,11 @@ internal sealed class IndexedPackFileHandler : IDisposable
             foreach (var (hash, _) in sorted)
                 bloom.Add(hash);
 
-            await FileAtomicHelper.WriteAtomicAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
+            // Durable before the log is emptied and the old segments are deleted below.
+            await DurableFile.WriteAsync(bloomPath, bloom.Serialize(), ct).ConfigureAwait(false);
             await SortedIndexSegment.WriteAsync(segPath, sorted, ct).ConfigureAwait(false);
 
-            replacement = new SegmentList([new SegmentEntry(segPath, new SortedIndexSegment(segPath), bloom)]);
+            replacement =new SegmentList([new SegmentEntry(segPath, new SortedIndexSegment(segPath), bloom)]);
         }
 
         var previous = _segments;
@@ -1310,7 +2450,13 @@ internal sealed class IndexedPackFileHandler : IDisposable
         CloseLogAppendStream();
         _logDict       = new ConcurrentDictionary<Hash32, IndexEntry>();
         _logEntryCount = 0;
-        await File.WriteAllBytesAsync(_logFilePath, [], ct).ConfigureAwait(false);
+
+        // Empty the log only if there is one. Creating an empty log in a bucket that never had
+        // data made every such bucket look populated (BucketHasData), so a single rebuild turned
+        // each later maintenance sweep into 8192 handler opens and LRU churn.
+        DurableFile.Truncate(_logFilePath, createIfMissing: false);
+
+        _pending.RewriteLog = false; // the log now matches memory: both are empty
 
         // Only now are the replaced segments unreferenced. Their files go immediately (an open
         // mapping outlives the unlink on every platform we target); the mappings themselves are
@@ -1329,7 +2475,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         foreach (var stale in Directory.EnumerateFiles(_directory, $"{namePrefix}.seg-*.idx").ToArray())
         {
-            if (keep.Contains(stale))
+            if (keep.Contains(stale) || !stale.EndsWith(".idx", StringComparison.OrdinalIgnoreCase))
                 continue;
 
             TryDeleteFile(stale);
@@ -1385,6 +2531,14 @@ internal sealed class IndexedPackFileHandler : IDisposable
         await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // "Nothing in the index references this pack" proves nothing when the index is known
+            // to be incomplete — that is how a purge deleted a live pack in audit E6.
+            if (IsDegraded)
+            {
+                Logger.LogError("Bucket {Bucket}: pack purge REFUSED because the bucket is degraded ({Reason}); run an index rebuild", _bucketName, RefusalReason());
+                return new GcPurgeResult(0, 0, 0) { BucketsRefused = 1, RefusedBuckets = [_bucketName] };
+            }
+
             // Compaction temporaries are never referenced by anything.
             foreach (var tmp in Directory.EnumerateFiles(_directory, $"{Path.GetFileName(_dataFilePrefix)}-*{CompactionTempSuffix}"))
             {
@@ -1466,6 +2620,200 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         DrainRetiredSegments();
         return new GcPurgeResult(deleted, freed, stillDraining);
+    }
+
+    // -----------------------------------------------------------------------
+    // Verification (read-only)
+
+    /// <summary>Whether the index resolves <paramref name="hash"/>. Reads no pack bytes.</summary>
+    public async Task<bool> ContainsAsync(Hash32 hash)
+    {
+        ThrowIfDisposed();
+        await EnsureIndexLoadedAsync().ConfigureAwait(false);
+        return TryFindInIndex(hash, out _);
+    }
+
+    /// <summary>
+    /// The hashes among <paramref name="hashes"/> this bucket cannot serve, decided without
+    /// reading a single pack entry: not indexed, or indexed into a pack that does not exist or
+    /// ends before the entry does. One bloom/segment lookup per hash and one file-length lookup
+    /// per pack referenced.
+    /// </summary>
+    /// <remarks>
+    /// Cheap enough to run over every chunk of a release on every publish, which is what it is
+    /// for: finding catalogued objects the store has lost (audit F13) before a client is told it
+    /// need not upload them. It cannot see damage <em>inside</em> an entry — that takes a read,
+    /// and is what the read path, the ingest validator and the verify job are for.
+    /// </remarks>
+    public async Task<List<Hash32>> FindNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        await EnsureIndexLoadedAsync().ConfigureAwait(false);
+
+        var packLengths = new Dictionary<int, long>();
+        var notStored = new List<Hash32>();
+
+        foreach (var hash in hashes)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            if (!TryFindInIndex(hash, out var entry) &&
+                (!await RecheckSegmentFilesAsync().ConfigureAwait(false) || !TryFindInIndex(hash, out entry)))
+            {
+                // With a segment that did not load, a miss is not evidence of loss: the hash may
+                // be in that segment. Reporting it would cost the object its catalogue row on
+                // nothing but a sharing violation. The read path still checks it in full.
+                if (_unloadedSegments.IsEmpty)
+                    notStored.Add(hash);
+                continue;
+            }
+
+            if (!packLengths.TryGetValue(entry.FileNo, out var packLength))
+            {
+                var info = new FileInfo(PackFilePath(entry.FileNo));
+                packLength = info.Exists ? info.Length : -1;
+                packLengths[entry.FileNo] = packLength;
+            }
+
+            if (packLength < 0 || entry.Offset < 0 || entry.Offset + entry.Length > packLength)
+                notStored.Add(hash);
+        }
+
+        return notStored;
+    }
+
+    /// <summary>
+    /// Reads every entry of every pack the bucket uses, verifies its checksum, decompresses it
+    /// and re-derives its key (BLAKE3 of the content for chunks, the embedded file hash for file
+    /// definitions), then checks that every index entry points at a valid entry with that key.
+    /// Modifies nothing: loading the bucket only detects crash damage, it does not repair it.
+    /// </summary>
+    public async Task<StoreVerifyBucketReport> VerifyAsync(CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        await EnsureIndexLoadedAsync().ConfigureAwait(false);
+
+        var findings = new List<StoreVerifyFinding>();
+        foreach (var reason in DegradedReasons)
+            findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.DegradedBucket, null, null, reason));
+        if (findings.Count == 0 && _monitor.IsDegraded(_bucketName))
+            findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.DegradedBucket, null, null, "flagged degraded earlier in this process; run a rebuild"));
+
+        var index = await SnapshotIndexAsync(ct).ConfigureAwait(false);
+
+        // Every live pack, plus any pack the index references (a retired one, if something is off).
+        var packNumbers = EnumeratePackFileNumbers(includeRetired: false)
+            .Concat(index.Values.Select(static e => e.FileNo))
+            .Distinct()
+            .Order()
+            .ToArray();
+
+        var valid = new Dictionary<(int FileNo, long Offset), (long Length, Hash32? Key)>();
+        var damaged = new List<(int FileNo, long Offset, long Length, string Problem)>();
+        var packLengths = new Dictionary<int, long>();
+        long entries = 0, bytes = 0;
+
+        foreach (var fileNo in packNumbers)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var path = PackFilePath(fileNo);
+            if (!File.Exists(path))
+                continue; // index references to it are reported as missing below
+
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+            var length = RandomAccess.GetLength(handle);
+            packLengths[fileNo] = length;
+            bytes += length;
+
+            await foreach (var item in PackFileEntry.ScanAsync(handle, 0, length, decompress: true, ct).ConfigureAwait(false))
+            {
+                if (!item.IsValid)
+                {
+                    damaged.Add((fileNo, item.Offset, item.Length, item.Problem!));
+                    continue;
+                }
+
+                entries++;
+                Hash32? key;
+                try
+                {
+                    key = _computeHash(item.Data);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or FormatException or EndOfStreamException or ArgumentException)
+                {
+                    key = null;
+                    findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.UnkeyableEntry, null,
+                        $"{Path.GetFileName(path)}@{item.Offset}+{item.Length}", $"valid entry whose payload cannot be keyed ({ex.Message})"));
+                }
+
+                valid[(fileNo, item.Offset)] = (item.Length, key);
+            }
+        }
+
+        var damagedReferenced = new HashSet<(int, long)>();
+        foreach (var (hash, entry) in index)
+        {
+            var location = $"{Path.GetFileName(PackFilePath(entry.FileNo))}@{entry.Offset}+{entry.Length}";
+
+            if (valid.TryGetValue((entry.FileNo, entry.Offset), out var found))
+            {
+                if (found.Length != entry.Length)
+                {
+                    findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.CorruptObject, hash.ToHexString(), location,
+                        $"index length {entry.Length} does not match the entry's length {found.Length}"));
+                }
+                else if (found.Key is { } key && key != hash)
+                {
+                    findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.MisdirectedObject, hash.ToHexString(), location,
+                        $"the entry's content hashes to {key.ToHexString()}; a read returns another object's bytes"));
+                }
+
+                continue;
+            }
+
+            var hit = damaged.FirstOrDefault(d => d.FileNo == entry.FileNo && entry.Offset >= d.Offset && entry.Offset < d.Offset + d.Length);
+            if (hit.Problem is not null)
+            {
+                damagedReferenced.Add((hit.FileNo, hit.Offset));
+                findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.CorruptObject, hash.ToHexString(), location, hit.Problem));
+            }
+            else if (!packLengths.TryGetValue(entry.FileNo, out var packLength) || entry.Offset + entry.Length > packLength)
+            {
+                findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.MissingObject, hash.ToHexString(), location,
+                    packLengths.ContainsKey(entry.FileNo) ? "the entry lies beyond the end of the pack" : "the pack does not exist"));
+            }
+            else
+            {
+                findings.Add(new StoreVerifyFinding(_bucketName, StoreVerifyFindingKinds.CorruptObject, hash.ToHexString(), location,
+                    "the index points inside another entry, not at an entry boundary"));
+            }
+        }
+
+        // Records the load-time tail validation dropped: the index no longer resolves them, but the
+        // objects were stored once and are now unreadable — exactly what a verify has to name.
+        foreach (var (hash, (location, problem, beyondEnd)) in _droppedAtLoad)
+        {
+            if (index.ContainsKey(hash))
+                continue;
+
+            findings.Add(new StoreVerifyFinding(_bucketName, beyondEnd ? StoreVerifyFindingKinds.MissingObject : StoreVerifyFindingKinds.CorruptObject,
+                hash.ToHexString(), location, $"index-log record dropped when the bucket was opened: {problem}"));
+            foreach (var d in damaged.Where(d => location.StartsWith(Path.GetFileName(PackFilePath(d.FileNo)) + "@" + d.Offset.ToString(System.Globalization.CultureInfo.InvariantCulture) + "+", StringComparison.Ordinal)))
+                damagedReferenced.Add((d.FileNo, d.Offset));
+        }
+
+        foreach (var (fileNo, offset, length, problem) in damaged)
+        {
+            if (!damagedReferenced.Contains((fileNo, offset)))
+            {
+                var pendingTail = _pending.PackFileNo == fileNo && _pending.PackTruncateTo == offset && packLengths.GetValueOrDefault(fileNo) == offset + length;
+                findings.Add(new StoreVerifyFinding(_bucketName, pendingTail ? StoreVerifyFindingKinds.PendingTailRepair : StoreVerifyFindingKinds.DamagedRange, null,
+                    $"{Path.GetFileName(PackFilePath(fileNo))}@{offset}+{length}", $"{problem} (not referenced by the index)"));
+            }
+        }
+
+        return new StoreVerifyBucketReport(_bucketName, entries, bytes, findings);
     }
 
     // -----------------------------------------------------------------------
@@ -1778,6 +3126,36 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
     // -----------------------------------------------------------------------
     // Inner types
+
+    /// <summary>
+    /// Repairs found while loading the bucket that have not been written to disk yet.
+    /// Mutated during initialization and under <see cref="_writeLock"/> only.
+    /// </summary>
+    private sealed class PendingRepairState
+    {
+        /// <summary>The append pack could not be read at load; validate before the next append.</summary>
+        public bool TailValidationOutstanding;
+
+        /// <summary>The on-disk log differs from the validated in-memory view.</summary>
+        public bool RewriteLog;
+
+        /// <summary>A degraded reason that must be persisted before the log is rewritten.</summary>
+        public string? PersistDegradedReason;
+
+        /// <summary>Pack whose torn tail is to be cut, or -1.</summary>
+        public int PackFileNo = -1;
+
+        /// <summary>The pack length the truncation decision was based on.</summary>
+        public long PackExpectedLength;
+
+        /// <summary>Where the torn tail starts.</summary>
+        public long PackTruncateTo;
+
+        /// <summary>Human-readable descriptions, reported once the repairs are durable.</summary>
+        public List<string> Descriptions { get; } = [];
+
+        public bool HasWork => TailValidationOutstanding || RewriteLog || PersistDegradedReason is not null || PackFileNo >= 0 || Descriptions.Count > 0;
+    }
 
     /// <summary>A loaded segment, its file path, and its optional bloom filter.</summary>
     private sealed class SegmentEntry

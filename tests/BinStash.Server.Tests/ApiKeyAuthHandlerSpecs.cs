@@ -61,20 +61,56 @@ public class ApiKeyAuthHandlerSpecs : IDisposable
     // Helpers
     // -----------------------------------------------------------------------
 
+    /// <summary>The state of the account a seeded key belongs to.</summary>
+    public enum Subject
+    {
+        Active,
+        Disabled,
+        Expired,
+        Missing
+    }
+
     /// <summary>
     /// Creates an <see cref="ApiKey"/> in the in-memory database, returning
-    /// both the persisted entity and the raw (unhashed) secret string.
+    /// both the persisted entity and the raw (unhashed) secret string. The key's subject (a
+    /// service account or a user) is created too, in the given state.
     /// </summary>
-    private async Task<(ApiKey key, string rawSecret)> SeedApiKeyAsync(bool isActive = true, DateTimeOffset? expiresAt = null, DateTimeOffset? revokedAt = null, SubjectType subjectType = SubjectType.ServiceAccount, string[]? scopes = null)
+    private async Task<(ApiKey key, string rawSecret)> SeedApiKeyAsync(bool isActive = true, DateTimeOffset? expiresAt = null, DateTimeOffset? revokedAt = null, SubjectType subjectType = SubjectType.ServiceAccount, string[]? scopes = null, Subject subject = Subject.Active)
     {
         var keyId = Guid.NewGuid();
         var rawSecret = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        var subjectId = Guid.NewGuid();
+
+        if (subject != Subject.Missing && subjectType == SubjectType.ServiceAccount)
+        {
+            _db.ServiceAccounts.Add(new ServiceAccount
+            {
+                Id = subjectId,
+                Name = "ci-" + subjectId.ToString("N"),
+                TenantId = Guid.NewGuid(),
+                CreatedAt = DateTimeOffset.UtcNow,
+                Disabled = subject == Subject.Disabled,
+                ExpiresAt = subject == Subject.Expired ? DateTimeOffset.UtcNow.AddMinutes(-1) : null
+            });
+        }
+        else if (subject != Subject.Missing && subjectType == SubjectType.User)
+        {
+            _db.Users.Add(new BinStashUser
+            {
+                Id = subjectId,
+                UserName = subjectId + "@example.test",
+                Email = subjectId + "@example.test",
+                FirstName = "Key",
+                LastName = "Holder",
+                Status = subject == Subject.Active ? UserStatus.Active : UserStatus.Disabled
+            });
+        }
 
         var key = new ApiKey
         {
             Id = keyId,
             SubjectType = subjectType,
-            SubjectId = Guid.NewGuid(),
+            SubjectId = subjectId,
             DisplayName = "test-key",
             CreatedAt = DateTimeOffset.UtcNow,
             ExpiresAt = expiresAt,
@@ -361,6 +397,75 @@ public class ApiKeyAuthHandlerSpecs : IDisposable
         await handler.AuthenticateAsync();
 
         _audit.Entries.Should().BeEmpty("successful machine auth happens on every CI request; the trail records what it did, not that it authenticated");
+    }
+
+    // -----------------------------------------------------------------------
+    // The key's subject must still be allowed to act
+    // -----------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(SubjectType.ServiceAccount, Subject.Disabled, "subject_disabled")]
+    [InlineData(SubjectType.ServiceAccount, Subject.Expired, "subject_expired")]
+    [InlineData(SubjectType.ServiceAccount, Subject.Missing, "subject_missing")]
+    [InlineData(SubjectType.User, Subject.Disabled, "subject_disabled")]
+    [InlineData(SubjectType.User, Subject.Missing, "subject_missing")]
+    [InlineData(SubjectType.Group, Subject.Active, "unsupported_subject")]
+    public async Task KeyOfASubjectThatMayNotAct_IsRefused_Audited_AndNotMarkedUsed(SubjectType subjectType, Subject subject, string reason)
+    {
+        var (key, rawSecret) = await SeedApiKeyAsync(subjectType: subjectType, subject: subject);
+        var (handler, _) = await BuildHandlerAsync($"ApiKey {EncodeId(key.Id)}.{rawSecret}");
+
+        var result = await handler.AuthenticateAsync();
+
+        result.Succeeded.Should().BeFalse();
+        result.Failure!.Message.Should().Be("API key revoked/expired.");
+
+        var entry = _audit.Entries.Should().ContainSingle().Subject;
+        entry.Action.Should().Be(AuditActions.AuthApiKeyRejected);
+        entry.Outcome.Should().Be(AuditOutcome.Denied);
+        entry.TargetId.Should().Be(key.Id.ToString());
+        entry.Metadata!["reason"].Should().Be(reason);
+
+        _db.ChangeTracker.Clear();
+        (await _db.ApiKeys.SingleAsync(k => k.Id == key.Id, TestContext.Current.CancellationToken)).LastUsedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task KeyOfADisabledServiceAccount_WithAWrongSecret_IsRefusedForTheSecret()
+    {
+        // Only the key's holder learns that the account is disabled.
+        var (key, _) = await SeedApiKeyAsync(subject: Subject.Disabled);
+        var (handler, _) = await BuildHandlerAsync($"ApiKey {EncodeId(key.Id)}.wrongsecret");
+
+        var result = await handler.AuthenticateAsync();
+
+        result.Failure!.Message.Should().Be("Invalid API key.");
+        _audit.Entries.Should().ContainSingle().Which.Metadata!["reason"].Should().Be("secret_mismatch");
+    }
+
+    [Fact]
+    public async Task KeyOfAnActiveUser_IsAccepted()
+    {
+        var (key, rawSecret) = await SeedApiKeyAsync(subjectType: SubjectType.User);
+        var (handler, _) = await BuildHandlerAsync($"ApiKey {EncodeId(key.Id)}.{rawSecret}");
+
+        var result = await handler.AuthenticateAsync();
+
+        result.Succeeded.Should().BeTrue();
+        result.Principal!.FindFirstValue("subject_type").Should().Be(nameof(SubjectType.User));
+    }
+
+    [Fact]
+    public async Task ReEnablingTheServiceAccount_RestoresItsKeys()
+    {
+        var (key, rawSecret) = await SeedApiKeyAsync(subject: Subject.Disabled);
+        (await (await BuildHandlerAsync($"ApiKey {EncodeId(key.Id)}.{rawSecret}")).handler.AuthenticateAsync()).Succeeded.Should().BeFalse();
+
+        var account = await _db.ServiceAccounts.SingleAsync(s => s.Id == key.SubjectId, TestContext.Current.CancellationToken);
+        account.Disabled = false;
+        await _db.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        (await (await BuildHandlerAsync($"ApiKey {EncodeId(key.Id)}.{rawSecret}")).handler.AuthenticateAsync()).Succeeded.Should().BeTrue();
     }
 
     private sealed class RecordingAuditLogWriter : IAuditLogWriter

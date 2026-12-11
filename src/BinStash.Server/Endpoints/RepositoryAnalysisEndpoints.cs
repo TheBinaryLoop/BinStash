@@ -60,13 +60,15 @@ public static class RepositoryAnalysisEndpoints
         return group;
     }
 
-    private static async Task<IResult> GetMissingChunksAsync(Guid repoId, HttpRequest request, BinStashDbContext db, CancellationToken ct)
+    private static async Task<IResult> GetMissingChunksAsync(Guid tenantId, Guid repoId, HttpRequest request, BinStashDbContext db, CancellationToken ct)
     {
         try
         {
             var chunkChecksums = (await ChecksumCompressor.TransposeDecompressHashesAsync(request.Body)).ToArray();
 
-            var repo = await db.Repositories.FindAsync([repoId], ct);
+            // Bound to the route tenant as well as the route repository: the filter authorized the
+            // caller for that pair, and the answer is about that repository's chunk store.
+            var repo = await db.Repositories.FirstOrDefaultAsync(r => r.Id == repoId && r.TenantId == tenantId, ct);
             if (repo == null)
                 return Results.NotFound();
 

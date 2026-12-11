@@ -11,8 +11,14 @@ using BinStash.Infrastructure.Data;
 
 namespace BinStash.Server.Tests.Billing;
 
+// Boots the real server and sets a process-wide environment variable: it must not run alongside
+// other tests that boot the real server, which would read that variable too.
+[Collection(RealServerHostCollection)]
 public class BillingStartupTests
 {
+    /// <summary>Tests that boot the real server (<c>Program.Main</c>) run one at a time.</summary>
+    public const string RealServerHostCollection = "Real server host";
+
     /// <summary>
     /// Boots the real server the way these smoke tests need it: with no logging providers.
     /// </summary>

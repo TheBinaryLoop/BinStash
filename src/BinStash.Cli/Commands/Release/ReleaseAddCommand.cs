@@ -88,8 +88,8 @@ public partial class ReleaseAddCommand : TenantCommandBase
             Target: string.IsNullOrWhiteSpace(Target) ? null : Target,
             CustomProperties: CustomProperties);
 
-        var restClient = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
-        var grpcClient = new BinStashGrpcClient(GetGrpcUrl(), AuthTokenFactory, AuthScheme);
+        var restClient = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
+        var grpcClient = new BinStashGrpcClient(GetGrpcUrl(), AuthTokenFactory, AuthScheme, AuthTokenRenewer);
 
         await _orchestrator.RunAsync(ansiConsole, restClient, grpcClient, request, message => ansiConsole.MarkupLine($"[grey]LOG:[/] {message}[grey]...[/]"), CancellationToken.None);
     }

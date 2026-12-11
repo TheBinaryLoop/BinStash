@@ -42,12 +42,40 @@ public readonly struct Hash32 : IEquatable<Hash32>, IComparable<Hash32>
         _h3 = BinaryPrimitives.ReadUInt64LittleEndian(bytes[24..32]);
     }
     
+    /// <summary>Parses 64 hexadecimal characters (either case).</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="hex"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="hex"/> is not 64 characters long.</exception>
+    /// <exception cref="FormatException"><paramref name="hex"/> contains a character that is not hexadecimal.</exception>
+    /// <remarks>
+    /// Input that does not parse is an error, never a partly zeroed hash: a hash that looks valid
+    /// but is not the one asked for would address someone else's data. Code handling untrusted
+    /// input should use <see cref="TryParse"/>.
+    /// </remarks>
     public static Hash32 FromHexString(string hex)
     {
-        if (hex.Length != 64) throw new ArgumentException("Hash32 hex string must be 64 characters");
+        ArgumentNullException.ThrowIfNull(hex);
+        if (hex.Length != 64) throw new ArgumentException("Hash32 hex string must be 64 characters", nameof(hex));
+        if (!TryParse(hex, out var hash))
+            throw new FormatException($"'{hex}' is not a valid hash: it must be 64 hexadecimal characters.");
+        return hash;
+    }
+
+    /// <summary>Parses 64 hexadecimal characters (either case); <c>false</c> for anything else.</summary>
+    public static bool TryParse([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? hex, out Hash32 hash)
+    {
+        hash = default;
+        if (hex is null || hex.Length != 64)
+            return false;
+
         Span<byte> bytes = stackalloc byte[32];
-        Convert.FromHexString(hex, bytes, out _, out _);
-        return new Hash32(bytes);
+        if (Convert.FromHexString(hex, bytes, out var consumed, out var written) != System.Buffers.OperationStatus.Done
+            || consumed != 64 || written != 32)
+        {
+            return false;
+        }
+
+        hash = new Hash32(bytes);
+        return true;
     }
     
     public static bool operator ==(Hash32 left, Hash32 right) => left.Equals(right);
@@ -100,7 +128,11 @@ public sealed class Hash32TypeConverter : JsonConverter<Hash32>
     {
         var hex = reader.GetString();
         if (hex == null) throw new JsonException("Expected string for Hash32");
-        return Hash32.FromHexString(hex);
+
+        // A JsonException is what turns malformed input into a 400 instead of a 500.
+        if (!Hash32.TryParse(hex, out var hash))
+            throw new JsonException("A hash must be 64 hexadecimal characters.");
+        return hash;
     }
 
     public override void Write(Utf8JsonWriter writer, Hash32 value, JsonSerializerOptions options)

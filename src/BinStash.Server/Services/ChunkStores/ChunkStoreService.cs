@@ -118,6 +118,39 @@ public sealed class ChunkStoreService : IChunkStoreService
         return storage.LastRebuildFailures;
     }
 
+    public IReadOnlyList<string> GetLastRebuildSkippedEntries(ChunkStore store)
+    {
+        var storage = _storageFactory.Create(store);
+        return storage.LastRebuildSkippedEntries;
+    }
+
+    public async Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        if (hashes.Count == 0)
+            return [];
+
+        var storage = _storageFactory.Create(store);
+        try
+        {
+            return await storage.FindChunksNotStoredAsync(hashes, cancellationToken);
+        }
+        catch (NotSupportedException)
+        {
+            // A backend without an index cannot answer cheaply; the read-time checks still apply.
+            return [];
+        }
+    }
+
+    public Task<bool> ReplaceFileDefinitionAsync(ChunkStore store, ReadOnlyMemory<byte> recordBlob, string reason)
+    {
+        if (recordBlob.IsEmpty)
+            throw new ArgumentException("Record blob cannot be empty.", nameof(recordBlob));
+
+        var storage = _storageFactory.Create(store);
+        return storage.ReplaceFileDefinitionAsync(recordBlob, reason);
+    }
+
     public Task<Dictionary<string, byte[]>> RetrieveFileDefinitionsAsync(ChunkStore store, IReadOnlyCollection<string> fileHashes)
     {
         var storage = _storageFactory.Create(store);

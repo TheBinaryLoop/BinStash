@@ -23,6 +23,7 @@ public static class EndpointRouteBuilderExtensions
     {
         //app.MapIdentityApi<BinStashUser>();
         app.MapIdentityEndpoints();
+        app.MapSsoEndpoints();
         app.MapIngestSessionEndpoints();
         app.MapInstanceEndpoints();
         app.MapReleaseEndpoints();

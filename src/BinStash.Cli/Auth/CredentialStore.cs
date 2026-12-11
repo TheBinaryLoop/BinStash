@@ -34,13 +34,20 @@ internal static class CredentialStore
     // Version 2 = ProtectedData/AES-GCM format (replaces v1 DataProtection XML key ring format).
     private static readonly byte[] FormatMagic = [0x42, 0x53, 0x41, 0x02]; // "BSA\x02"
 
+    /// <summary>
+    /// Environment variable naming another directory for <c>auth.dat</c>. Lets several sign-ins
+    /// (separate CI agents, tests) live side by side without sharing the user's file.
+    /// </summary>
+    internal const string DirectoryOverrideVariable = "BINSTASH_CLI_CREDENTIALS_DIR";
+
     private static string GetCredFilePath()
     {
         // Windows: %APPDATA%\BinStash\Cli
         // Linux:   ~/.config/BinStash/Cli
         // macOS:   ~/Library/Application Support/BinStash/Cli
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var dir = Path.Combine(appData, "BinStash", "Cli");
+        var dir = Environment.GetEnvironmentVariable(DirectoryOverrideVariable);
+        if (string.IsNullOrWhiteSpace(dir))
+            dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BinStash", "Cli");
         Directory.CreateDirectory(dir);
         return Path.Combine(dir, "auth.dat");
     }

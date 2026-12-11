@@ -14,6 +14,7 @@
 //      You should have received a copy of the GNU Affero General Public License
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using CliFx;
 using CliFx.Activation;
 
 namespace BinStash.Cli.Converters;
@@ -27,11 +28,11 @@ public class DictionaryConverter : SequenceInputConverter<Dictionary<string, str
         foreach (var rawValue in rawValues)
         {
             if (string.IsNullOrWhiteSpace(rawValue))
-                throw new ArgumentException("Value cannot be null or empty.");
+                throw new CommandException("A custom property cannot be empty. Expected format is 'key=value'.");
 
             var parts = rawValue.Split(['='], 2);
             if (parts.Length != 2)
-                throw new FormatException($"Invalid key-value pair format: '{rawValue}'. Expected format is 'key=value'.");
+                throw new CommandException($"Invalid key-value pair format: '{rawValue}'. Expected format is 'key=value'.");
 
             dict[parts[0].Trim()] = parts[1].Trim();
         }

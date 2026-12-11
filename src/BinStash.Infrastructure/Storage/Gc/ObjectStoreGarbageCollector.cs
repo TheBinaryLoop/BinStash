@@ -150,6 +150,7 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
         var packsDeleted = 0;
         var packsDraining = 0;
         long bytesFreed = 0;
+        var refused = new List<string>();
 
         foreach (var category in new[] { GcObjectCategory.Chunk, GcObjectCategory.FileDefinition })
         {
@@ -170,9 +171,10 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
                 packsDeleted  += result.PacksDeleted;
                 packsDraining += result.PacksStillDraining;
                 bytesFreed    += result.BytesFreed;
+                refused.AddRange(result.RefusedBuckets);
             }
         }
 
-        return new GcPurgeResult(packsDeleted, bytesFreed, packsDraining);
+        return new GcPurgeResult(packsDeleted, bytesFreed, packsDraining) { BucketsRefused = refused.Count, RefusedBuckets = refused };
     }
 }

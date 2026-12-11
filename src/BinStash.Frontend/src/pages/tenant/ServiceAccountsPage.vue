@@ -38,6 +38,8 @@ import {
   CreateServiceAccountDocument,
   DeleteServiceAccountApiKeyDocument,
   DeleteServiceAccountDocument,
+  DisableServiceAccountDocument,
+  EnableServiceAccountDocument,
   ServiceAccountApiKeysDocument,
   ServiceAccountsDocument,
 } from '@/graphql/generated'
@@ -58,6 +60,8 @@ const { mutate: createAccount, loading: creating } = useMutation(
   REFETCH,
 )
 const { mutate: deleteAccount } = useMutation(DeleteServiceAccountDocument, REFETCH)
+const { mutate: disableAccount } = useMutation(DisableServiceAccountDocument, REFETCH)
+const { mutate: enableAccount } = useMutation(EnableServiceAccountDocument, REFETCH)
 
 /* ---- account creation -------------------------------------------------- */
 
@@ -88,6 +92,32 @@ async function confirmDelete() {
     toast.success('Service account deleted.')
   } catch (caught) {
     toast.error(errorMessage(caught, 'Could not delete the service account.'))
+  }
+}
+
+/* ---- disable / enable -------------------------------------------------- */
+// A disabled account keeps its keys, but every one of them is refused until it is enabled again.
+
+const disableOpen = ref(false)
+const disabling = ref<ServiceAccount | null>(null)
+
+async function confirmDisable() {
+  if (!disabling.value) return
+  try {
+    await disableAccount({ accountId: disabling.value.id })
+    disableOpen.value = false
+    toast.success(`Service account “${disabling.value.name}” disabled.`)
+  } catch (caught) {
+    toast.error(errorMessage(caught, 'Could not disable the service account.'))
+  }
+}
+
+async function enable(account: ServiceAccount) {
+  try {
+    await enableAccount({ accountId: account.id })
+    toast.success(`Service account “${account.name}” enabled.`)
+  } catch (caught) {
+    toast.error(errorMessage(caught, 'Could not enable the service account.'))
   }
 }
 
@@ -202,8 +232,12 @@ function toggle(accountId: string) {
               </div>
 
               <div class="min-w-0 flex-1">
-                <p class="truncate text-sm font-medium">{{ account.name }}</p>
-                <p class="text-muted-foreground text-xs">
+                <p class="flex items-center gap-2 truncate text-sm font-medium">
+                  {{ account.name }}
+                  <Badge v-if="account.isDisabled" variant="destructive" class="text-xs">
+                    Disabled
+                  </Badge>
+                </p>                <p class="text-muted-foreground text-xs">
                   Created {{ formatDateOnly(account.createdAt) }}
                 </p>
               </div>
@@ -223,6 +257,15 @@ function toggle(accountId: string) {
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem @select="openKeyDialog(account)">
                     Create API key
+                  </DropdownMenuItem>
+                  <DropdownMenuItem v-if="account.isDisabled" @select="enable(account)">
+                    Enable service account
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    v-else
+                    @select="((disabling = account), (disableOpen = true))"
+                  >
+                    Disable service account
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     class="text-destructive"
@@ -384,6 +427,20 @@ function toggle(accountId: string) {
         </template>
       </DialogContent>
     </Dialog>
+
+    <ConfirmDialog
+      v-model:open="disableOpen"
+      title="Disable service account?"
+      :description="`Every API key of “${disabling?.name}” stops working immediately.`"
+      confirm-label="Disable"
+      destructive
+      @confirm="confirmDisable"
+    >
+      <p class="text-muted-foreground text-sm">
+        The keys are kept. Enabling the account again makes them work again; delete a key to
+        revoke it for good.
+      </p>
+    </ConfirmDialog>
 
     <ConfirmDialog
       v-model:open="deleteOpen"
