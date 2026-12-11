@@ -86,6 +86,16 @@ Build with:
 dotnet build --configuration Release
 ```
 
+Outside `Development` the server needs these settings (in `appsettings.Production.json` or as
+environment variables, e.g. `Auth__Jwt__Key`); it refuses to start without the key and the storage root:
+
+| Setting | Required | Meaning |
+|---|---|---|
+| `ConnectionStrings:BinStashDb` | yes | PostgreSQL connection string. |
+| `Auth:Jwt:Key` | yes | Signing key for access tokens: long and random. Keep it stable — changing it invalidates every access token issued with the old one — and back it up. |
+| `Auth:Jwt:Issuer` | no | Issuer (`iss`) of the access tokens, checked on every request; defaults to `binstash`. Set a distinct value per deployment if several could ever share a key. |
+| `Storage:AllowedRootPath` | yes | Absolute directory that every local chunk store must lie inside. |
+
 ---
 
 ## 🧰 Local development

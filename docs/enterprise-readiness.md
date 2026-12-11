@@ -205,7 +205,7 @@ encryptor configured` at startup). Acceptable if the database is encrypted at re
 
 ### JWT
 
-HS256 with a symmetric key from configuration, `ValidateAudience = false`, no `kid`, no
+HS256 with a symmetric key from configuration, issuer `Auth:Jwt:Issuer` (default `binstash`), `ValidateAudience = false`, no `kid`, no
 rotation, no JWKS, and no access-token revocation path. Asymmetric signing with rotation is
 table stakes for an enterprise security review.
 

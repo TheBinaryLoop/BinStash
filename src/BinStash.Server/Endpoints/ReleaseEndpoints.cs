@@ -33,6 +33,7 @@ using BinStash.Server.Helpers;
 using BinStash.Server.Middlewares;
 using BinStash.Server.Services.ChunkStores;
 using BinStash.Server.Services.Ingest;
+using BinStash.Server.Services.Releases;
 using BinStash.Core.Traffic;
 using BinStash.Server.Services.Usage;
 using BinStash.Server.Configuration;
@@ -69,11 +70,35 @@ public static class ReleaseEndpoints
             .Produces(StatusCodes.Status404NotFound)
             .Produces(StatusCodes.Status400BadRequest)
             .RequireRepoPermission(RepositoryPermission.Read);
-        
+
+        group.MapGet("/{id:guid}/download/{downloadId:guid}/failure", GetReleaseDownloadFailure)
+            .WithDescription("Why a download of this release was aborted after it had started streaming: the " +
+                             "integrity problem a refusal before streaming would have returned, or 404 if the " +
+                             "download (named by its " + ReleaseDownloadFailures.DownloadIdHeader + " response " +
+                             "header) was not aborted by an integrity failure, or that is no longer known.")
+            .WithSummary("Download Failure")
+            .ProducesProblem(StatusCodes.Status500InternalServerError)
+            .Produces(StatusCodes.Status404NotFound)
+            .RequireRepoPermission(RepositoryPermission.Read);
+
         return group;
     }
-    
-    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid repoId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ILoggerFactory loggerFactory, CancellationToken ct)
+
+    /// <summary>See <see cref="ReleaseDownloadFailures"/>.</summary>
+    /// <remarks>Bound like the download itself: the release must belong to the authorised repository in the route tenant.</remarks>
+    private static async Task<IResult> GetReleaseDownloadFailure(Guid tenantId, Guid repoId, Guid id, Guid downloadId, BinStashDbContext db, ReleaseDownloadFailures failures, CancellationToken ct)
+    {
+        var releaseInRepo = await db.Releases.AsNoTracking()
+            .AnyAsync(r => r.Id == id && r.RepoId == repoId && r.Repository.TenantId == tenantId, ct);
+        if (!releaseInRepo)
+            return Results.NotFound();
+
+        return failures.Find(downloadId, tenantId, id) is { } failure
+            ? IntegrityProblem(failure)
+            : Results.NotFound();
+    }
+
+    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid repoId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ReleaseDownloadFailures downloadFailures, ILoggerFactory loggerFactory, CancellationToken ct)
     {
         if (!string.IsNullOrEmpty(file) && string.IsNullOrEmpty(component))
             return Results.BadRequest("Component must be specified when requesting a specific file.");
@@ -244,6 +269,11 @@ public static class ReleaseEndpoints
             Inline = false
         }.ToString();
 
+        // Sent with the headers, before the first body byte, so a client whose transfer is cut can
+        // still ask why (see ReleaseDownloadFailures).
+        var downloadId = Guid.NewGuid();
+        response.Headers[ReleaseDownloadFailures.DownloadIdHeader] = downloadId.ToString();
+
         // BILLING: Metered endpoints: release download. Counts actual bytes written to response
         // stream. NOT metered: health, OpenAPI, GraphQL.
         //
@@ -348,6 +378,9 @@ public static class ReleaseEndpoints
                 await ForgetDamagedObjectAsync(db, repo, integrity, logger);
                 if (nothingSent)
                     return IntegrityProblem(integrity);
+
+                // Recorded before the abort: the client asks the moment its transfer breaks off.
+                downloadFailures.Record(downloadId, tenantId, release.Id, integrity);
             }
             else if (ex is OperationCanceledException && ct.IsCancellationRequested)
             {

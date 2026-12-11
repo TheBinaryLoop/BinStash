@@ -87,6 +87,7 @@ public class EgressMeterTests : IDisposable
             BuildQuotaGuard(),
             Options.Create(new BillingSettings()),
             new NoOpAuditLogWriter(),
+            new BinStash.Server.Services.Releases.ReleaseDownloadFailures(new MemoryCache(new MemoryCacheOptions())),
             loggerFactory,
             CancellationToken.None
         ])!;
@@ -239,6 +240,7 @@ public class EgressMeterTests : IDisposable
             quota,
             Options.Create(billingSettings),
             new NoOpAuditLogWriter(),
+            new BinStash.Server.Services.Releases.ReleaseDownloadFailures(new MemoryCache(new MemoryCacheOptions())),
             NullLoggerFactory.Instance,
             CancellationToken.None
         ])!;

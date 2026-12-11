@@ -47,7 +47,10 @@ public static class ReleaseArchiveVerifier
     public static async Task<IReadOnlyList<VerifiedArchiveFile>> VerifyArchiveAsync(Stream compressedArchive, CancellationToken ct = default)
     {
         var verified = new List<VerifiedArchiveFile>();
+        // Keyed by NormalizePath(name).
         var hashByName = new Dictionary<string, Hash32>(StringComparer.Ordinal);
+        // Every name of a current-format (pax-hashed) file read so far, with its declared hash.
+        var seenFiles = new Dictionary<string, Hash32>(StringComparer.Ordinal);
 
         await using var decompressor = new DecompressionStream(compressedArchive);
         await using var reader = new TarReader(decompressor, leaveOpen: true);
@@ -62,6 +65,15 @@ public static class ReleaseArchiveVerifier
 
             var attributes = (entry as PaxTarEntry)?.ExtendedAttributes;
 
+            // The name the entry will be extracted under must be the one the archive declares.
+            // A reader that resolved it differently (as System.Formats.Tar did with a ustar prefix
+            // behind a pax header) would put the file somewhere else — or on top of another one.
+            if (attributes is not null && attributes.TryGetValue(PaxPathAttribute, out var declaredPath)
+                && !SamePath(declaredPath, entry.Name))
+            {
+                throw MisplacedPath(entry.Name, declaredPath);
+            }
+
             // A legacy sidecar the current server still writes for older clients. Not release
             // content; checked for consistency only, since it lands on disk next to the file.
             if (attributes is not null && attributes.TryGetValue(ReleaseArchiveFormat.SidecarForAttribute, out var sidecarFor))
@@ -69,16 +81,20 @@ public static class ReleaseArchiveVerifier
                 if (pending is { } unpairedBeforeSidecar)
                     throw MissingHash(unpairedBeforeSidecar.Name);
 
-                // Looked up by name, falling back to the file written just before it: the server
-                // writes a sidecar directly after its file, and a name that the tar header could
-                // not hold verbatim may not round-trip identically.
-                Hash32? ownerHash = hashByName.TryGetValue(sidecarFor, out var byName)
-                    ? byName
-                    : verified.Count > 0 ? verified[^1].Hash : null;
+                // The server writes a sidecar directly after its file and names that file's full
+                // archive path in it. Not finding that path means the file was read under another
+                // name — it would be extracted to the wrong place — so it is an error, not
+                // something to pair up by position.
+                if (!hashByName.TryGetValue(NormalizePath(sidecarFor), out var ownerHash))
+                {
+                    var previous = verified.Count > 0 ? verified[^1].Name : null;
+                    throw previous is not null && !SamePath(previous, sidecarFor)
+                        ? MisplacedPath(previous, sidecarFor)
+                        : new InvalidDataException($"Hash entry '{entry.Name}' belongs to the file '{sidecarFor}', which is not in the archive.");
+                }
 
                 if (entry.Length != Hash32.Size
-                    || ownerHash is null
-                    || await ReadSidecarAsync(entry, ct).ConfigureAwait(false) != ownerHash.Value)
+                    || await ReadSidecarAsync(entry, ct).ConfigureAwait(false) != ownerHash)
                 {
                     throw new InvalidDataException($"Hash entry '{entry.Name}' does not match the file '{sidecarFor}' it belongs to.");
                 }
@@ -95,12 +111,25 @@ public static class ReleaseArchiveVerifier
                 if (!Hash32.TryParse(declaredHex, out var declared))
                     throw new InvalidDataException($"File '{entry.Name}' carries a malformed content hash '{declaredHex}'.");
 
+                // Two different files under one name: extraction would keep only one of them
+                // although both verified — exactly how files that lost their directory used to
+                // vanish. The same content twice is harmless and accepted. (Legacy archives are
+                // not checked: an older server could write a sidecar and a release file of the
+                // same name, and the release file, written later, is the one that stays.)
+                if (seenFiles.TryGetValue(entry.Name, out var earlier) && earlier != declared)
+                {
+                    throw new InvalidDataException(
+                        $"The archive holds two different files named '{entry.Name}'; extracting it would overwrite one with the other.");
+                }
+
+                seenFiles[entry.Name] = declared;
+
                 var (actual, actualLength) = await HashEntryAsync(entry, buffer, ct).ConfigureAwait(false);
                 if (actual != declared)
                     throw Mismatch(entry.Name, actual, declared);
 
                 verified.Add(new VerifiedArchiveFile(entry.Name, actualLength, declared));
-                hashByName[entry.Name] = declared;
+                hashByName[NormalizePath(entry.Name)] = declared;
                 continue;
             }
 
@@ -112,7 +141,7 @@ public static class ReleaseArchiveVerifier
                     throw Mismatch(file.Name, file.Hash, expected);
 
                 verified.Add(new VerifiedArchiveFile(file.Name, file.Length, expected));
-                hashByName[file.Name] = expected;
+                hashByName[NormalizePath(file.Name)] = expected;
                 pending = null;
                 continue;
             }
@@ -129,6 +158,18 @@ public static class ReleaseArchiveVerifier
 
         return verified;
     }
+
+    /// <summary>The standard pax attribute holding an entry's full path.</summary>
+    private const string PaxPathAttribute = "path";
+
+    private static string NormalizePath(string path) => path.Replace('\\', '/');
+
+    private static bool SamePath(string a, string b) => string.Equals(NormalizePath(a), NormalizePath(b), StringComparison.Ordinal);
+
+    private static InvalidDataException MisplacedPath(string readAs, string declared)
+        => new($"The archive declares the file '{declared}', but it reads as '{readAs}'; extracting it would put it " +
+               "in the wrong place. Archives from older BinStash servers lose the directory of some long paths when " +
+               "read with .NET; update the server and download again.");
 
     private static ContentIntegrityException Mismatch(string name, Hash32 actual, Hash32 declared)
         => new(ContentObjectKind.File, declared, actual,

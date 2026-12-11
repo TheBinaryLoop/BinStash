@@ -171,6 +171,149 @@ public sealed class ReleaseCommandTests : IAsyncDisposable
         (await File.ReadAllBytesAsync(Path.Combine(Target, name), TestContext.Current.CancellationToken)).Should().Equal(a);
     }
 
+    private const string LongDirOne = "x/dir_one_long_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested_level_two_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    private const string LongDirTwo = "x/dir_two_long_name_cccccccccccccccccccccccccccccccc/nested_level_two_ddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    /// <summary>
+    /// The live E2E failure: two files called same.txt in different directories, each path about
+    /// 135 characters — over the 100-byte ustar name, so the header splits it into prefix + name.
+    /// Every entry also has a pax header (its content hash), and System.Formats.Tar ignores the
+    /// ustar prefix behind one, so both were installed as "same.txt" at the root, one overwriting
+    /// the other — and the install still reported success.
+    /// </summary>
+    [Fact]
+    public async Task Install_keeps_same_named_files_in_different_long_directories_apart()
+    {
+        var one = RandomBytes(700);
+        var two = RandomBytes(900);
+        var nameOne = $"{LongDirOne}/same.txt";
+        var nameTwo = $"{LongDirTwo}/same.txt";
+        nameOne.Length.Should().BeInRange(120, 155, "long enough to need the ustar prefix, short enough to be split into it");
+        _server.Bytes(DownloadPath, await BuildAsync((nameOne, one, null), (nameTwo, two, null)));
+
+        var (exitCode, output, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(0, error);
+        output.Should().Contain("Verified 2 installed file(s)");
+        (await File.ReadAllBytesAsync(Path.Combine(Target, nameOne), TestContext.Current.CancellationToken)).Should().Equal(one);
+        (await File.ReadAllBytesAsync(Path.Combine(Target, nameTwo), TestContext.Current.CancellationToken)).Should().Equal(two);
+        File.Exists(Path.Combine(Target, "same.txt")).Should().BeFalse("nothing may lose its directory");
+    }
+
+    public static TheoryData<string> InstallPaths => new()
+    {
+        // Fits the 100-byte name field as it is.
+        "comp/short/file.bin",
+        // Over 100 characters, split into ustar prefix + name.
+        $"{LongDirOne}/file.bin",
+        // Last segment alone over 100 characters: cannot be split.
+        "comp/" + new string('n', 140) + ".bin",
+        // Over 255 characters in all: cannot be split.
+        string.Join('/', Enumerable.Range(0, 12).Select(i => $"directory-level-{i:00}-with-a-long-name")) + "/final.bin",
+        // Non-ASCII, short and long.
+        "comp/Größe – Übersicht.bin",
+        "comp/verzeichnis-mit-einem-langen-namen-ääääääääääää/unterverzeichnis-öööööööööööööööööööö/datei-üüüüüüüüüüüü.bin",
+    };
+
+    [Theory]
+    [MemberData(nameof(InstallPaths))]
+    public async Task Install_puts_every_file_at_its_full_path(string name)
+    {
+        var content = RandomBytes(400);
+        _server.Bytes(DownloadPath, await BuildAsync((name, content, null)));
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(0, error);
+        (await File.ReadAllBytesAsync(Path.Combine(Target, name), TestContext.Current.CancellationToken)).Should().Equal(content);
+        Directory.EnumerateFiles(Target, "*", SearchOption.AllDirectories)
+            .Select(p => Path.GetRelativePath(Target, p).Replace('\\', '/'))
+            .Should().BeEquivalentTo(name, name + ".hash", "release-id.txt");
+    }
+
+    /// <summary>
+    /// What a current CLI reads from a server without the fix: the file entry comes out without its
+    /// directory, while the sidecar after it still names the full path. That disagreement is a
+    /// verification failure (integrity exit code), and nothing is installed.
+    /// </summary>
+    [Fact]
+    public async Task Install_of_an_archive_whose_file_lost_its_directory_fails_verification()
+    {
+        var content = RandomBytes(300);
+        var hash = HashOf(content);
+        using var ms = new MemoryStream();
+        await using (var compressor = new ZstdNet.CompressionStream(ms))
+        await using (var tar = new BinStash.Core.Compression.TarWriter(compressor))
+        {
+            await tar.WriteFileAsync("same.txt", content, extendedAttributes: BinStash.Core.Compression.ReleaseArchiveFormat.FileAttributes(hash));
+            await tar.WriteFileAsync("same.txt.hash", hash.GetBytes(), extendedAttributes: BinStash.Core.Compression.ReleaseArchiveFormat.SidecarAttributes($"{LongDirOne}/same.txt"));
+        }
+        _server.Bytes(DownloadPath, ms.ToArray());
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.IntegrityFailure);
+        error.Should().Contain($"{LongDirOne}/same.txt").And.Contain("wrong place");
+        Directory.EnumerateFiles(Target, "*", SearchOption.AllDirectories).Should().BeEmpty();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A download the server aborts part-way
+
+    private string FailurePath(Guid downloadId) => $"{DownloadPath}/{downloadId}/failure";
+
+    private async Task<byte[]> LargeArchiveAsync() => await BuildAsync(("comp/a.bin", RandomBytes(400_000), null));
+
+    /// <summary>
+    /// The server found damaged stored data after streaming had started, so all it could do was cut
+    /// the connection. Asked afterwards under the download id it sent, it reports the integrity
+    /// failure, and the CLI exits with the integrity code rather than a generic failure.
+    /// </summary>
+    [Fact]
+    public async Task Download_aborted_by_an_integrity_failure_exits_with_the_integrity_code()
+    {
+        var downloadId = Guid.NewGuid();
+        _server.Bytes(DownloadPath, await LargeArchiveAsync(),
+            headers: new Dictionary<string, string> { ["X-BinStash-Download-Id"] = downloadId.ToString() }, abortAfterBytes: 100_000);
+        _server.Json(FailurePath(downloadId),
+            """{"title":"Stored content failed integrity verification","status":500,"detail":"Chunk 1234abcd does not match its content hash.","integrityError":"stored-content-corrupt","objectHash":"1234abcd"}""",
+            status: 500, contentType: "application/problem+json");
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.IntegrityFailure, error);
+        error.Should().Contain("Stored content failed integrity verification").And.Contain("1234abcd");
+        _server.Requests.Should().Contain(FailurePath(downloadId));
+        Directory.EnumerateFiles(Target, "*", SearchOption.AllDirectories).Should().BeEmpty("a cut transfer leaves nothing behind");
+    }
+
+    [Fact]
+    public async Task Download_aborted_for_another_reason_exits_with_the_generic_failure_code()
+    {
+        var downloadId = Guid.NewGuid();
+        // No failure recorded: the lookup answers 404.
+        _server.Bytes(DownloadPath, await LargeArchiveAsync(),
+            headers: new Dictionary<string, string> { ["X-BinStash-Download-Id"] = downloadId.ToString() }, abortAfterBytes: 100_000);
+
+        var (exitCode, _, error) = await RunAsync("release", "download", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.Failure);
+        error.Should().Contain("did not complete");
+        _server.Requests.Should().Contain(FailurePath(downloadId));
+    }
+
+    [Fact]
+    public async Task Download_aborted_by_a_server_without_download_ids_exits_with_the_generic_failure_code()
+    {
+        _server.Bytes(DownloadPath, await LargeArchiveAsync(), abortAfterBytes: 100_000);
+
+        var (exitCode, _, error) = await RunAsync("release", "download", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.Failure);
+        error.Should().Contain("did not complete");
+        _server.Requests.Should().NotContain(r => r.EndsWith("/failure", StringComparison.Ordinal));
+    }
+
     // ---------------------------------------------------------------------------------------
     // Server problems are reported in the server's words
 

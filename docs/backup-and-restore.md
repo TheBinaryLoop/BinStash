@@ -15,7 +15,7 @@ Restore goes into an empty database and empty folders *before* the server is sta
 |------|-------|----------------|
 | **PostgreSQL database** | `ConnectionStrings:BinStashDb` | Tenants, users, repos, releases, the chunk/file-definition catalogue, GC tombstones, API keys (hashed), audit log, instance settings (`DbConfigurationSource`), the tenancy mode, the **ASP.NET Data Protection key ring** (`PersistKeysToDbContext`, `Program.cs`), and the **chunk-store root path** (`ChunkStores."BackendSettings"`, jsonb). |
 | **Every chunk-store root folder** | the `path` in each `ChunkStores` row (e.g. `/opt/binstash`) | `Chunks/` and `FileDefs/` pack files (`*.pack`), their LSM index (`*.log`, `*.seg-NNN.idx`, `*.seg-NNN.bloom`), `*.retired` markers, and `Releases/<3 hex>/<hash>.rdef` release definitions. |
-| **Config outside the database** | `appsettings.json` / `appsettings.Production.json`, the systemd unit or service environment, env files | `Auth:Jwt:Key` (JWT signing key), the connection string, `Storage:AllowedRootPath`, Kestrel/TLS settings and certificate, `BINSTASH_BILLING_PLUGIN_PATH` and the plugin itself, if one is used. None of this is in the database. |
+| **Config outside the database** | `appsettings.json` / `appsettings.Production.json`, the systemd unit or service environment, env files | `Auth:Jwt:Key` (JWT signing key) and `Auth:Jwt:Issuer` if set, the connection string, `Storage:AllowedRootPath`, Kestrel/TLS settings and certificate, `BINSTASH_BILLING_PLUGIN_PATH` and the plugin itself, if one is used. None of this is in the database. |
 
 Not needed: the `.gc` folder inside a store root. It is scratch space for GC mark spills and
 footprint runs (`ObjectStore.GcWorkingDirectory`, `ChunkStoreGcService` and
@@ -219,7 +219,7 @@ code. Both would get in the way of the restore.
    The script verifies every hash in the backup, runs `pg_restore --no-owner --no-privileges`,
    copies and re-verifies each store, and, if a store moved, updates its path in
    `ChunkStores."BackendSettings"` and reads it back to confirm.
-4. Put back the config from `config/`: `appsettings*.json` (above all **`Auth:Jwt:Key`**), the unit
+4. Put back the config from `config/`: `appsettings*.json` (above all **`Auth:Jwt:Key`**, and `Auth:Jwt:Issuer` if it was set — a different key or issuer invalidates every access token issued before), the unit
    file or service environment, and the TLS certificate. Then adjust it for the new machine:
    - `ConnectionStrings:BinStashDb` → the restored database.
    - `Storage:AllowedRootPath` → must contain the restored store folder(s). It only gates creating

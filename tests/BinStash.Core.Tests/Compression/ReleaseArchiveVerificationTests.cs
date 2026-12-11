@@ -238,6 +238,129 @@ public sealed class ReleaseArchiveVerificationTests : IDisposable
     }
 
     /// <summary>
+    /// A name the ustar header can only hold split into prefix + name, on an entry that has a pax
+    /// header anyway (every release file does, for its hash). System.Formats.Tar ignores the ustar
+    /// prefix of such an entry, so without a pax <c>path</c> the name came back as its last segment.
+    /// </summary>
+    [Theory]
+    [InlineData("x/dir_one_long_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested_level_two_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/same.txt")]
+    [InlineData("a-directory-name-that-is-long-enough/to-need-the-ustar-prefix-field/because-the-whole-path-is-over-one-hundred-chars.bin")]
+    public async Task A_split_name_behind_a_pax_header_reads_back_whole(string name)
+    {
+        name.Length.Should().BeInRange(101, 255);
+        using var ms = new MemoryStream();
+        await using (var tar = new TarWriter(ms))
+            await tar.WriteFileAsync(name, [1, 2, 3], extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf([1, 2, 3])));
+
+        ms.Position = 0;
+        await using var reader = new System.Formats.Tar.TarReader(ms);
+        var entry = await reader.GetNextEntryAsync(cancellationToken: Ct);
+        entry.Should().BeOfType<PaxTarEntry>().Which.Name.Should().Be(name);
+    }
+
+    [Fact]
+    public async Task Same_named_files_in_different_long_directories_verify_and_extract_apart()
+    {
+        const string dirOne = "x/dir_one_long_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested_level_two_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string dirTwo = "x/dir_two_long_name_cccccccccccccccccccccccccccccccc/nested_level_two_ddddddddddddddddddddddddddddddddddddddddddddddddd";
+        var one = RandomBytes(200);
+        var two = RandomBytes(300);
+        var archive = await PaxArchiveAsync(($"{dirOne}/same.txt", one, HashOf(one)), ($"{dirTwo}/same.txt", two, HashOf(two)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+        verified.Select(v => v.Name).Should().Equal($"{dirOne}/same.txt", $"{dirTwo}/same.txt");
+
+        Directory.CreateDirectory(_root);
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+            await TarFile.ExtractToDirectoryAsync(decompressor, _root, true, Ct);
+
+        (await File.ReadAllBytesAsync(Path.Combine(_root, dirOne, "same.txt"), Ct)).Should().Equal(one);
+        (await File.ReadAllBytesAsync(Path.Combine(_root, dirTwo, "same.txt"), Ct)).Should().Equal(two);
+        File.Exists(Path.Combine(_root, "same.txt")).Should().BeFalse();
+        await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+    }
+
+    /// <summary>
+    /// What a pre-fix server's archive reads as: the file without its directory, the sidecar after
+    /// it naming the full path. Pairing by position used to accept that; now it is an error.
+    /// </summary>
+    [Fact]
+    public async Task File_read_under_another_name_than_its_sidecar_declares_is_rejected()
+    {
+        var a = RandomBytes(100);
+        using var ms = new MemoryStream();
+        await using (var compressor = new CompressionStream(ms))
+        await using (var tar = new TarWriter(compressor))
+        {
+            await tar.WriteFileAsync("same.txt", a, extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf(a)));
+            await tar.WriteFileAsync("same.txt.hash", HashOf(a).GetBytes(), extendedAttributes: ReleaseArchiveFormat.SidecarAttributes("long/dir/same.txt"));
+        }
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(ms.ToArray()), Ct);
+
+        (await act.Should().ThrowAsync<InvalidDataException>()).Which.Message.Should().Contain("long/dir/same.txt").And.Contain("same.txt");
+    }
+
+    [Fact]
+    public async Task Archive_holding_the_same_file_twice_is_rejected()
+    {
+        var a = RandomBytes(100);
+        var b = RandomBytes(100);
+        var archive = await PaxArchiveAsync(("comp/a.bin", a, HashOf(a)), ("comp/a.bin", b, HashOf(b)));
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        (await act.Should().ThrowAsync<InvalidDataException>()).Which.Message.Should().Contain("two different files named 'comp/a.bin'");
+    }
+
+    [Fact]
+    public async Task Archive_holding_the_same_content_twice_under_one_name_is_accepted()
+    {
+        var a = RandomBytes(100);
+        var archive = await PaxArchiveAsync(("comp/a.bin", a, HashOf(a)), ("comp/a.bin", a, HashOf(a)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        verified.Should().HaveCount(2).And.OnlyContain(v => v.Name == "comp/a.bin");
+    }
+
+    /// <summary>
+    /// Every sidecar must now find its file under exactly the name it declares, so names at the
+    /// edges of the header format must read back exactly.
+    /// </summary>
+    [Theory]
+    [InlineData(99)]
+    [InlineData(100)]
+    [InlineData(101)]
+    [InlineData(155)]
+    [InlineData(156)]
+    [InlineData(256)]
+    public async Task Names_at_the_header_size_limits_verify_with_their_sidecars(int length)
+    {
+        var name = "dir/sub/" + new string('n', length - "dir/sub/".Length - ".bin".Length) + ".bin";
+        name.Length.Should().Be(length);
+        var a = RandomBytes(50);
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(await PaxArchiveAsync((name, a, HashOf(a)))), Ct);
+
+        verified.Should().ContainSingle().Which.Name.Should().Be(name);
+    }
+
+    [Theory]
+    [InlineData("comp/trailing-space ")]
+    [InlineData("comp/trailing-dot.")]
+    [InlineData("comp/sub dir/with spaces.bin")]
+    [InlineData("comp/x/" + "long-directory-name-to-push-the-path-over-one-hundred-characters-in-total-aaaaaaaa/trailing-dot.")]
+    public async Task Unusual_names_verify_with_their_sidecars(string name)
+    {
+        var a = RandomBytes(50);
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(await PaxArchiveAsync((name, a, HashOf(a)))), Ct);
+
+        verified.Should().ContainSingle().Which.Name.Should().Be(name);
+    }
+
+    /// <summary>
     /// A diff download (delta-manifest.json, chunks/, files/) carries a pax content hash on every
     /// entry, so the same verifier that checks a full download accepts it — and catches a bad entry.
     /// </summary>

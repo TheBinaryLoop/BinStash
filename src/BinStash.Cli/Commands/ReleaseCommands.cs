@@ -261,7 +261,9 @@ internal static class ReleaseDownload
         }
         catch (BinStashApiException ex)
         {
-            // The server refused before sending anything and said why; its words are the message.
+            // The server refused before sending anything and said why — or aborted the transfer
+            // part-way and, asked afterwards, said it was an integrity failure. Its words are the
+            // message.
             throw new CommandException(
                 $"Failed to download release '{release.Version}' (ID: {release.Id}): {ex.Message}",
                 ex.IsIntegrityFailure ? IntegrityExitCode : CliExitCodes.Failure);

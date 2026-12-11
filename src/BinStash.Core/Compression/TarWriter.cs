@@ -113,11 +113,21 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
     /// holds at most a 100-byte name plus a 155-byte directory prefix split at a slash. When a name
     /// does not fit that, the real name travels as the standard pax <c>path</c> attribute, which
     /// extractors (System.Formats.Tar, bsdtar, GNU tar) apply in place of the header name, and the
-    /// header holds an ASCII stand-in. A name that fits is written exactly as before, without one.
+    /// header holds an ASCII stand-in. So does any name over 100 bytes of an entry that gets a pax
+    /// header anyway (see remarks); its header keeps the prefix split for tools that ignore pax.
+    /// A name that fits, on an entry without attributes, is written exactly as before.
     /// </summary>
+    /// <remarks>
+    /// The prefix split alone is not enough once a pax header is present: System.Formats.Tar then
+    /// ignores the ustar prefix — and every release file has one, for its content hash — so a long
+    /// name that was only split came out as its last segments ("dir/sub/a.txt" as "a.txt"), and
+    /// files from different directories landed on top of each other.
+    /// </remarks>
     private static IReadOnlyDictionary<string, string>? WithUnicodePath(string name, IReadOnlyDictionary<string, string>? attributes)
     {
-        if (System.Text.Ascii.IsValid(name) && TrySplitUstarName(name, out _, out _))
+        var hasPaxHeader = attributes is { Count: > 0 };
+        if (System.Text.Ascii.IsValid(name)
+            && (name.Length <= 100 || (!hasPaxHeader && TrySplitUstarName(name, out _, out _))))
             return attributes;
 
         var withPath = attributes is null

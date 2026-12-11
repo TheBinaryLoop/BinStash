@@ -31,7 +31,8 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _loop;
 
-    public sealed record Response(int Status, string ContentType, byte[] Body);
+    /// <param name="AbortAfterBytes">Send this many body bytes, then cut the connection (as the server does on a failure mid-stream).</param>
+    public sealed record Response(int Status, string ContentType, byte[] Body, IReadOnlyDictionary<string, string>? Headers = null, int? AbortAfterBytes = null);
 
     public FakeBinStashServer()
     {
@@ -51,8 +52,8 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
     public void Json(string path, string json, int status = 200, string contentType = "application/json")
         => _routes[path] = new Response(status, contentType, Encoding.UTF8.GetBytes(json));
 
-    public void Bytes(string path, byte[] body, int status = 200, string contentType = "application/zstd")
-        => _routes[path] = new Response(status, contentType, body);
+    public void Bytes(string path, byte[] body, int status = 200, string contentType = "application/zstd", IReadOnlyDictionary<string, string>? headers = null, int? abortAfterBytes = null)
+        => _routes[path] = new Response(status, contentType, body, headers, abortAfterBytes);
 
     private async Task LoopAsync()
     {
@@ -84,6 +85,17 @@ internal sealed class FakeBinStashServer : IAsyncDisposable
                 context.Response.StatusCode = response.Status;
                 context.Response.ContentType = response.ContentType;
                 context.Response.ContentLength64 = response.Body.Length;
+                foreach (var (name, value) in response.Headers ?? new Dictionary<string, string>())
+                    context.Response.Headers[name] = value;
+
+                if (response.AbortAfterBytes is { } cutAt)
+                {
+                    await context.Response.OutputStream.WriteAsync(response.Body.AsMemory(0, cutAt)).ConfigureAwait(false);
+                    await context.Response.OutputStream.FlushAsync().ConfigureAwait(false);
+                    context.Response.Abort();
+                    continue;
+                }
+
                 await context.Response.OutputStream.WriteAsync(response.Body).ConfigureAwait(false);
                 context.Response.Close();
             }

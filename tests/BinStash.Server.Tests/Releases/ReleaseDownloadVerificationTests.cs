@@ -31,6 +31,7 @@ using BinStash.Server.Configuration;
 using BinStash.Server.Endpoints;
 using BinStash.Server.Middlewares;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Releases;
 using BinStash.Server.Services.Usage;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -94,6 +95,8 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         public SpyLifetime Lifetime { get; } = new();
         public SpyAudit Audit { get; } = new();
         public MemoryStream Body { get; } = new();
+        public ReleaseDownloadFailures Failures { get; init; } = new(new MemoryCache(new MemoryCacheOptions()));
+        public HttpResponse? Response { get; set; }
     }
 
     private async Task<Harness> SeedAsync(params ServedFile[] files)
@@ -144,6 +147,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         var httpContext = new DefaultHttpContext();
         httpContext.Features.Set<IHttpRequestLifetimeFeature>(harness.Lifetime);
         httpContext.Response.Body = harness.Body;
+        harness.Response = httpContext.Response;
 
         var quota = new TenantQuotaGuard(
             new BillingLimitsCache(new AllowAllBillingProvider(), new MemoryCache(new MemoryCacheOptions())),
@@ -152,7 +156,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         return await (Task<IResult>)method!.Invoke(null, [
             harness.TenantId, harness.RepoId, harness.ReleaseId, null, null, null, diffReleaseId,
             httpContext.Response, _db, harness.Store, new NoOpMetering(), new BufferedTrafficRecorder(), quota,
-            Options.Create(new BillingSettings()), harness.Audit, NullLoggerFactory.Instance, CancellationToken.None
+            Options.Create(new BillingSettings()), harness.Audit, harness.Failures, NullLoggerFactory.Instance, CancellationToken.None
         ])!;
     }
 
@@ -200,6 +204,36 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
 
         var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(harness.Body.ToArray()), Ct);
         verified.Select(v => (v.Name, v.Hash)).Should().Equal(("comp/x", x.FileHash), ("comp/x.hash", realHash.FileHash), ("comp/y", y.FileHash));
+    }
+
+    /// <summary>
+    /// Two files of the same name in different long directories (over 100 characters in all, so
+    /// the ustar header splits them into prefix and name). Every entry has a pax header for its
+    /// hash, and System.Formats.Tar ignores the ustar prefix behind one: both used to read back as
+    /// "same.txt" and land on top of each other. The pax path now carries the whole name.
+    /// </summary>
+    [Fact]
+    public async Task Same_named_files_in_different_long_directories_keep_their_directories()
+    {
+        var one = ValidFile("dir_one_long_name_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/nested_level_two_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/same.txt", 100);
+        var two = ValidFile("dir_two_long_name_cccccccccccccccccccccccccccccc/nested_level_two_dddddddddddddddddddddddddddddddddddddddddddddddddd/same.txt", 120);
+        ("comp/" + one.Name).Length.Should().BeInRange(101, 255);
+        var harness = await SeedAsync(one, two);
+
+        (await DownloadAsync(harness)).Should().BeOfType<EmptyHttpResult>();
+
+        var names = new List<string>();
+        await using (var decompressor = new ZstdNet.DecompressionStream(new MemoryStream(harness.Body.ToArray())))
+        await using (var reader = new System.Formats.Tar.TarReader(decompressor))
+        {
+            while (await reader.GetNextEntryAsync(cancellationToken: Ct) is { } entry)
+                names.Add(entry.Name);
+        }
+
+        names.Should().Equal($"comp/{one.Name}", $"comp/{one.Name}.hash", $"comp/{two.Name}", $"comp/{two.Name}.hash");
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(harness.Body.ToArray()), Ct);
+        verified.Select(v => (v.Name, v.Hash)).Should().Equal(($"comp/{one.Name}", one.FileHash), ($"comp/{two.Name}", two.FileHash));
     }
 
     [Fact]
@@ -256,6 +290,59 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
 
         result.Should().BeOfType<EmptyHttpResult>();
         harness.Lifetime.Aborted.Should().BeTrue();
+    }
+
+    private static IResult LookUpFailure(Guid tenantId, Guid releaseId, Guid downloadId, ReleaseDownloadFailures failures)
+    {
+        var method = typeof(ReleaseEndpoints).GetMethod("GetReleaseDownloadFailure", BindingFlags.NonPublic | BindingFlags.Static);
+        method.Should().NotBeNull();
+        return (IResult)method!.Invoke(null, [tenantId, releaseId, downloadId, failures])!;
+    }
+
+    private static Guid DownloadIdOf(Harness harness)
+    {
+        var header = harness.Response!.Headers[ReleaseDownloadFailures.DownloadIdHeader].ToString();
+        Guid.TryParse(header, out var id).Should().BeTrue($"every download names itself in {ReleaseDownloadFailures.DownloadIdHeader}");
+        return id;
+    }
+
+    /// <summary>
+    /// After an integrity abort the client can no longer get a status code, so it asks the failure
+    /// endpoint with the download id it got in the headers — and gets the same integrity problem a
+    /// refusal before streaming carries. Only for that tenant and release.
+    /// </summary>
+    [Fact]
+    public async Task Integrity_abort_mid_stream_can_be_looked_up_by_its_download_id()
+    {
+        var good = ValidFile("a-large.bin", 2_000_000, 2_000_000);
+        var bad = ValidFile("b.bin", 4000);
+        var harness = await SeedAsync(good, bad);
+        harness.Store.FailingChunk = HashOf(bad.Chunks[0]);
+
+        await DownloadAsync(harness);
+        harness.Lifetime.Aborted.Should().BeTrue();
+        var downloadId = DownloadIdOf(harness);
+
+        var problem = LookUpFailure(harness.TenantId, harness.ReleaseId, downloadId, harness.Failures)
+            .Should().BeOfType<ProblemHttpResult>().Subject;
+        problem.StatusCode.Should().Be(500);
+        problem.ProblemDetails.Extensions[ReleaseIntegrityErrorMiddleware.IntegrityCodeExtension].Should().Be("stored-content-corrupt");
+        problem.ProblemDetails.Extensions["objectHash"].Should().Be(HashOf(bad.Chunks[0]).ToHexString());
+
+        LookUpFailure(Guid.NewGuid(), harness.ReleaseId, downloadId, harness.Failures).Should().BeOfType<NotFound>("another tenant cannot read it");
+        LookUpFailure(harness.TenantId, Guid.NewGuid(), downloadId, harness.Failures).Should().BeOfType<NotFound>("nor can it be read through another release");
+        LookUpFailure(harness.TenantId, harness.ReleaseId, Guid.NewGuid(), harness.Failures).Should().BeOfType<NotFound>();
+    }
+
+    [Fact]
+    public async Task Download_that_was_not_aborted_by_an_integrity_failure_has_nothing_to_look_up()
+    {
+        var harness = await SeedAsync(ValidFile("a.bin", 100));
+
+        await DownloadAsync(harness);
+
+        harness.Lifetime.Aborted.Should().BeFalse();
+        LookUpFailure(harness.TenantId, harness.ReleaseId, DownloadIdOf(harness), harness.Failures).Should().BeOfType<NotFound>();
     }
 
     [Fact]

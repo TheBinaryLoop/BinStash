@@ -250,7 +250,19 @@ public class BinStashApiClient
             {
                 // Throws if the server aborts the response, which is how it reports a failure
                 // that happens after streaming has started.
-                await response.Content.CopyToAsync(fsOut);
+                try
+                {
+                    await response.Content.CopyToAsync(fsOut);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException)
+                {
+                    // An abort cannot carry a reason; the server keeps it under the download id it
+                    // sent with the headers. If it was an integrity failure, that is the error.
+                    if (await TryGetDownloadFailureAsync(downloadUri, response) is { } integrityFailure)
+                        throw integrityFailure;
+                    throw;
+                }
+
                 await fsOut.FlushAsync();
             }
 
@@ -266,6 +278,46 @@ public class BinStashApiClient
         }
 
         return verified;
+    }
+
+    /// <summary>Response header in which the server names a download (see <see cref="TryGetDownloadFailureAsync"/>).</summary>
+    internal const string DownloadIdHeader = "X-BinStash-Download-Id";
+
+    /// <summary>How long asking why a download broke off may take before giving up on the answer.</summary>
+    private static readonly TimeSpan DownloadFailureLookupTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// After the server cut a download off mid-stream: asks it whether that was an integrity
+    /// failure of its stored data, using the download id it sent in <see cref="DownloadIdHeader"/>.
+    /// Returns that failure, or <c>null</c> when the server does not know of one (it was not an
+    /// integrity failure, the server predates the lookup, or another node served the download) or
+    /// cannot be asked — the caller then reports the broken transfer as it is.
+    /// </summary>
+    private async Task<BinStashApiException?> TryGetDownloadFailureAsync(Uri downloadUri, HttpResponseMessage downloadResponse)
+    {
+        if (!downloadResponse.Headers.TryGetValues(DownloadIdHeader, out var values)
+            || !Guid.TryParse(values.FirstOrDefault(), out var downloadId))
+        {
+            return null;
+        }
+
+        // Bounded: if the connection is really gone, the retry policy must not add a minute of
+        // back-off in front of the original error.
+        using var timeout = new CancellationTokenSource(DownloadFailureLookupTimeout);
+        try
+        {
+            var lookupUri = new Uri(downloadUri.GetLeftPart(UriPartial.Path).TrimEnd('/') + $"/{downloadId}/failure");
+            using var lookup = await _httpClient.GetAsync(lookupUri, timeout.Token).ConfigureAwait(false);
+            if (lookup.IsSuccessStatusCode || lookup.StatusCode == HttpStatusCode.NotFound)
+                return null;
+
+            var failure = await BinStashApiException.FromResponseAsync(lookup, "Download aborted", timeout.Token).ConfigureAwait(false);
+            return failure.IsIntegrityFailure ? failure : null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     private static void TryDelete(string path)

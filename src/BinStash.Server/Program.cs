@@ -158,6 +158,7 @@ public static class Program
         builder.Services.AddScoped<ExternalLoginResolver>();
         builder.Services.AddSingleton<SsoCliCodeService>();
         builder.Services.AddMemoryCache();
+        builder.Services.AddSingleton<BinStash.Server.Services.Releases.ReleaseDownloadFailures>();
         builder.Services.AddScoped<ChunkStoreQueryService>();
         builder.Services.AddScoped<ChunkStoreMutationService>();
         builder.Services.AddScoped<ReleaseQueryService>();
@@ -261,20 +262,9 @@ public static class Program
                     return IdentityConstants.ApplicationScheme;
                 };
             })
-            .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
-            {
-                var jwt = builder.Configuration.GetSection("Auth:Jwt").Get<JwtSettings>() ?? new JwtSettings();
-                options.TokenValidationParameters = new TokenValidationParameters
-                {
-                    ValidateIssuer = true,
-                    ValidIssuer = jwt.Issuer,
-                    ValidateAudience = false,
-                    ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key)),
-                    ValidateLifetime = true,
-                    ClockSkew = TimeSpan.FromMinutes(1)
-                };
-            })
+            // Validation parameters are set below from IOptions<JwtSettings>, the same settings
+            // TokenService issues tokens from, so the two cannot disagree on key or issuer.
+            .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, _ => { })
             .AddCookie(CookieAuthenticationDefaults.AuthenticationScheme, options =>
             {
                 options.Events.OnRedirectToLogin = ctx =>
@@ -307,6 +297,8 @@ public static class Program
             .AddBinStashOidc(
                 builder.Configuration.GetSection(OidcSettings.SectionName).Get<OidcSettings>() ?? new OidcSettings(),
                 builder.Environment.IsDevelopment());
+        builder.Services.AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .Configure<IOptions<JwtSettings>>((options, jwt) => options.TokenValidationParameters = jwt.Value.CreateValidationParameters());
         builder.Services.AddAuthorization(options =>
         {
             options.AddPolicy("Permission:Instance:Admin", p => p.AddRequirements(new InstancePermissionRequirement(InstancePermission.Admin)));
