@@ -104,5 +104,5 @@ public class RecommendationResult
     public string Summary =>
         $"Recommended Chunk Sizes: Min={RecommendedMin}, Avg={RecommendedAvg}, Max={RecommendedMax} " + Environment.NewLine +
         $"| Observed: Avg={AvgObservedChunkSize}, Min={MinObserved}, Max={MaxObserved}, StdDev={StdDev} " + Environment.NewLine +
-        $"| Total Chunks: {TotalChunks}";
+        $"| Total Chunks: {TotalChunks}, Unique: {UniqueChunks}, Dedupe Ratio: {DedupeRatio:F2}";
 }
