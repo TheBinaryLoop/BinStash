@@ -497,11 +497,10 @@ public static class SetupEndpoints
             // Instance admin existence check is role-based; optional here
         }
 
-        // Set some basic config values
-        config["Email:Provider"] = "None";
-        config["Instance:Mode"] = "SelfHosted";
-        
-        
+        // Defaults for a fresh instance — only where nothing is configured yet.
+        SetDefaultIfUnset(config, "Email:Provider", "None");
+        SetDefaultIfUnset(config, "Instance:Mode", "SelfHosted");
+
         state.IsInitialized = true;
         state.CompletedAt = DateTimeOffset.UtcNow;
         state.SetupVersion += 1;
@@ -538,6 +537,22 @@ public static class SetupEndpoints
         }
 
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Writes <paramref name="value"/> only when <paramref name="key"/> has no value in any
+    /// configuration source.
+    /// </summary>
+    /// <remarks>
+    /// The indexer on the configuration root writes to every provider, including environment
+    /// variables and appsettings. Writing a default unconditionally would therefore replace an
+    /// operator's <c>Email__Provider=Smtp</c> in memory with <c>None</c>, so no mail went out until
+    /// the next restart.
+    /// </remarks>
+    internal static void SetDefaultIfUnset(IConfiguration cfg, string key, string value)
+    {
+        if (string.IsNullOrWhiteSpace(cfg[key]))
+            cfg[key] = value;
     }
 
     private static void ReloadConfig(IConfiguration cfg)
