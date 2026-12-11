@@ -22,6 +22,7 @@ using BinStash.Core.Auth.Tokens;
 using BinStash.Core.Auditing;
 using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
+using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
 using BinStash.Server.Configuration;
 using BinStash.Server.Extensions;
@@ -172,6 +173,16 @@ public static class IdentityEndpoints
                 }
 
                 return TypedResults.Problem(result.ToString(), statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            // SSO-only mode. Checked after the password, so the refusal reveals nothing to someone
+            // who does not already know it, and after lockout accounting. Instance admins are
+            // exempt: they are the break-glass path when the IdP or its configuration is broken.
+            if (await IsPasswordLoginDisabledAsync(sp, signInManager.UserManager, user))
+            {
+                await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = "password_login_disabled" });
+                return TypedResults.Problem("Password sign-in is disabled for this account. Use single sign-on.", statusCode: StatusCodes.Status403Forbidden);
             }
 
             await AuditAuthAsync(sp, AuditActions.AuthLoginSucceeded, AuditOutcome.Success, user.Id, user.Email,
@@ -700,6 +711,24 @@ public static class IdentityEndpoints
             TargetName = display,
             Metadata = metadata
         });
+    }
+
+    /// <summary>
+    /// True when <see cref="OidcSettings.DisablePasswordLoginForNonAdmins"/> is on, at least one
+    /// SSO provider is actually usable, and the account is not an instance admin.
+    /// </summary>
+    internal static async Task<bool> IsPasswordLoginDisabledAsync(IServiceProvider sp, UserManager<BinStashUser> userManager, BinStashUser user)
+    {
+        var oidc = sp.GetRequiredService<IOptionsMonitor<OidcSettings>>().CurrentValue;
+        if (!oidc.DisablePasswordLoginForNonAdmins)
+            return false;
+
+        // Never strand users: with no working provider the switch is inert.
+        var snapshot = sp.GetRequiredService<OidcRegistrationSnapshot>();
+        if (!SsoEndpoints.ActiveProviders(oidc, snapshot).Any())
+            return false;
+
+        return !await userManager.IsInRoleAsync(user, ExternalLoginResolver.InstanceAdminRole);
     }
 
     private static ValidationProblem CreateValidationProblem(string errorCode, string errorDescription) =>

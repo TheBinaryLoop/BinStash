@@ -14,6 +14,7 @@
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using BinStash.Server.GraphQL.Features.Instance;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
 using BinStash.Server.GraphQL.Features.Tenants;
@@ -121,6 +122,21 @@ public sealed class MutationType : ObjectType<Mutation>
         descriptor
             .Field(x => x.SetGcConfig(null!, null!))
             .Type<NonNullType<ObjectType<GcConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.SetSsoProvider(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.DeleteSsoProvider(null!, null!))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.SetSsoSettings(null!, null!))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
             .Authorize();
 
         descriptor

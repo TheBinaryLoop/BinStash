@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import SsoProviderButtons from '@/components/app/SsoProviderButtons.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { errorMessage } from '@/lib/errors'
 import { ApiError } from '@/lib/http'
+import { fetchSsoProviders, safeReturnUrl, ssoErrorMessage, type SsoProviders } from '@/lib/sso'
 import { useAuthStore } from '@/stores/auth'
 import { useTenantStore } from '@/stores/tenant'
 
@@ -21,8 +23,19 @@ const password = ref('')
 const twoFactorCode = ref('')
 /** Only revealed once the server says the account has 2FA enabled. */
 const needsTwoFactor = ref(false)
-const error = ref('')
+// A failed SSO round trip comes back here with a fixed error code, never IdP-supplied text.
+const error = ref(ssoErrorMessage(route.query.ssoError) ?? '')
 const busy = ref(false)
+
+const sso = ref<SsoProviders>({ providers: [], passwordLoginDisabledForNonAdmins: false })
+const returnUrl = computed(() => safeReturnUrl(route.query.redirect))
+/** In SSO-only mode the password form stays available for admins, one click away. */
+const showPasswordForm = ref(true)
+
+onMounted(async () => {
+  sso.value = await fetchSsoProviders()
+  if (sso.value.passwordLoginDisabledForNonAdmins) showPasswordForm.value = false
+})
 
 async function submit() {
   busy.value = true
@@ -32,8 +45,7 @@ async function submit() {
     await auth.signIn(email.value, password.value, twoFactorCode.value || undefined)
     await tenants.load()
 
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : null
-    await router.push(redirect ?? { name: 'select-tenant' })
+    await router.push(returnUrl.value ?? { name: 'select-tenant' })
   } catch (caught) {
     if (caught instanceof ApiError && /two.?factor/i.test(caught.message)) {
       needsTwoFactor.value = true
@@ -62,7 +74,28 @@ async function submit() {
       <AlertDescription>{{ error }}</AlertDescription>
     </Alert>
 
-    <form class="space-y-4" @submit.prevent="submit">
+    <SsoProviderButtons :providers="sso.providers" :return-url="returnUrl" />
+
+    <div
+      v-if="sso.providers.length > 0 && showPasswordForm"
+      class="text-muted-foreground flex items-center gap-3 text-xs"
+    >
+      <span class="bg-border h-px flex-1" />
+      or with your password
+      <span class="bg-border h-px flex-1" />
+    </div>
+
+    <button
+      v-if="!showPasswordForm"
+      type="button"
+      class="text-muted-foreground hover:text-foreground w-full text-center text-xs"
+      data-testid="show-password-form"
+      @click="showPasswordForm = true"
+    >
+      Administrator? Sign in with a password
+    </button>
+
+    <form v-if="showPasswordForm" class="space-y-4" @submit.prevent="submit">
       <div class="space-y-2">
         <Label for="email">Email</Label>
         <Input

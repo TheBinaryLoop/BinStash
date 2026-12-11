@@ -14,6 +14,8 @@
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace BinStash.Cli.Auth;
@@ -37,6 +39,73 @@ public class AuthService(HttpClient http)
         await CredentialStore.SaveAsync(http.BaseAddress!, tokenInfo);
         return tokenInfo;
     }
+
+    /// <summary>
+    /// The SSO providers the server offers. Anonymous; key and display name only.
+    /// </summary>
+    public async Task<List<SsoProviderInfo>> GetSsoProvidersAsync(CancellationToken ct = default)
+    {
+        var response = await http.GetAsync("auth/sso/providers", ct);
+        response.EnsureSuccessStatusCode();
+        var json = await response.Content.ReadAsStringAsync(ct);
+        return JsonSerializer.Deserialize(json, SourceGenerationContext.Default.SsoProvidersResponse)?.Providers ?? [];
+    }
+
+    /// <summary>
+    /// Browser-based single sign-on (RFC 8252): the server runs the OpenID Connect login, then
+    /// redirects the browser to a loopback listener here with a one-time code. The code is bound
+    /// to a PKCE challenge whose verifier never leaves this process, and is exchanged for the same
+    /// access/refresh token pair a password login returns.
+    /// </summary>
+    /// <param name="onBrowserUrl">Receives the URL to open; called before waiting, so it can be printed for headless use.</param>
+    public async Task<TokenInfo> LoginWithSsoAsync(string provider, Action<string> onBrowserUrl, TimeSpan timeout, CancellationToken ct = default)
+    {
+        var verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
+        var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        var state = Base64Url(RandomNumberGenerator.GetBytes(16));
+
+        using var listener = new SsoLoopbackListener();
+        var url = new Uri(http.BaseAddress!,
+            $"auth/sso/{Uri.EscapeDataString(provider)}/cli?port={listener.Port}&state={state}&code_challenge={challenge}&code_challenge_method=S256");
+        onBrowserUrl(url.ToString());
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeout);
+
+        IReadOnlyDictionary<string, string> callback;
+        try
+        {
+            callback = await listener.WaitForCallbackAsync(state, timeoutCts.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"No single sign-on response within {timeout.TotalMinutes:0} minutes.");
+        }
+
+        if (callback.TryGetValue("error", out var error))
+            throw new InvalidOperationException($"Single sign-on was refused by the server: {error}");
+
+        if (!callback.TryGetValue("code", out var code) || string.IsNullOrEmpty(code))
+            throw new InvalidOperationException("The single sign-on response carried no code.");
+
+        var now = DateTimeOffset.UtcNow;
+        var response = await http.PostAsJsonAsync("auth/sso/cli/token", new SsoCliTokenRequest(code, verifier), SourceGenerationContext.Default.SsoCliTokenRequest, ct);
+        response.EnsureSuccessStatusCode();
+
+        var tokenResponse = await response.Content.ReadAsStringAsync(ct);
+        var token = JsonSerializer.Deserialize(tokenResponse, SourceGenerationContext.Default.TokenResponse);
+        var tokenInfo = new TokenInfo
+        {
+            AccessToken = token!.AccessToken,
+            RefreshToken = token.RefreshToken,
+            ExpiresAt = now.AddSeconds(token.ExpiresIn).UtcDateTime
+        };
+        await CredentialStore.SaveAsync(http.BaseAddress!, tokenInfo);
+        return tokenInfo;
+    }
+
+    private static string Base64Url(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     public void Logout()
     {
@@ -79,3 +148,6 @@ public class AuthService(HttpClient http)
 internal record TokenResponse(string AccessToken, string RefreshToken, long ExpiresIn);
 internal record LoginRequest(string Email, string Password);
 internal record RefreshRequest(string RefreshToken);
+internal record SsoCliTokenRequest(string Code, string CodeVerifier);
+public record SsoProviderInfo(string Key, string DisplayName);
+internal record SsoProvidersResponse(List<SsoProviderInfo> Providers, bool PasswordLoginDisabledForNonAdmins);

@@ -147,6 +147,7 @@ type Query {
   tenancyConfig: TenancyConfigGql @authorize @cost(weight: "10")
   domainConfig: DomainConfigGql @authorize @cost(weight: "10")
   gcConfig: GcConfigGql! @authorize @cost(weight: "10")
+  ssoConfig: SsoConfigGql! @authorize @cost(weight: "10")
   storageClasses: [StorageClassDetailsGql!]! @authorize @cost(weight: "10")
   storageClassDefaultMappings: [StorageClassDefaultMappingGql!]!
     @authorize
@@ -272,6 +273,13 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   setGcConfig(input: SetGcConfigInput!): GcConfigGql!
+    @authorize
+    @cost(weight: "10")
+  setSsoProvider(input: SetSsoProviderInput!): SsoConfigGql!
+    @authorize
+    @cost(weight: "10")
+  deleteSsoProvider(key: String!): SsoConfigGql! @authorize @cost(weight: "10")
+  setSsoSettings(input: SetSsoSettingsInput!): SsoConfigGql!
     @authorize
     @cost(weight: "10")
   setStorageClassDefaultMappings(input: SetStorageClassDefaultMappingsInput!): Boolean!
@@ -815,6 +823,38 @@ type ServiceAccountsEdge {
   node: ServiceAccountGql!
 }
 
+type SsoConfigGql {
+  disablePasswordLoginForNonAdmins: Boolean!
+  pendingRestart: Boolean!
+  overriddenKeys: [String!]!
+  providers: [SsoProviderConfigGql!]!
+}
+
+type SsoProviderConfigGql {
+  key: String!
+  enabled: Boolean!
+  displayName: String
+  authority: String
+  clientId: String
+  clientSecret: String
+  scopes: String!
+  requireHttpsMetadata: Boolean!
+  getClaimsFromUserInfoEndpoint: Boolean!
+  emailClaim: String!
+  emailVerifiedClaim: String!
+  givenNameClaim: String!
+  familyNameClaim: String!
+  nameClaim: String!
+  trustEmailWithoutVerifiedClaim: Boolean!
+  autoProvision: Boolean!
+  defaultTenantId: String
+  allowedEmailDomains: String
+  active: Boolean!
+  pendingRestart: Boolean!
+  callbackUrl: String!
+  overriddenFields: [String!]!
+}
+
 type StorageClassDefaultMappingGql {
   storageClassName: String!
   chunkStoreId: UUID!
@@ -1328,6 +1368,31 @@ input SetGcConfigInput {
   dryRun: Boolean
   skipReclaim: Boolean
   retentionHours: Float
+}
+
+input SetSsoProviderInput {
+  key: String!
+  enabled: Boolean
+  displayName: String
+  authority: String
+  clientId: String
+  clientSecret: String
+  scopes: String
+  requireHttpsMetadata: Boolean
+  getClaimsFromUserInfoEndpoint: Boolean
+  emailClaim: String
+  emailVerifiedClaim: String
+  givenNameClaim: String
+  familyNameClaim: String
+  nameClaim: String
+  trustEmailWithoutVerifiedClaim: Boolean
+  autoProvision: Boolean
+  defaultTenantId: String
+  allowedEmailDomains: String
+}
+
+input SetSsoSettingsInput {
+  disablePasswordLoginForNonAdmins: Boolean
 }
 
 input SetStorageClassDefaultMappingsInput {

@@ -16,6 +16,7 @@
 using BinStash.Server.GraphQL.Features.ChunkStores;
 using BinStash.Server.GraphQL.Features.Jobs;
 using BinStash.Server.GraphQL.Features.Instance;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
 using BinStash.Server.GraphQL.Features.StorageClasses;
@@ -81,6 +82,15 @@ public sealed class Mutation
 
     public Task<GcConfigGql> SetGcConfig(SetGcConfigInput input, [Service] InstanceMutationService service)
         => service.SetGcConfigAsync(input);
+
+    public Task<SsoConfigGql> SetSsoProvider(SetSsoProviderInput input, [Service] SsoConfigService service, CancellationToken cancellationToken)
+        => service.SetProviderAsync(input, cancellationToken);
+
+    public Task<SsoConfigGql> DeleteSsoProvider(string key, [Service] SsoConfigService service)
+        => service.DeleteProviderAsync(key);
+
+    public Task<SsoConfigGql> SetSsoSettings(SetSsoSettingsInput input, [Service] SsoConfigService service)
+        => service.SetSettingsAsync(input);
 
     public Task<bool> SetStorageClassDefaultMappings(SetStorageClassDefaultMappingsInput input, [Service] StorageClassMutationService service, CancellationToken cancellationToken)
         => service.SetStorageClassDefaultMappingsAsync(input, cancellationToken);

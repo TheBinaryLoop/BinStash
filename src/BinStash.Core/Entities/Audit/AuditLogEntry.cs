@@ -129,6 +129,31 @@ public static class AuditActions
     /// </summary>
     public const string AuthApiKeyRejected = "auth.api_key.rejected";
 
+    /// <summary>
+    /// A login through an OpenID Connect provider completed and a BinStash session or token was
+    /// issued. Metadata names the provider and how the account was resolved
+    /// (existing link, linked by verified email, or provisioned).
+    /// </summary>
+    public const string AuthSsoLoginSucceeded = "auth.sso.login.succeeded";
+
+    /// <summary>
+    /// An OpenID Connect login reached BinStash but was refused by the linking rules — unverified
+    /// email, disallowed domain, an account that may not be linked implicitly, and so on.
+    /// </summary>
+    public const string AuthSsoLoginFailed = "auth.sso.login.failed";
+
+    /// <summary>The CLI exchanged a one-time SSO code (plus its PKCE verifier) for tokens.</summary>
+    public const string AuthSsoCliTokenIssued = "auth.sso.cli_token.issued";
+
+    /// <summary>A CLI SSO code was presented and refused: expired, replayed, or the verifier did not match.</summary>
+    public const string AuthSsoCliTokenRejected = "auth.sso.cli_token.rejected";
+
+    /// <summary>An IdP identity (issuer + subject) was linked to an existing account by its verified email.</summary>
+    public const string UserExternalLoginLinked = "user.external_login.linked";
+
+    /// <summary>An account was created just-in-time for an IdP identity.</summary>
+    public const string UserSsoProvisioned = "user.sso_provisioned";
+
     public const string UserRegistered = "user.registered";
     public const string UserEmailConfirmed = "user.email_confirmed";
     public const string UserPasswordResetRequested = "user.password.reset_requested";
@@ -200,5 +225,6 @@ public static class AuditActions
     public const string InstanceTenancyConfigChanged = "instance.tenancy_config.changed";
     public const string InstanceDomainConfigChanged = "instance.domain_config.changed";
     public const string InstanceGcConfigChanged = "instance.gc_config.changed";
+    public const string InstanceSsoConfigChanged = "instance.sso_config.changed";
     public const string InstanceStorageDefaultsChanged = "instance.storage_defaults.changed";
 }

@@ -29,6 +29,7 @@ using BinStash.Infrastructure.Templates;
 using BinStash.Server.Auth.ApiKeys;
 using BinStash.Server.Auth.Instance;
 using BinStash.Server.Auth.Repository;
+using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
 using BinStash.Server.Auth.Tokens;
 using BinStash.Server.Configuration;
@@ -45,6 +46,7 @@ using BinStash.Server.GraphQL.Features.Jobs;
 using BinStash.Server.GraphQL.Features.Releases;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.StorageClasses;
 using BinStash.Server.GraphQL.Features.Tenants;
 using BinStash.Server.GraphQL.Features.Traffic;
@@ -106,6 +108,7 @@ public static class Program
         builder.Services.Configure<EmailSettings>(builder.Configuration.GetSection("Email"));
         builder.Services.Configure<AuthSettings>(builder.Configuration.GetSection("Auth"));
         builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("Auth:Jwt"));
+        builder.Services.Configure<OidcSettings>(builder.Configuration.GetSection(OidcSettings.SectionName));
         builder.Services.AddSingleton<IValidateOptions<JwtSettings>, JwtSettingsValidator>();
         builder.Services.AddOptions<JwtSettings>().ValidateOnStart();
         builder.Services.Configure<StorageSettings>(builder.Configuration.GetSection("Storage"));
@@ -152,6 +155,9 @@ public static class Program
         builder.Services.AddTransient<IInstanceEmailTester, EmailSenderImplementation>();
         builder.Services.AddScoped<ITokenService, TokenService>();
         builder.Services.AddScoped<TenantJoinService>();
+        builder.Services.AddScoped<ExternalLoginResolver>();
+        builder.Services.AddSingleton<SsoCliCodeService>();
+        builder.Services.AddMemoryCache();
         builder.Services.AddScoped<ChunkStoreQueryService>();
         builder.Services.AddScoped<ChunkStoreMutationService>();
         builder.Services.AddScoped<ReleaseQueryService>();
@@ -166,6 +172,7 @@ public static class Program
         builder.Services.AddScoped<BackgroundJobService>();
         builder.Services.AddScoped<InstanceMutationService>();
         builder.Services.AddScoped<InstanceQueryService>();
+        builder.Services.AddScoped<SsoConfigService>();
         builder.Services.AddScoped<StorageClassQueryService>();
         builder.Services.AddScoped<StorageClassMutationService>();
         builder.Services.AddScoped<AuditQueryService>();
@@ -293,7 +300,13 @@ public static class Program
 
                 options.Events.OnRedirectToLogin = ctx => { ctx.Response.StatusCode = 401; return Task.CompletedTask; };
                 options.Events.OnRedirectToAccessDenied = ctx => { ctx.Response.StatusCode = 403; return Task.CompletedTask; };
-            });
+            })
+            // One OpenID Connect handler per configured provider. Read once, here: schemes cannot
+            // be re-registered on a running host, so provider wiring changes need a restart (the
+            // admin UI reports when one is pending). See docs/sso-oidc.md.
+            .AddBinStashOidc(
+                builder.Configuration.GetSection(OidcSettings.SectionName).Get<OidcSettings>() ?? new OidcSettings(),
+                builder.Environment.IsDevelopment());
         builder.Services.AddAuthorization(options =>
         {
             options.AddPolicy("Permission:Instance:Admin", p => p.AddRequirements(new InstancePermissionRequirement(InstancePermission.Admin)));

@@ -1,0 +1,47 @@
+fragment SsoProviderConfigDetail on SsoProviderConfigGql {
+  key
+  enabled
+  displayName
+  authority
+  clientId
+  clientSecret
+  scopes
+  requireHttpsMetadata
+  getClaimsFromUserInfoEndpoint
+  emailClaim
+  emailVerifiedClaim
+  givenNameClaim
+  familyNameClaim
+  nameClaim
+  trustEmailWithoutVerifiedClaim
+  autoProvision
+  defaultTenantId
+  allowedEmailDomains
+  active
+  pendingRestart
+  callbackUrl
+  overriddenFields
+}
+
+fragment SsoConfigDetail on SsoConfigGql {
+  disablePasswordLoginForNonAdmins
+  pendingRestart
+  overriddenKeys
+  providers { ...SsoProviderConfigDetail }
+}
+
+query SsoConfig {
+  ssoConfig { ...SsoConfigDetail }
+}
+
+mutation SetSsoProvider($input: SetSsoProviderInput!) {
+  setSsoProvider(input: $input) { ...SsoConfigDetail }
+}
+
+mutation DeleteSsoProvider($key: String!) {
+  deleteSsoProvider(key: $key) { ...SsoConfigDetail }
+}
+
+mutation SetSsoSettings($input: SetSsoSettingsInput!) {
+  setSsoSettings(input: $input) { ...SsoConfigDetail }
+}

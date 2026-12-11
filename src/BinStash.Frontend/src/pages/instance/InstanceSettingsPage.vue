@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { Globe, Mail, Send, Trash2, Users } from '@lucide/vue'
+import { Globe, KeyRound, Mail, Send, Trash2, Users } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
 
 import PageHeader from '@/components/app/PageHeader.vue'
+import SsoSettingsPanel from '@/components/app/SsoSettingsPanel.vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -292,7 +293,15 @@ const secretHint = computed(
           <Trash2 class="size-3.5" />
           Collection
         </TabsTrigger>
+        <TabsTrigger value="sso" class="gap-1.5">
+          <KeyRound class="size-3.5" />
+          Single sign-on
+        </TabsTrigger>
       </TabsList>
+
+      <TabsContent value="sso">
+        <SsoSettingsPanel />
+      </TabsContent>
 
       <TabsContent value="email" class="space-y-4">
         <section class="bg-card hairline space-y-4 rounded-lg p-5">
