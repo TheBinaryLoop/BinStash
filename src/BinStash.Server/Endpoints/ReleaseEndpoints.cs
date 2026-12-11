@@ -73,7 +73,7 @@ public static class ReleaseEndpoints
         return group;
     }
     
-    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ILoggerFactory loggerFactory, CancellationToken ct)
+    private static async Task<IResult> GetReleaseDownloadAsync(Guid tenantId, Guid repoId, Guid id, string? component, string? file, string? target, Guid? diffReleaseId, HttpResponse response, BinStashDbContext db, IChunkStoreService chunkStoreService, IUsageMeteringService meteringService, ITrafficRecorder trafficRecorder, TenantQuotaGuard quota, IOptions<BillingSettings> billingOptions, IAuditLogWriter audit, ILoggerFactory loggerFactory, CancellationToken ct)
     {
         if (!string.IsNullOrEmpty(file) && string.IsNullOrEmpty(component))
             return Results.BadRequest("Component must be specified when requesting a specific file.");
@@ -84,23 +84,32 @@ public static class ReleaseEndpoints
         if (!egressAdmission.IsAllowed)
             return egressAdmission.ToProblem();
 
-        var release = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id);
+        // The route filter authorized the caller for {repoId} in the request's tenant, and nothing
+        // else. Every object served is therefore bound to that repository, and the repository to
+        // the route's tenant, which is also the tenant metered and audited below. A release that
+        // exists elsewhere is answered exactly like one that does not exist at all, so the
+        // response does not confirm that an id is valid somewhere.
+        var repo = await db.Repositories
+            .Include(r => r.ChunkStore)
+            .FirstOrDefaultAsync(r => r.Id == repoId && r.TenantId == tenantId, ct);
+
+        if (repo == null)
+            return Results.NotFound();
+
+        var release = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == id && r.RepoId == repo.Id, ct);
         if (release == null)
             return Results.NotFound();
 
         if (diffReleaseId is not null && diffReleaseId == release.Id)
             return Results.BadRequest("Cannot create a diff release against itself.");
 
-        var diffRelease = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == diffReleaseId);
-        if (diffReleaseId is not null && diffRelease is null)
-            return Results.NotFound("Diff release not found.");
-
-        var repo = await db.Repositories
-            .Include(r => r.ChunkStore)
-            .FirstOrDefaultAsync(r => r.Id == release.RepoId);
-
-        if (repo == null)
-            return Results.NotFound("Repository not found for the release.");
+        Release? diffRelease = null;
+        if (diffReleaseId is not null)
+        {
+            diffRelease = await db.Releases.AsNoTracking().FirstOrDefaultAsync(r => r.Id == diffReleaseId && r.RepoId == repo.Id, ct);
+            if (diffRelease is null)
+                return Results.NotFound("Diff release not found.");
+        }
 
         var variantResult = await ResolveVariantAsync(db, release.Id, target);
         if (variantResult.Error is not null)

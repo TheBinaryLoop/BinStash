@@ -194,7 +194,7 @@ public sealed class IngestContentValidationTests : IDisposable
             new() { Checksum = HashOf(RandomBytes(100)).ToHexString(), Data = bad },
         };
 
-        var result = await InvokeEndpoint("UploadChunksBatchAsync", _repoId, chunks, _db, _store,
+        var result = await InvokeEndpoint("UploadChunksBatchAsync", _repoId, _sessionId, chunks, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), new BufferedTrafficRecorder(), SessionRequest());
 
         StatusOf(result).Should().Be(400);
@@ -395,7 +395,7 @@ public sealed class IngestContentValidationTests : IDisposable
             FileHash = file.FileHash, FileLength = file.Length, ChunkHashes = [file.Chunks[1], file.Chunks[0], file.Chunks[2]]
         }.Serialize();
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(file))));
 
@@ -509,7 +509,7 @@ public sealed class IngestContentValidationTests : IDisposable
         await SeedAsync();
         var bad = Corrupt("wrong-order", StoredFile());
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(bad))));
 
@@ -524,7 +524,7 @@ public sealed class IngestContentValidationTests : IDisposable
         await SeedAsync();
         var file = StoredFile();
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(file))));
 
@@ -537,7 +537,7 @@ public sealed class IngestContentValidationTests : IDisposable
     {
         await SeedAsync();
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(RandomBytes(64))));
 
@@ -582,7 +582,7 @@ public sealed class IngestContentValidationTests : IDisposable
     {
         await SeedAsync();
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync((EmptyFileHash, 0, [])))));
 
@@ -713,7 +713,7 @@ public sealed class IngestContentValidationTests : IDisposable
         await SeedAsync();
         var (file, _) = await FileWithLostChunkAsync();
 
-        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _sessionId, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
             SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(file))));
 
@@ -771,7 +771,7 @@ public sealed class IngestContentValidationTests : IDisposable
         await SeedAsync();
         var chunks = new List<BinStash.Contracts.ChunkStore.ChunkUploadDto> { new() { Checksum = checksum!, Data = RandomBytes(10) } };
 
-        var result = await InvokeEndpoint("UploadChunksBatchAsync", _repoId, chunks, _db, _store,
+        var result = await InvokeEndpoint("UploadChunksBatchAsync", _repoId, _sessionId, chunks, _db, _store,
             new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), new BufferedTrafficRecorder(), SessionRequest());
 
         StatusOf(result).Should().Be(400);

@@ -88,6 +88,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
     private sealed class Harness
     {
         public required Guid TenantId { get; init; }
+        public required Guid RepoId { get; init; }
         public required Guid ReleaseId { get; init; }
         public required FakeStore Store { get; init; }
         public SpyLifetime Lifetime { get; } = new();
@@ -130,7 +131,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         }
 
         await _db.SaveChangesAsync(Ct);
-        return new Harness { TenantId = tenantId, ReleaseId = releaseId, Store = fake };
+        return new Harness { TenantId = tenantId, RepoId = repoId, ReleaseId = releaseId, Store = fake };
     }
 
     private async Task<IResult> DownloadAsync(Harness harness) => await DownloadAsync(harness, diffReleaseId: null);
@@ -149,7 +150,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
             new TenantUsageService(_db), harness.Audit);
 
         return await (Task<IResult>)method!.Invoke(null, [
-            harness.TenantId, harness.ReleaseId, null, null, null, diffReleaseId,
+            harness.TenantId, harness.RepoId, harness.ReleaseId, null, null, null, diffReleaseId,
             httpContext.Response, _db, harness.Store, new NoOpMetering(), new BufferedTrafficRecorder(), quota,
             Options.Create(new BillingSettings()), harness.Audit, NullLoggerFactory.Instance, CancellationToken.None
         ])!;
@@ -293,7 +294,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         (await _db.Chunks.AnyAsync(c => c.Checksum == corrupt, Ct)).Should().BeFalse("the row is what made a publish skip the chunk");
         (await _db.Chunks.CountAsync(Ct)).Should().Be(1, "only the damaged chunk is forgotten");
 
-        var second = await DownloadAsync(new Harness { TenantId = harness.TenantId, ReleaseId = harness.ReleaseId, Store = harness.Store });
+        var second = await DownloadAsync(new Harness { TenantId = harness.TenantId, RepoId = harness.RepoId, ReleaseId = harness.ReleaseId, Store = harness.Store });
         second.Should().BeOfType<ProblemHttpResult>().Which.ProblemDetails.Extensions["objectHash"].Should().Be(corrupt.ToHexString());
     }
 

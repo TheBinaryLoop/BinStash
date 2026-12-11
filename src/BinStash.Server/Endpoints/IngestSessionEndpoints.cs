@@ -125,6 +125,12 @@ public static class IngestSessionEndpoints
 
     private static async Task<IResult> CreateIngestSessionAsync(Guid tenantId, Guid repoId, CreateIngestSessionRequest? body, BinStashDbContext db, TenantQuotaGuard quota, CancellationToken ct)
     {
+        // The repository must be the route tenant's: that is the tenant whose quota is checked
+        // below, and the only one the caller was authorized under. Anything else is "not found".
+        var repo = await db.Repositories.FirstOrDefaultAsync(r => r.Id == repoId && r.TenantId == tenantId, ct);
+        if (repo is null)
+            return Results.Problem("No repo found", statusCode: 404);
+
         // Enforce quota before admitting the write. Covers ingest, the storage switch, and the
         // storage ceiling as it stands right now; finalize checks the ceiling again once the
         // release's real size is known.
@@ -137,11 +143,7 @@ public static class IngestSessionEndpoints
 
         if (body is null)
             return Results.BadRequest("Request body is required.");
-        
-        var repo = await db.Repositories.FindAsync(repoId);
-        if (repo is null)
-            return Results.Problem("No repo found", statusCode: 404);
-        
+
         if (!ReleaseTarget.TryCanonicalize(body.TargetKey, out var targetKey, out var targetError))
             return Results.Problem(targetError, statusCode: 400);
 
@@ -202,7 +204,9 @@ public static class IngestSessionEndpoints
 
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
-        if (repo == null || ingestSession == null)
+        // Also enforced by the session filter; repeated here so the handler never acts on a
+        // session of another repository even if it is mapped without that filter.
+        if (repo == null || ingestSession == null || ingestSession.RepoId != repo.Id)
             return Results.NotFound();
 
         var store = await db.ChunkStores.FindAsync(repo.ChunkStoreId);
@@ -239,15 +243,36 @@ public static class IngestSessionEndpoints
         return Results.Bytes(ChecksumCompressor.TransposeCompress(missingChecksums.Select(x => x.GetBytes()).ToList()), "application/octet-stream");
     }
 
-    private static async Task<IResult> UploadFileDefinitionsBatchAsync(Guid repoId, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, ILoggerFactory loggerFactory, HttpRequest request)
+    /// <summary>
+    /// The session a batch upload names in its <c>X-Ingest-Session-Id</c> header, which must be the
+    /// session in the route.
+    /// </summary>
+    /// <remarks>
+    /// Only the route session is checked by the endpoint filter (it belongs to the route repository,
+    /// which the caller is authorized for). A header naming any other session would let the caller
+    /// advance the state, counters and expiry of a session of a repository — or tenant — they have
+    /// no access to.
+    /// </remarks>
+    private static async Task<(IngestSession? Session, IResult? Error)> ResolveHeaderSessionAsync(HttpRequest request, BinStashDbContext db, Guid repoId, Guid sessionId)
     {
-        // Check for the ingest id header X-Ingest-Session-Id
         if (!request.Headers.TryGetValue("X-Ingest-Session-Id", out var ingestIdHeaders) || !Guid.TryParse(ingestIdHeaders.First(), out var ingestId))
-            return Results.BadRequest("Missing or invalid X-Ingest-Session-Id header.");
-        
-        var ingestSession = await db.IngestSessions.FindAsync(ingestId);
+            return (null, Results.BadRequest("Missing or invalid X-Ingest-Session-Id header."));
+
+        if (ingestId != sessionId)
+            return (null, Results.BadRequest("Invalid X-Ingest-Session-Id header value."));
+
+        var ingestSession = await db.IngestSessions.FirstOrDefaultAsync(s => s.Id == sessionId && s.RepoId == repoId);
         if (ingestSession == null)
-            return Results.BadRequest("Invalid X-Ingest-Session-Id header value.");
+            return (null, Results.BadRequest("Invalid X-Ingest-Session-Id header value."));
+
+        return (ingestSession, null);
+    }
+
+    private static async Task<IResult> UploadFileDefinitionsBatchAsync(Guid repoId, Guid sessionId, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, ILoggerFactory loggerFactory, HttpRequest request)
+    {
+        var (ingestSession, sessionError) = await ResolveHeaderSessionAsync(request, db, repoId, sessionId);
+        if (ingestSession == null)
+            return sessionError!;
         
         if (ingestSession.State == IngestSessionState.Completed || ingestSession.State == IngestSessionState.Failed || ingestSession.State == IngestSessionState.Aborted || ingestSession.State == IngestSessionState.Expired || ingestSession.ExpiresAt < DateTimeOffset.UtcNow)
             return Results.BadRequest("Ingest session is not active.");
@@ -392,7 +417,9 @@ public static class IngestSessionEndpoints
 
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
-        if (repo == null || ingestSession == null)
+        // Also enforced by the session filter; repeated here so the handler never acts on a
+        // session of another repository even if it is mapped without that filter.
+        if (repo == null || ingestSession == null || ingestSession.RepoId != repo.Id)
             return Results.NotFound();
 
         var store = await db.ChunkStores.FindAsync(repo.ChunkStoreId);
@@ -438,7 +465,9 @@ public static class IngestSessionEndpoints
 
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
-        if (repo == null || ingestSession == null)
+        // Also enforced by the session filter; repeated here so the handler never acts on a
+        // session of another repository even if it is mapped without that filter.
+        if (repo == null || ingestSession == null || ingestSession.RepoId != repo.Id)
             return Results.NotFound();
 
         var store = await db.ChunkStores.FindAsync(repo.ChunkStoreId);
@@ -483,17 +512,11 @@ public static class IngestSessionEndpoints
         return Results.Ok();
     }
 
-    private static async Task<IResult> UploadChunksBatchAsync(Guid repoId, List<ChunkUploadDto> chunks, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, ITrafficRecorder trafficRecorder, HttpRequest request)
+    private static async Task<IResult> UploadChunksBatchAsync(Guid repoId, Guid sessionId, List<ChunkUploadDto> chunks, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, ITrafficRecorder trafficRecorder, HttpRequest request)
     {
-        if (!request.Headers.TryGetValue("X-Ingest-Session-Id", out var ingestIdHeaders) ||
-            !Guid.TryParse(ingestIdHeaders.First(), out var ingestId))
-        {
-            return Results.BadRequest("Missing or invalid X-Ingest-Session-Id header.");
-        }
-
-        var ingestSession = await db.IngestSessions.FindAsync(ingestId);
+        var (ingestSession, sessionError) = await ResolveHeaderSessionAsync(request, db, repoId, sessionId);
         if (ingestSession == null)
-            return Results.BadRequest("Invalid X-Ingest-Session-Id header value.");
+            return sessionError!;
 
         if (ingestSession.State == IngestSessionState.Completed ||
             ingestSession.State == IngestSessionState.Failed ||
@@ -625,7 +648,9 @@ public static class IngestSessionEndpoints
     {
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
-        if (repo == null || ingestSession == null)
+        // Also enforced by the session filter; repeated here so the handler never acts on a
+        // session of another repository even if it is mapped without that filter.
+        if (repo == null || ingestSession == null || ingestSession.RepoId != repo.Id)
             return Results.NotFound();
 
         if (ingestSession.State == IngestSessionState.Completed)

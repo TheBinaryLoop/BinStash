@@ -77,7 +77,9 @@ public sealed class RepositoryMutationService
                 throw new GraphQLException($"No storage class with the name '{storageClassName}' was found in this tenant.");
         }
 
-        var storageClass = await _db.StorageClassMappings.FirstOrDefaultAsync(x => x.StorageClassName == storageClassName, ct);
+        // From this tenant's own mappings: class names are per tenant, and the same name in another
+        // tenant may be backed by a different chunk store.
+        var storageClass = allowedStorageClasses.FirstOrDefault(x => x.StorageClassName == storageClassName);
 
         if (storageClass is null)
             throw new GraphQLException($"Storage class with name '{storageClassName}' not found.");
@@ -411,6 +413,10 @@ public sealed class RepositoryMutationService
         var tenantContext = GraphQlAuth.EnsureTenantResolved(_httpContextAccessor);
         var user = _httpContextAccessor.HttpContext?.User ?? throw new GraphQLException("No user context.");
         await GraphQlAuth.EnsureRepositoryPermissionAsync(user, _authorizationService, tenantContext.TenantId, repoId, RepositoryPermission.Admin);
+
+        var repoExists = await _db.Repositories.AnyAsync(r => r.TenantId == tenantContext.TenantId && r.Id == repoId, ct);
+        if (!repoExists)
+            throw new GraphQLException("Repository not found.");
 
         var subject = (SubjectType)subjectType;
 

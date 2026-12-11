@@ -78,6 +78,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         if (ingestSession == null)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
 
+        var repo = await _db.Repositories.FindAsync(repoId);
+        if (repo == null)
+            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
+
+        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
+
+        if (!authResult.Succeeded)
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
+
+        // The session must be the repository's. Write on one repository says nothing about another
+        // repository's session, which this call would otherwise advance, count into and keep alive.
+        if (ingestSession.RepoId != repo.Id)
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
+
         if (ingestSession.State is IngestSessionState.Completed
             or IngestSessionState.Failed
             or IngestSessionState.Aborted
@@ -89,15 +103,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (ingestSession.State == IngestSessionState.Created)
             ingestSession.State = IngestSessionState.InProgress;
-
-        var repo = await _db.Repositories.FindAsync(repoId);
-        if (repo == null)
-            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
-
-        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
-
-        if (!authResult.Succeeded)
-            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
 
         var store = await _db.ChunkStores.FindAsync(repo.ChunkStoreId);
         if (store == null)
@@ -287,6 +292,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         if (ingestSession == null)
             throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
 
+        var repo = await _db.Repositories.FindAsync(repoId);
+        if (repo == null)
+            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
+
+        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
+
+        if (!authResult.Succeeded)
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
+
+        // The session must be the repository's. Write on one repository says nothing about another
+        // repository's session, which this call would otherwise advance, count into and keep alive.
+        if (ingestSession.RepoId != repo.Id)
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid ingest session id."));
+
         if (ingestSession.State is IngestSessionState.Completed
             or IngestSessionState.Failed
             or IngestSessionState.Aborted
@@ -298,15 +317,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (ingestSession.State == IngestSessionState.Created)
             ingestSession.State = IngestSessionState.InProgress;
-        
-        var repo = await _db.Repositories.FindAsync(repoId);
-        if (repo == null)
-            throw new RpcException(new Status(StatusCode.NotFound, "Repository not found."));
-
-        var authResult = await AuthChecker.CheckRepositoryPermissionAsync(http.User, _authorizationService, repo.TenantId, repo.Id, RepositoryPermission.Write);
-
-        if (!authResult.Succeeded)
-            throw new RpcException(new Status(StatusCode.PermissionDenied, "Insufficient permissions for repository."));
 
         var store = await _db.ChunkStores.FindAsync(repo.ChunkStoreId);
         if (store == null)

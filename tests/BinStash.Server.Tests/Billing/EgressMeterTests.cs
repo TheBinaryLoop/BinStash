@@ -37,6 +37,7 @@ file sealed class NoOpAuditLogWriter : IAuditLogWriter
 public class EgressMeterTests : IDisposable
 {
     private readonly BinStashDbContext _db;
+    private Guid _repoId;
 
     public EgressMeterTests()
     {
@@ -72,6 +73,7 @@ public class EgressMeterTests : IDisposable
         var stubChunkStore = new StubChunkStoreService();
         var task = (Task<IResult>)method!.Invoke(null, [
             tenantId,
+            _repoId,
             releaseId,
             null,           // component
             null,           // file
@@ -206,6 +208,7 @@ public class EgressMeterTests : IDisposable
         _db.ReleaseVariants.Add(variant);
         await _db.SaveChangesAsync(TestContext.Current.CancellationToken);
 
+        _repoId = repoId;
         return (tenantId, releaseId);
     }
 
@@ -222,6 +225,7 @@ public class EgressMeterTests : IDisposable
 
         var result = await (Task<IResult>)method!.Invoke(null, [
             tenantId,
+            _repoId,
             releaseId,
             null,           // component
             null,           // file
