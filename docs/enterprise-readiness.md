@@ -121,7 +121,9 @@ The two genuinely architectural pieces. They are independent and can run in para
 to a filesystem path with a memory-mapped LSM index and a process-local handle cache. Two
 server replicas cannot safely share one store, and capacity is capped at one volume.
 
-The CLI already advertises a backend that does not exist: `--type` help says `(Local, S3)`.
+The CLI's `chunk-store add --type` help used to advertise `(Local, S3)`; it now lists `Local`
+only, and any other value is rejected with the valid choices. Keep the help in step with
+`ChunkStoreType` when a second backend lands.
 
 This is not an adapter. The pack/idx design translates, but the LSM index, the 4 GiB rotation
 and the atomic temp-then-rename all assume POSIX semantics. Expect to rework the index layer,
@@ -200,15 +202,15 @@ employee's active tokens.
 
 ### Documentation
 
-`README.md` links `docs/architecture.md`, `docs/cli-reference.md`, `docs/file-format.md`,
-`docs/performance.md` and `docs/faq.md`. This file is currently the only thing in `docs/`.
-Also absent: install guide, ops runbook, security whitepaper, `SECURITY.md`, `CONTRIBUTING.md`,
+`README.md` no longer links the `docs/architecture.md`, `docs/cli-reference.md`,
+`docs/file-format.md`, `docs/performance.md` and `docs/faq.md` pages it used to promise; none of
+them were ever written, and the CLI reference is `--help` for now. Also absent: install guide, ops runbook, security whitepaper, `SECURITY.md`, `CONTRIBUTING.md`,
 `CHANGELOG.md`.
 
 ### Commercial and legal
 
-`LICENSE-COMMERCIAL.md` is a stub with a placeholder contact address (`lukas.essmann@example.com`,
-mirrored in `README.md`). There is no license-key or entitlement mechanism for **paid
+`LICENSE-COMMERCIAL.md` is a short notice with a contact address (also in `README.md`), not
+actual licence terms. There is no license-key or entitlement mechanism for **paid
 self-hosted** — the billing plugin is a SaaS metering path, not an entitlement check — so there
 is currently no way to sell or enforce a commercial on-premises licence. No ToS, DPA, privacy
 policy, SLA, sub-processor list or security whitepaper.
