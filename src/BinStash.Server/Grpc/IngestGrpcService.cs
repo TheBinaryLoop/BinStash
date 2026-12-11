@@ -32,7 +32,6 @@ using Grpc.Core;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Npgsql;
 using ZstdNet;
 
 namespace BinStash.Server.Grpc;
@@ -179,9 +178,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 // DATA_LOSS, not INVALID_ARGUMENT: the store lost data the client had every reason to
                 // believe was there. The trailer tells a current client that re-uploading the listed
                 // chunks (they are now reported missing again) and retrying will succeed.
-                if (!lost.CanBeRepairedByUpload)
-                    throw new RpcException(new Status(StatusCode.Internal, lost.Describe()));
-
                 throw new RpcException(
                     new Status(StatusCode.DataLoss, lost.Describe()),
                     new Metadata { { LostChunks.TrailerKey, lost.ListedHex() } });
@@ -207,18 +203,16 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
                 if (!storeResult.WasNew)
                 {
-                    // The address was taken, so the store kept what it had. That blob predates
-                    // this check or came from a crashed request; adopt it only if it is valid too.
+                    // The address was taken by an intact entry (a damaged one would have been
+                    // replaced by the write). That blob predates this check or came from a crashed
+                    // request; adopt it only if it is valid too, and otherwise replace it with the
+                    // definition just validated.
                     var storedError = await IngestContentValidator.ValidateStoredFileDefinitionAsync(
                         _chunkStoreService, store, fileHash, blob, context.CancellationToken);
-                    if (storedError is not null)
+                    if (storedError is not null &&
+                        await IngestContentValidator.TryReplaceStoredFileDefinitionAsync(_chunkStoreService, store, fileHash, blob, storedError, _logger) is { } replaceError)
                     {
-                        _logger.LogError(
-                            "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): the stored file definition {FileHash} is invalid " +
-                            "and cannot be replaced by a re-upload: {Reason}",
-                            store.Name, store.Id, fileHash.ToHexString(), storedError);
-                        throw new RpcException(new Status(StatusCode.Internal,
-                            $"The chunk store already holds an invalid file definition for {fileHash.ToHexString()}; it cannot be replaced by an upload."));
+                        throw new RpcException(new Status(StatusCode.Internal, replaceError));
                     }
                 }
 
@@ -249,34 +243,19 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         ingestSession.LastUpdatedAt = DateTimeOffset.UtcNow;
         ingestSession.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
 
+        // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
+        // behind would let a later reclaim pass delete bytes this session now depends on.
         if (fileDefinitionsToAdd.Count > 0)
         {
-            _db.FileDefinitions.AddRange(fileDefinitionsToAdd);
-
-            // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
-            // behind would let a later reclaim pass delete bytes this session now depends on.
             await _quarantine.ResurrectAsync(
                 store.Id, GcObjectCategory.FileDefinition,
                 fileDefinitionsToAdd.Select(static f => f.Checksum).ToList(),
                 context.CancellationToken);
         }
 
-        try
-        {
-            await _db.SaveChangesAsync(context.CancellationToken);
-        }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            _db.ChangeTracker.Clear();
-
-            var reloaded = await _db.IngestSessions.FindAsync([ingestId], context.CancellationToken);
-            if (reloaded != null)
-            {
-                reloaded.LastUpdatedAt = DateTimeOffset.UtcNow;
-                reloaded.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
-                await _db.SaveChangesAsync(context.CancellationToken);
-            }
-        }
+        // A concurrent session that catalogued the same definition first is not an error, and must
+        // not cost this call its other rows (see CatalogueRows).
+        await CatalogueRows.SaveWithFileDefinitionRowsAsync(_db, fileDefinitionsToAdd, context.CancellationToken);
 
         return new UploadFileDefinitionsReply
         {
@@ -355,8 +334,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         // unreferenced object (its interplay with a concurrent re-upload is F09 in
         // docs/data-integrity-assessment.md, not specific to this path). Holding a whole call in
         // memory to make it atomic would buy nothing over that and cost a call's worth of chunk
-        // data in RAM. The unique-violation fallback below errs the same way: it drops this call's
-        // rows rather than ever writing one without bytes.
+        // data in RAM. Rows are inserted conflict-tolerantly at the end (CatalogueRows), so a row
+        // another session wrote first never costs this call the rest of its rows.
         const int batchSize = 64;
         var pendingBatch = new List<(Hash32 Hash, byte[] Data)>(batchSize);
 
@@ -457,30 +436,17 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
         if (chunksToAdd.Count > 0)
         {
-            _db.Chunks.AddRange(chunksToAdd);
-
             await _quarantine.ResurrectAsync(
                 store.Id, GcObjectCategory.Chunk,
                 chunksToAdd.Select(static c => c.Checksum).ToList(),
                 context.CancellationToken);
         }
 
-        try
-        {
-            await _db.SaveChangesAsync(context.CancellationToken);
-        }
-        catch (DbUpdateException ex) when (ex.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation })
-        {
-            _db.ChangeTracker.Clear();
-
-            var reloaded = await _db.IngestSessions.FindAsync([ingestId], context.CancellationToken);
-            if (reloaded != null)
-            {
-                reloaded.LastUpdatedAt = DateTimeOffset.UtcNow;
-                reloaded.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
-                await _db.SaveChangesAsync(context.CancellationToken);
-            }
-        }
+        // Rows another session inserted first (two builds uploading the same chunks) are skipped;
+        // every other row of this call, the session counters and the quarantine lifts are kept.
+        // This used to drop all of them on the first unique violation, leaving this call's bytes
+        // without rows and failing finalize.
+        await CatalogueRows.SaveWithChunkRowsAsync(_db, chunksToAdd, context.CancellationToken);
 
         return new UploadChunksReply
         {

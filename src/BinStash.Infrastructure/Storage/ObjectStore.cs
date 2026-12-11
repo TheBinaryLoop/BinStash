@@ -271,6 +271,39 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         return await lease.Handler.ContainsAsync(Hash32.FromHexString(hashHex)).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The chunks among <paramref name="hashes"/> the store cannot serve, decided from the index
+    /// and pack file lengths alone — no pack entry is read (see
+    /// <see cref="IndexedPackFileHandler.FindNotStoredAsync"/>). Lookups are grouped by bucket, so
+    /// each bucket handler is leased once per call, and buckets are visited in parallel.
+    /// </summary>
+    /// <remarks>
+    /// The lookups themselves take microseconds; what costs is opening a bucket that is not in the
+    /// handler cache (loading its index, validating its append-pack tail). A release of tens of
+    /// thousands of chunks touches nearly all 4096 chunk buckets, far more than the cache holds,
+    /// so the opens dominate and are spread over the cores.
+    /// </remarks>
+    public async Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(hashes);
+
+        var buckets = hashes.Distinct().GroupBy(static h => h.ToHexString()[..3], StringComparer.Ordinal).ToList();
+        var notStored = new ConcurrentBag<Hash32>();
+
+        await Parallel.ForEachAsync(buckets,
+            new ParallelOptions { MaxDegreeOfParallelism = LookupParallelism, CancellationToken = ct },
+            async (bucket, token) =>
+            {
+                using var lease = await AcquireChunkHandlerAsync(bucket.Key, token).ConfigureAwait(false);
+                foreach (var hash in await lease.Handler.FindNotStoredAsync(bucket, token).ConfigureAwait(false))
+                    notStored.Add(hash);
+            }).ConfigureAwait(false);
+
+        return notStored.ToList();
+    }
+
+    private static int LookupParallelism => Math.Clamp(Environment.ProcessorCount, 2, 16);
+
     public async Task<bool> RebuildStorageWithProgressAsync(IProgress<bool> progress, CancellationToken cancellationToken)
     {
         _rebuildFailures.Clear();
@@ -554,6 +587,23 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         using var lease = await AcquireFileDefHandlerAsync(prefix).ConfigureAwait(false);
         var (wasNew, written) = await lease.Handler.WriteIndexedDataAsync(fileHash, blob).ConfigureAwait(false);
         return (fileHash, wasNew, written);
+    }
+
+    /// <summary>
+    /// Replaces the stored file definition for the file <paramref name="blob"/> describes with
+    /// <paramref name="blob"/>, even though the stored one is an intact entry.
+    /// </summary>
+    /// <remarks>
+    /// Only for a caller that has proven the stored definition does not reassemble to its file
+    /// and that <paramref name="blob"/> does (the ingest paths do both before calling this). A
+    /// damaged entry needs no such proof: <see cref="WriteFileDefinitionAsync"/> repairs it.
+    /// </remarks>
+    /// <returns>Whether a new entry was written (identical bytes are not stored twice).</returns>
+    public async Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> blob, string reason)
+    {
+        var fileHash = FileDefinitionRecord.Deserialize(blob.Span).FileHash;
+        using var lease = await AcquireFileDefHandlerAsync(fileHash.ToHexString()[..3]).ConfigureAwait(false);
+        return await lease.Handler.ReplaceIndexedDataAsync(fileHash, blob, reason).ConfigureAwait(false);
     }
 
     /// <summary>

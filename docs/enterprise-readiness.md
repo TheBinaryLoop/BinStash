@@ -71,6 +71,10 @@ stated RPO/RTO. Until a restore has actually been performed, assume it does not 
 why a live copy is not safe with the current code. It was rehearsed end to end on the dev harness
 (byte-identical downloads after a full destroy and restore). Still open: a rehearsal on the
 pilot's Linux/systemd host, and a lower-downtime (snapshot-based) variant for large stores.
+`backup.ps1` takes the same exclusive store lock the server holds (`.binstash.lock`), so it
+refuses to copy a store a running server has open, and no server can open the store mid-copy.
+After a restore, run the read-only *Verify* chunk-store job: it checks every pack entry and
+index entry and names the releases affected by any damage (data-integrity assessment F15, F16).
 
 ### Deployment artifacts
 
@@ -89,19 +93,32 @@ One Windows Jenkins pipeline, no container build or publish stage, no release ar
 
 ### Tests
 
-There are no integration or end-to-end tests. `Server.Tests` uses EF Core InMemory, which
+There are no integration or end-to-end tests in CI. `Server.Tests` uses EF Core InMemory, which
 **does not reproduce Npgsql query translation** — this has already cost one runtime failure
 that a full green suite did not catch (a projection into a named type before `GroupBy`). The
 on-disk format has no round-trip test across versions, and nothing exercises CLI → gRPC → pack
 → download end to end.
 
-Wanted: a Testcontainers-backed PostgreSQL suite for anything that issues a query, and one
-end-to-end ingest/download test.
+**Status (2026-12-11):**
+- **PostgreSQL.** The first PostgreSQL-backed tests exist:
+  `Ingest/CatalogueRowConflictTests.Postgres_*` create and drop a scratch database. They run
+  only when `BINSTASH_TEST_POSTGRES` names a server and are skipped otherwise, which today
+  includes CI.
+- **CLI.** A `BinStash.Cli.Tests` project now exists and runs in the Jenkins test stage.
+- **Storage.** The store's crash and damage handling has on-disk regression tests: torn tails,
+  degraded buckets, rebuild over damage, repair by re-upload, GC compaction over damage, and pack
+  rewrite.
+- **End to end.** The data-integrity fixes were verified against a real server, PostgreSQL and
+  the CLI by hand (see the data-integrity assessment). That run is not automated.
+
+Wanted: run the PostgreSQL tests in CI (Testcontainers, or a service container), extend them to
+anything that issues a query, and one automated end-to-end ingest/download test.
 
 ### Loose ends
 
 - `BinStash.StoreMigration` is not in `BinStash.slnx`, so the tool the backward-compatibility
-  guarantee depends on is neither built nor tested by CI.
+  guarantee depends on is neither built nor tested by CI. It does take the store lock for its
+  whole run, so it can no longer touch a store a server holds.
 - REST paths are unversioned and gRPC has no version negotiation. `VersionGateMiddleware`
   forces CLI upgrades but there is no reciprocal "server supports CLI N-1" contract.
 - Migrations auto-apply at startup with no down-path, so rollback after a schema change is
@@ -131,7 +148,15 @@ not just implement `IChunkStoreStorage`.
 
 ### 3b. Multi-replica readiness
 
-Nothing coordinates today — no leader election, no advisory locks, no distributed anything.
+Almost nothing coordinates today — no leader election, no distributed anything. Two narrow
+exceptions:
+- A local chunk store is held exclusively by one process (`.binstash.lock`). A second replica
+  pointed at the same store refuses to start instead of corrupting it.
+- `ChunkStoreJobGate` checks and inserts GC, rebuild, verify and release-upgrade jobs under a
+  PostgreSQL advisory lock, so two replicas cannot queue conflicting maintenance jobs for one
+  store.
+
+Neither makes multiple replicas work; they only make the failure loud.
 
 | Component | Failure with two or more replicas |
 |---|---|

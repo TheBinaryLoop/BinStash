@@ -54,7 +54,10 @@ public sealed class ChunkStoreDegradedStateTests : IDisposable
 
         await using var store = _fx.NewStore(TinyPackSize);
         (await _fx.TryRead(store, payloads[8])).Should().Be("OK", "reads still serve what the loaded index resolves");
-        (await _fx.TryRead(store, payloads[0])).Should().StartWith("KeyNotFoundException");
+        (await _fx.TryRead(store, payloads[0])).Should().StartWith("IncompleteIndexException",
+            "the chunk may be in the segment that did not load, so the miss must not read as a loss");
+        (await store.FindChunksNotStoredAsync([StoreFixture.HashOf(payloads[0])], Ct)).Should().BeEmpty(
+            "an index-only check must not report a loss it cannot see");
         store.Integrity.DegradedBuckets.Should().ContainKey($"chunks/{prefix}")
             .WhoseValue.Should().Contain("could not be loaded");
 
@@ -150,6 +153,19 @@ public sealed class ChunkStoreDegradedStateTests : IDisposable
         during.Should().Be("OK");
         store.Integrity.DegradedBuckets.Should().ContainKey($"chunks/{prefix}")
             .WhoseValue.Should().Contain("IOException");
+
+        string missDuringLock;
+        IReadOnlyList<BinStash.Contracts.Hashing.Hash32> notStoredDuringLock;
+        using (new FileStream(seg, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            missDuringLock = await _fx.TryRead(store, payloads[0]);
+            notStoredDuringLock = await store.FindChunksNotStoredAsync([StoreFixture.HashOf(payloads[0])], Ct);
+        }
+
+        missDuringLock.Should().StartWith("IncompleteIndexException", "a sharing violation is not a lost chunk");
+        notStoredDuringLock.Should().BeEmpty("nothing may drop a catalogue row on a transient lock");
+
+        await Task.Delay(TimeSpan.FromMilliseconds(1100), Ct); // read misses re-check the segment files at most once a second
 
         (await _fx.TryRead(store, payloads[0])).Should().Be("OK", "the lock is gone, the miss reloads the segment");
         store.Integrity.DegradedBuckets.Should().ContainKey($"chunks/{prefix}", "only a rebuild proves the index whole");

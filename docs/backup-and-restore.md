@@ -86,6 +86,10 @@ run at any time, and:
    after its `.pack`, the log can point past the end of the copied pack. After restore, the
    dedup fast path (`TryFindInIndex`) then reports a chunk as already present when its bytes are
    not there. A re-upload would be silently skipped, and that is corruption.
+   (Since 2026-12-11 the consequence is milder. Opening the bucket drops a log record that points
+   past the pack end. The next publish of the content reports the chunk missing, and the upload
+   stores it again instead of deduplicating; see data-integrity-assessment.md, F13 and F14. A live
+   copy is still not a supported backup.)
 3. **Files are deleted underneath the copy.** GC copy-forward compaction retires and later
    unlinks pack files (`PurgeObsoletePacksAsync`, `.retired` markers). LSM compaction deletes
    merged segments (`CompactLevelAsync`). GC deletes unreferenced `.rdef` files

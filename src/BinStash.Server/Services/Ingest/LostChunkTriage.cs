@@ -22,8 +22,9 @@ namespace BinStash.Server.Services.Ingest;
 
 /// <summary>A chunk a file definition names that the store could not produce.</summary>
 /// <param name="NotIndexed">
-/// The store's index has no entry for it. Only then does uploading it again put the bytes back;
-/// otherwise the index still points at data that is gone, and an upload is deduplicated against it.
+/// The store's index has no entry for it; otherwise the index points at data that is gone or
+/// damaged. Either way an upload of the chunk repairs it: a damaged entry is replaced by a fresh
+/// copy rather than deduplicated against (F14). Kept for the log message.
 /// </param>
 internal readonly record struct MissingChunk(Hash32 Hash, bool NotIndexed);
 
@@ -50,18 +51,17 @@ internal sealed record FileDefinitionCheck(string? Error, IReadOnlyList<MissingC
 /// skip it the same way.
 /// </para>
 /// <para>
-/// For a lost chunk whose index entry is gone, the catalogue row is the only thing standing
-/// between the client and a repair: it is deleted here, so <c>chunks/missing</c> reports the chunk
-/// again and the client's upload stores it as new. A chunk that is still indexed but whose data is
-/// gone keeps its row — an upload would be deduplicated against the dead entry and repair nothing
-/// (F14), so that needs an administrator.
+/// For a lost chunk the catalogue row is the only thing standing between the client and a repair:
+/// it is deleted here, so <c>chunks/missing</c> reports the chunk again and the client's upload
+/// stores it. That holds whether the index entry is gone or still points at data that is missing
+/// or damaged — the store replaces a damaged entry with the uploaded copy instead of deduplicating
+/// against it (F14).
 /// </para>
 /// <para>
-/// The store is not asked on every <c>chunks/missing</c> query instead: the only way to know a
-/// chunk is there without an index-only lookup (which the pack layer does not offer) is to read it,
-/// and that would read back every already-stored chunk of every release on every publish. The
-/// definition check already reads each chunk of each new definition, so it finds lost chunks at no
-/// extra cost.
+/// This catches damage the index cannot show (a corrupt entry), because the definition check reads
+/// every chunk of every new definition anyway. Chunks the index has lost are also caught earlier,
+/// without reading them, by <see cref="StoredContentCheck"/> in <c>files/missing</c> and
+/// <c>chunks/missing</c>.
 /// </para>
 /// </remarks>
 internal static class LostChunkTriage
@@ -71,8 +71,8 @@ internal static class LostChunkTriage
 
     /// <summary>
     /// Splits <paramref name="missing"/> by whether the catalogue lists the chunk. For catalogued
-    /// chunks the store lost, logs an integrity error and removes the stale catalogue rows of those
-    /// that a re-upload can repair; the removal is saved before this returns.
+    /// chunks the store lost, logs an integrity error and removes their stale catalogue rows; the
+    /// removal is saved before this returns.
     /// </summary>
     /// <returns>
     /// <c>null</c> when the catalogue lists none of them — the client simply did not upload them;
@@ -105,36 +105,22 @@ internal static class LostChunkTriage
         if (rows.Count == 0)
             return null;
 
-        var reuploadable = rows.Where(r => byHash[r.Checksum].NotIndexed).ToList();
-        var unrecoverable = rows.Where(r => !byHash[r.Checksum].NotIndexed).Select(r => r.Checksum).ToList();
+        var notIndexed = rows.Where(r => byHash[r.Checksum].NotIndexed).Select(r => r.Checksum).ToList();
+        var unreadable = rows.Where(r => !byHash[r.Checksum].NotIndexed).Select(r => r.Checksum).ToList();
 
         logger.LogError(
-            "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): {LostCount} chunk(s) listed in the catalogue are missing " +
+            "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): {LostCount} chunk(s) listed in the catalogue cannot be read " +
             "from the store, found while validating file definitions of ingest session {IngestSessionId} (repository {RepositoryId}). " +
-            "{ReuploadableCount} are no longer indexed; their catalogue rows are removed so the client re-uploads them: {ReuploadableChunks}. " +
-            "{UnrecoverableCount} are still indexed but their data is gone and need an administrator: {UnrecoverableChunks}.",
+            "{NotIndexedCount} are no longer indexed: {NotIndexedChunks}. {UnreadableCount} are indexed but their data is missing or damaged: " +
+            "{UnreadableChunks}. Their catalogue rows are removed so the client uploads them again, which stores fresh copies.",
             store.Name, store.Id, rows.Count, ingestSessionId, repositoryId,
-            reuploadable.Count, Describe(reuploadable.Select(r => r.Checksum)),
-            unrecoverable.Count, Describe(unrecoverable));
+            notIndexed.Count, Describe(notIndexed), unreadable.Count, Describe(unreadable));
 
-        if (reuploadable.Count > 0)
-        {
-            db.Chunks.RemoveRange(reuploadable);
-            try
-            {
-                await db.SaveChangesAsync(ct);
-            }
-            catch (DbUpdateConcurrencyException ex)
-            {
-                // Another session (a build matrix publishing the same content) found the same lost
-                // chunk and removed its row first. Gone is what both wanted.
-                foreach (var entry in ex.Entries)
-                    entry.State = EntityState.Detached;
-                await db.SaveChangesAsync(ct);
-            }
-        }
+        // Another session (a build matrix publishing the same content) may have removed some of
+        // the same rows first; gone is what both wanted.
+        await CatalogueRows.ForgetChunksAsync(db, store.Id, rows.Select(static r => r.Checksum).ToList(), ct);
 
-        return new LostChunks(reuploadable.Select(r => r.Checksum).ToList(), unrecoverable);
+        return new LostChunks(rows.Select(static r => r.Checksum).ToList());
     }
 
     private static string Describe(IEnumerable<Hash32> hashes)
@@ -151,8 +137,7 @@ internal static class LostChunkTriage
 
 /// <summary>Catalogued chunks the store lost.</summary>
 /// <param name="Reuploadable">Rows removed; uploading the chunk again repairs it.</param>
-/// <param name="Unrecoverable">Still indexed with their data gone; rows kept, an administrator must repair the store.</param>
-internal sealed record LostChunks(IReadOnlyList<Hash32> Reuploadable, IReadOnlyList<Hash32> Unrecoverable)
+internal sealed record LostChunks(IReadOnlyList<Hash32> Reuploadable)
 {
     /// <summary>
     /// gRPC trailer (and REST problem extension) listing re-uploadable lost chunks, lowercase hex,
@@ -164,16 +149,10 @@ internal sealed record LostChunks(IReadOnlyList<Hash32> Reuploadable, IReadOnlyL
     /// <summary>At most this many hashes are listed; the client re-asks <c>chunks/missing</c> anyway.</summary>
     public const int MaxListed = 64;
 
-    public bool CanBeRepairedByUpload => Unrecoverable.Count == 0;
-
     public string ListedHex() => string.Join(',', Reuploadable.Take(MaxListed).Select(h => h.ToHexString()));
 
     public string Describe()
-        => CanBeRepairedByUpload
-            ? $"{Reuploadable.Count} chunk(s) this definition needs were lost by the server's chunk store (for example " +
-              $"{Reuploadable[0].ToHexString()}). This is a server-side fault, not a client error; it has been logged. " +
-              "The chunks are now reported as missing again: upload them and retry."
-            : $"{Unrecoverable.Count} chunk(s) this definition needs are listed by the server but their stored data is gone " +
-              $"(for example {Unrecoverable[0].ToHexString()}). This is a server-side fault that an upload cannot repair; " +
-              "it has been logged and an administrator must repair the chunk store.";
+        => $"{Reuploadable.Count} chunk(s) this definition needs were lost or damaged by the server's chunk store (for example " +
+           $"{Reuploadable[0].ToHexString()}). This is a server-side fault, not a client error; it has been logged. " +
+           "The chunks are now reported as missing again: upload them and retry.";
 }

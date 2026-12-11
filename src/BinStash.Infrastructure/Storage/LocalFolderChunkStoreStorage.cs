@@ -64,6 +64,14 @@ public class LocalFolderChunkStoreStorage : IChunkStoreStorage, IDisposable, IAs
     public Task<bool> ContainsChunkAsync(string hashHex) => _objectStore.ContainsChunkAsync(hashHex);
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)
+        => _objectStore.FindChunksNotStoredAsync(hashes, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> recordBlob, string reason)
+        => _objectStore.ReplaceFileDefinitionAsync(recordBlob, reason);
+
+    /// <inheritdoc/>
     public IChunkStoreGarbageCollector? GarbageCollector => _objectStore.GarbageCollector;
     
     public async Task<(bool Success, bool WasNew, int BytesWritten)> StoreChunkAsync(string key, ReadOnlyMemory<byte> data)

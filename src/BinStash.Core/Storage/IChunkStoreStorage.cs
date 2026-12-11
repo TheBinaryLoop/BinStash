@@ -102,6 +102,23 @@ public interface IChunkStoreStorage
     Task<bool> ContainsChunkAsync(string hashHex)
         => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
 
+    /// <summary>
+    /// The chunks among <paramref name="hashes"/> the store cannot serve, decided without reading
+    /// any chunk: not indexed, or indexed into a pack that is missing or too short. Damage inside an
+    /// entry is not visible to this check.
+    /// </summary>
+    Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)
+        => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
+
+    /// <summary>
+    /// Replaces the stored file definition for the file <paramref name="recordBlob"/> describes,
+    /// although the stored one is intact as bytes. Only for a caller that has proven the stored
+    /// definition does not reassemble to its file and that <paramref name="recordBlob"/> does.
+    /// </summary>
+    /// <returns>Whether a new entry was written.</returns>
+    Task<bool> ReplaceFileDefinitionAsync(ReadOnlyMemory<byte> recordBlob, string reason)
+        => throw new NotSupportedException("This chunk-store backend cannot replace a stored file definition.");
+
     Task<Dictionary<string, object>> GetStorageStatsAsync();
 
     /// <summary>

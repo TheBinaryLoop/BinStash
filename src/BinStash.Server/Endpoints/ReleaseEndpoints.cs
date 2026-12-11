@@ -158,12 +158,7 @@ public static class ReleaseEndpoints
                 try
                 {
                     // Verified by the store: a record that describes another file is rejected.
-                    var fileDefinitionBlob = await chunkStoreService.RetrieveFileDefinitionAsync(
-                        repo.ChunkStore,
-                        contentKey.ToHexString());
-
-                    if (fileDefinitionBlob == null)
-                        throw new FileNotFoundException($"File definition for storage key {contentKey.ToHexString()} not found in the chunk store.");
+                    var fileDefinitionBlob = await ReadFileDefinitionAsync(chunkStoreService, repo.ChunkStore, contentKey);
 
                     var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
                     storageKeyToFileHash[contentKey] = record.FileHash;
@@ -204,6 +199,7 @@ public static class ReleaseEndpoints
         catch (ContentIntegrityException ex)
         {
             LogIntegrityFailure(logger, ex, repo, release, target: null);
+            await ForgetDamagedObjectAsync(db, repo, ex, logger);
             return IntegrityProblem(ex);
         }
 
@@ -218,16 +214,11 @@ public static class ReleaseEndpoints
 
         var chunkInfoMap = chunkInfos.ToDictionary(c => c.Checksum, c => c.Length);
 
-        foreach (var (_, chunkList) in fileChunkMap)
-        {
-            for (var i = 0; i < chunkList.Count; i++)
-            {
-                if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
-                    throw new FileNotFoundException("Chunk info not found in the database.");
-
-                chunkList[i] = (chunkList[i].Hash, chunkLength);
-            }
-        }
+        // A full download needs no chunk lengths from the catalogue (every chunk is read and
+        // verified as it is streamed), so a chunk whose row was removed after a failed read is
+        // simply read again: if it is intact after all — the earlier failure was an index that
+        // has since been rebuilt — the release downloads; if not, the read reports it.
+        FillChunkLengths(fileChunkMap.Values, chunkInfoMap, requireAll: false);
 
         Debug.WriteLine($"[ReleaseDownload] Built file-chunk map with {uniqueChunks.Count} unique chunks (in {sw.ElapsedMilliseconds} ms)");
         sw.Stop();
@@ -289,7 +280,7 @@ public static class ReleaseEndpoints
             streamFailure = new InvalidOperationException("The download could not be completed after streaming had started.");
 
         if (streamFailure is not null)
-            return HandleStreamFailure(streamFailure);
+            return await HandleStreamFailureAsync(streamFailure);
 
         servedToCompletion = true;
         }
@@ -338,13 +329,14 @@ public static class ReleaseEndpoints
         // still say so; after that it cannot, and the only honest signal left is to abort the
         // connection — a client then sees a failed transfer instead of a short file that ended
         // "successfully".
-        IResult HandleStreamFailure(Exception ex)
+        async Task<IResult> HandleStreamFailureAsync(Exception ex)
         {
             var nothingSent = countingBody.BytesWritten == 0 && !response.HasStarted;
 
             if (ex is ContentIntegrityException integrity)
             {
                 LogIntegrityFailure(logger, integrity, repo, release, currentEntry);
+                await ForgetDamagedObjectAsync(db, repo, integrity, logger);
                 if (nothingSent)
                     return IntegrityProblem(integrity);
             }
@@ -418,12 +410,7 @@ public static class ReleaseEndpoints
                     await throttler.WaitAsync();
                     try
                     {
-                        var fileDefinitionBlob = await chunkStoreService.RetrieveFileDefinitionAsync(
-                            repo.ChunkStore,
-                            contentHash.ToHexString());
-
-                        if (fileDefinitionBlob == null)
-                            throw new FileNotFoundException($"File definition for storage key {contentHash.ToHexString()} not found in the chunk store.");
+                        var fileDefinitionBlob = await ReadFileDefinitionAsync(chunkStoreService, repo.ChunkStore, contentHash);
 
                         var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
                         diffStorageKeyToFileHash[contentHash] = record.FileHash;
@@ -456,16 +443,7 @@ public static class ReleaseEndpoints
             foreach (var chunk in diffChunkInfos)
                 chunkInfoMap[chunk.Checksum] = chunk.Length;
 
-            foreach (var (_, chunkList) in diffFileChunkMap)
-            {
-                for (var i = 0; i < chunkList.Count; i++)
-                {
-                    if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
-                        throw new FileNotFoundException("Chunk info not found in the database.");
-
-                    chunkList[i] = (chunkList[i].Hash, chunkLength);
-                }
-            }
+            FillChunkLengths(diffFileChunkMap.Values, chunkInfoMap, requireAll: true);
 
             foreach (var kvp in diffFileChunkMap)
                 fileChunkMap.TryAdd(kvp.Key, kvp.Value);
@@ -507,8 +485,7 @@ public static class ReleaseEndpoints
 
                 // Verified by the store against its hash; this is past the first write, so a
                 // missing chunk is a failed download, not a 404.
-                var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, newChunks.ToHexString())
-                                ?? throw new FileNotFoundException($"Chunk {newChunks} not found in the chunk store.");
+                var chunkData = await ReadChunkAsync(newChunks, chunkStoreService, repo.ChunkStore, ct);
 
                 await tarWriter.WriteFileAsync(currentEntry, chunkData, release.CreatedAt.UtcDateTime,
                     ReleaseArchiveFormat.FileAttributes(newChunks));
@@ -526,10 +503,7 @@ public static class ReleaseEndpoints
 
                     for (var i = 0; i < fileDefinition.Count; i++)
                     {
-                        var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, fileDefinition[i].Hash.ToHexString());
-
-                        if (chunkData == null)
-                            throw new FileNotFoundException($"Chunk {fileDefinition[i].Hash} not found in the chunk store.");
+                        var chunkData = await ReadChunkAsync(fileDefinition[i].Hash, chunkStoreService, repo.ChunkStore, ct);
 
                         var slice = chunkData.AsMemory(0, fileDefinition[i].Length);
                         verifier.Append(slice.Span);
@@ -633,10 +607,10 @@ public static class ReleaseEndpoints
     {
         logger.LogError(ex,
             "INTEGRITY FAILURE serving release {ReleaseId} ({Repository} {Version}) from chunk store {ChunkStoreName} ({ChunkStoreId}): " +
-            "{Kind} {ExpectedHash} does not match its content (actual {ActualHash}) while serving '{Entry}'. The download was refused " +
+            "{Kind} {ExpectedHash} failed integrity verification (actual hash {ActualHash}) while serving '{Entry}': {Reason} The download was refused " +
             "or aborted; the stored data needs repair.",
             release.Id, repo.Name, release.Version, repo.ChunkStore.Name, repo.ChunkStoreId,
-            ex.Kind, ex.Expected.ToHexString(), ex.Actual?.ToHexString() ?? "n/a", target ?? "(before streaming)");
+            ex.Kind, ex.Expected.ToHexString(), ex.Actual?.ToHexString() ?? "n/a", target ?? "(before streaming)", ex.Message);
     }
 
     private static IResult IntegrityProblem(ContentIntegrityException ex)
@@ -810,15 +784,111 @@ public static class ReleaseEndpoints
         }
     }
 
+    /// <summary>
+    /// Reads a chunk for the archive. Every way the store can fail to produce it — not indexed, its
+    /// pack gone, a corrupt entry, another chunk's bytes — surfaces as a
+    /// <see cref="ContentIntegrityException"/> naming the chunk, so the failure is logged as an
+    /// integrity failure and the chunk's catalogue row is removed (see
+    /// <see cref="ForgetDamagedObjectAsync"/>). An I/O error that says nothing about the data (a
+    /// sharing violation) is passed through unchanged.
+    /// </summary>
     private static async Task<byte[]> ReadChunkAsync(Hash32 checksum, IChunkStoreService chunkStoreService, ChunkStore store, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var chunkData = await chunkStoreService.RetrieveChunkAsync(store, checksum.ToHexString()).ConfigureAwait(false);
-        if (chunkData == null)
-            throw new FileNotFoundException($"Chunk {checksum.ToHexString()} not found in the chunk store.");
+        byte[]? chunkData;
+        try
+        {
+            chunkData = await chunkStoreService.RetrieveChunkAsync(store, checksum.ToHexString()).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not ContentIntegrityException && StoredContentCheck.IsDamage(ex))
+        {
+            throw new ContentIntegrityException(ContentObjectKind.Chunk, checksum, null,
+                $"Chunk {checksum.ToHexString()} could not be read from the chunk store ({ex.GetType().Name}: {ex.Message}).");
+        }
 
-        return chunkData;
+        return chunkData ?? throw new ContentIntegrityException(ContentObjectKind.Chunk, checksum, null,
+            $"Chunk {checksum.ToHexString()} is not in the chunk store.");
+    }
+
+    /// <summary>Reads a file definition for the archive; damage surfaces as in <see cref="ReadChunkAsync"/>.</summary>
+    private static async Task<byte[]> ReadFileDefinitionAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 fileHash)
+    {
+        byte[]? blob;
+        try
+        {
+            blob = await chunkStoreService.RetrieveFileDefinitionAsync(store, fileHash.ToHexString()).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not ContentIntegrityException && StoredContentCheck.IsDamage(ex))
+        {
+            throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, null,
+                $"File definition {fileHash.ToHexString()} could not be read from the chunk store ({ex.GetType().Name}: {ex.Message}).");
+        }
+
+        return blob ?? throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, null,
+            $"File definition {fileHash.ToHexString()} is not in the chunk store.");
+    }
+
+    /// <summary>
+    /// Fills in every chunk's length from the catalogue. A chunk without a row was found missing or
+    /// damaged earlier (its row removed so the next publish re-uploads it) or was never stored.
+    /// With <paramref name="requireAll"/> (the diff download, which computes its manifest from the
+    /// lengths) that is an integrity failure, not a missing file; otherwise the length stays
+    /// unknown (-1) and the chunk read decides.
+    /// </summary>
+    private static void FillChunkLengths(IEnumerable<List<(Hash32 Hash, int Length)>> chunkLists, IReadOnlyDictionary<Hash32, int> chunkInfoMap, bool requireAll)
+    {
+        foreach (var chunkList in chunkLists)
+        {
+            for (var i = 0; i < chunkList.Count; i++)
+            {
+                if (!chunkInfoMap.TryGetValue(chunkList[i].Hash, out var chunkLength))
+                {
+                    if (!requireAll)
+                        continue;
+
+                    throw new ContentIntegrityException(ContentObjectKind.Chunk, chunkList[i].Hash, null,
+                        $"Chunk {chunkList[i].Hash.ToHexString()} is not in the catalogue: it was found missing or damaged earlier, " +
+                        "or was never stored. Publishing a release that contains the same content stores it again.");
+                }
+
+                chunkList[i] = (chunkList[i].Hash, chunkLength);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the catalogue row of an object a download found missing or damaged.
+    /// </summary>
+    /// <remarks>
+    /// The row is what tells a publishing client the object is already stored. Without it, the
+    /// next publish of the same content is asked for the object again (files/missing reports a
+    /// definition whose chunks lack rows; chunks/missing reports the chunk) and the upload stores a
+    /// fresh copy that the index is repointed to — the store never deduplicates against a damaged
+    /// entry. This is how a corruption found by a download is remembered across restarts without a
+    /// schema change. Only definitive damage gets here (see <see cref="StoredContentCheck.IsDamage"/>);
+    /// a failure to remove the row is logged and never fails the response further.
+    /// </remarks>
+    private static async Task ForgetDamagedObjectAsync(BinStashDbContext db, Repository repo, ContentIntegrityException ex, ILogger logger)
+    {
+        try
+        {
+            var removed = ex.Kind == ContentObjectKind.Chunk
+                ? await CatalogueRows.ForgetChunksAsync(db, repo.ChunkStoreId, [ex.Expected])
+                : await CatalogueRows.ForgetFileDefinitionsAsync(db, repo.ChunkStoreId, [ex.Expected]);
+
+            if (removed > 0)
+            {
+                logger.LogWarning(
+                    "Chunk store {ChunkStoreName} ({ChunkStoreId}): removed the catalogue row of damaged {Kind} {Hash}; the next publish of " +
+                    "content that contains it uploads it again and repairs the store",
+                    repo.ChunkStore.Name, repo.ChunkStoreId, ex.Kind, ex.Expected.ToHexString());
+            }
+        }
+        catch (Exception forgetError) when (forgetError is not OperationCanceledException)
+        {
+            logger.LogError(forgetError, "Could not remove the catalogue row of damaged {Kind} {Hash}", ex.Kind, ex.Expected.ToHexString());
+        }
     }
     
     /// <summary>

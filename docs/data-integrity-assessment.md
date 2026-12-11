@@ -1,5 +1,289 @@
 # BinStash data-integrity assessment
 
+## Status update — 2026-12-11
+
+This section records where every finding stands after the fixes on branch
+`feature/pilot-readiness`. It was written against the code, the commit log
+(`git log master..feature/pilot-readiness`) and the tests, not against the plan in §4. The
+original audit below is kept as it was written; statements it makes that no longer hold carry a
+**Superseded (2026-12-11)** note.
+
+"This change" means the work that closes F13, F14, GC-compaction laundering and the gRPC/REST
+catalogue-row conflict. At the time of writing it is uncommitted, on top of `0e16221`.
+
+### Summary
+
+| State | Count | Findings |
+|---|---|---|
+| Fixed | 16 | F01, F02, F03, F04, F06, F10, F11, F12, F13, F14, F15, F16, F17, F22, F26, F27 |
+| Partly fixed | 5 | F05, F09, F18, F19, F23 |
+| Open | 5 | F07, F08, F20, F21, F24 |
+| Not a defect | 1 | F25 (no delete API; unchanged) |
+
+With GC off (the default), on a local disk, with one server per store, no known path remains
+that loses or corrupts a stored release **silently**:
+- Every way the store can fail to produce an object is detected on read, on upload and by the
+  verify job.
+- Every such object can be repaired by publishing the same content again.
+
+The open items are the GC races (F07–F09, F21), upgrade gating (F20) and the filesystem
+assumptions (F24).
+
+### Finding by finding
+
+Commit subjects are from `feature/pilot-readiness`:
+
+| Commit | Subject |
+|---|---|
+| `8d328c9` | build: bump .NET packages to 10.0.16 to clear NuGet audit failures |
+| `89ea39f` | fix(ingest): stop uploads that report success without storing the data |
+| `2205635` | fix(storage): durable, verified release definitions and one process per store |
+| `d82262f` | fix(integrity): verify content on every download and upload |
+| `edc5d3c` | fix(storage): repair torn index tails, survive bad entries, verify a store |
+| `b5e2d25` | fix(integrity): close the gaps left by content verification |
+| `0e16221` | fix(storage): durable index writes, exclusive maintenance jobs, no rebuild deadlock |
+
+| ID | State | Fixed by | What holds now / what remains |
+|----|-------|----------|-------------------------------|
+| F01 | Fixed | `2205635` | `.rdef` goes through `DurableFile`: temp file, fsync, atomic replace, then a directory fsync on Linux. All of it happens before the release row commits. |
+| F02 | Fixed | `2205635` | The release upgrade reads the new definition back and compares it before changing the row. It deletes the old one only after the commit, and only when nothing references it. |
+| F03 | Fixed | `edc5d3c`, `0e16221` | The index log is parsed up to the first invalid record. It is rewritten durably before the next append, so nothing is appended after a tear. |
+| F04 | Fixed | `edc5d3c` | The append-pack tail is validated at open. A torn tail is truncated before the next append. Rebuild skips damaged ranges and resyncs instead of failing the bucket. |
+| F05 | Partly fixed | `edc5d3c`, this change | A segment that fails to load is retried and marks the bucket degraded, and a read miss reloads it. A damaged bloom no longer takes its segment down. With this change, a miss while a segment is unloaded raises `IncompleteIndexException`. Downloads do not remove rows on it, the index-only checks do not report the object, and the GC mark phase aborts instead of treating the object as absent. The ingest validator still asks the client to re-send such a chunk; that stores a harmless second copy and keeps publishes unblocked. **Remaining:** segments, blooms and log records still carry no checksum. A flipped hash or offset shows up as a miss or a misdirected read, caught by content verification (F10) and by the verify job, not when the bucket loads. |
+| F06 | Fixed | `edc5d3c` | Purge, compaction, seal and pack rewrite are refused for a degraded bucket until a rebuild succeeds. The degraded state survives a restart through a `.degraded` marker. |
+| F07 | Open (GC only) | — | Unchanged: a release committed during the mark phase can have its objects quarantined and later reclaimed. This change shortens the damage: the next publish of the same content finds the lost objects (no row, or not in the index) and re-uploads them. The race itself is not closed. |
+| F08 | Open (GC only) | — | Unchanged. E10 and E10b still reproduce it (re-run 2026-12-11). |
+| F09 | Partly fixed (GC only) | this change | The race is unchanged. Its end state is no longer permanent: a catalogue row without bytes is found by the index-only check in `files/missing`, `chunks/missing` and finalize. Before this change it poisoned dedup for every later release. The row is removed and the chunk re-uploaded on the next publish; releases that reference it fail to download until then. |
+| F10 | Fixed | `d82262f`, `b5e2d25` | BLAKE3 is checked for every chunk read, file definition read and reassembled file. A failed download aborts instead of completing the archive. The CLI verifies archives and installed files. Diff downloads carry hashes too. |
+| F11 | Fixed (detection) | `2205635` | Every `.rdef` read is re-hashed against its content address, with no format change. A damaged definition is refused (500 naming the release). |
+| F12 | Fixed | `d82262f`, `b5e2d25`, this change | All upload paths verify chunk hashes. New file definitions are reassembled and hash-checked before anything is stored, and request hashes are parsed strictly. This change: a stored definition that is intact but proven wrong is replaced by the validated upload instead of blocking that file forever. |
+| F13 | Fixed | `b5e2d25`, this change | `b5e2d25` triaged lost chunks of **new** definitions. This change adds three checks. `files/missing` reads each catalogued definition and checks its chunks for a catalogue row and an index entry. `chunks/missing` index-checks catalogued chunks. Finalize index-checks every chunk of the release. All three use the index, not pack reads, and objects found lost lose their rows. A download that finds a damaged object removes its row, so the next publish of an **unchanged** file re-uploads it. **Limitation:** damage *inside* an entry is only seen when the entry is read (download, definition validation, verify job). The verify job reports but does not remove rows. |
+| F14 | Fixed | `edc5d3c`, this change | Rebuild survives bad entries (`edc5d3c`). This change: a write of an object whose indexed entry is unusable stores a fresh copy and repoints the index. Unusable covers a pack that is gone or short, a corrupt entry, or another object's bytes. An intact entry is never replaced. |
+| F15 | Fixed | `edc5d3c` | Read-only `verifyChunkStore` job. It checks every pack entry's checksum and BLAKE3, and every index entry against its pack. It names the releases affected by each bad object. Degraded buckets show in the health probe. |
+| F16 | Fixed | `2205635`, `b5e2d25` | `<store>/.binstash.lock` is held exclusively per process; a second server refuses to start. `backup.ps1` and `BinStash.StoreMigration` take the same lock. |
+| F17 | Fixed | `0e16221`, this change | Pack rewrite: no re-entrant lock, atomic replace, a validating copy that leaves a damaged pack untouched. GC compaction (`CompactPacksAsync`) had the same `ignoreChecks: true` laundering; this change fixes it the same way. |
+| F18 | Partly fixed | `2205635`, `0e16221` | Every rename and truncation goes through `DurableFile`, with a directory fsync on Linux: `.rdef`, log rewrite and truncation, segments, blooms, markers, pack rewrite. **Remaining:** creating a new pack file does not fsync its directory, so on Linux a power loss can lose a freshly created pack. That loss is now detected and repaired by republishing (F13), but it is not prevented. |
+| F19 | Partly fixed | `edc5d3c` | Torn records left by ENOSPC are repaired at open. An entry appended but not logged is re-indexed. **Remaining:** ingest still has no free-space guard. |
+| F20 | Open | — | `Program.cs:437` still runs `Migrate()` unconditionally, and jobs still auto-resume. `ChunkStoreJobGate` (`0e16221`) makes GC, rebuild, verify and release upgrade mutually exclusive per store, but nothing gates a server upgrade. |
+| F21 | Open (GC only) | — | `retentionHours: 0` is still accepted (`ChunkStoreMutationService.cs:342` rejects only negative values). `ChunkStoreGcService.BuildOptions` still ignores `MaxBytesToCompactPerRun`, `CompactionFreeSpaceReserveFraction`, `MergePacks*` and `SealAppendPackForCompaction`. |
+| F22 | Fixed | `d82262f`, `89ea39f` | Downloads go to `<file>.partial` with Create semantics, are verified, then moved into place. The `-c` component filter is sent. |
+| F23 | Partly fixed | `b5e2d25` | StoreMigration takes the store lock. **Remaining:** it is still not in `BinStash.slnx`, so CI neither builds nor tests it. "A V5 package aborts GC" is still unverified. |
+| F24 | Open (operational) | — | A NAS or SMB/NFS volume is still unsupported. Mitigations: segment-load retries, the degraded state (`edc5d3c`) and the store lock (`2205635`). Antivirus exclusions are still required. |
+| F25 | Not a defect | — | Still no delete API. |
+| F26 | Fixed | `89ea39f` | Every archive is stored opaque, byte for byte. Semantic extraction is behind an option, off by default. Finalize refuses artifacts the download could not serve. |
+| F27 | Fixed | `8d328c9` | Restores cleanly at the configured NuGet audit level, with nothing suppressed. |
+
+### How this change behaves (F13, F14, GC compaction, row conflicts)
+
+**Repair by re-upload (F14).**
+- `IndexedPackFileHandler.WriteIndexedDataAsync` accepts a duplicate only after reading the
+  existing entry back and finding it intact: pack present, entry inside it, valid checksum,
+  indexed length, content hashing to the key. Otherwise it appends a fresh copy and repoints the
+  index.
+- An I/O error while reading the existing entry fails the write; it never repoints.
+- "Newest entry wins" now holds in every tier:
+  - Log replay and the in-memory log.
+  - Log over segments.
+  - Segments ordered by level, then by sequence, at load and after compaction. Before, they were
+    sorted by file name, which put `seg-1NN` ahead of `seg-0NN`, and compaction prepended its
+    output.
+  - LSM merges.
+  - GC snapshots.
+  - Rebuild, which skips the damaged copy.
+- When the superseded record is in the log, the log is rewritten durably, so a record pointing at
+  a vanished pack or past the end of one cannot cut off the repair on the next replay.
+- A file definition that is a valid entry but does not reassemble to its file is replaced
+  through `ReplaceFileDefinitionAsync`. Only the ingest paths call it, after validating the new
+  definition.
+
+**Cost of the read-back.** About 0.5 ms per duplicate 64 KiB chunk (0.46, 0.54, and 1.37 ms
+under load). Duplicates reach the store only when the catalogue had no row: a crash between the
+two writes, a GC quarantine, two sessions racing on the same chunk, or a repair. They are not
+every deduplicated chunk of a release.
+
+**Remembering damage.** A download that finds a chunk or definition missing or damaged removes
+its catalogue row (`ReleaseEndpoints.ForgetDamagedObjectAsync`):
+- Only definitive damage counts: not indexed, pack gone, checksum or content mismatch. An I/O
+  error or an incomplete index does not.
+- The row is the persistent memory: no schema change, and it survives restarts.
+- The full download no longer needs chunk rows, so if the object turns out to be intact after all
+  (the index was rebuilt), the release still downloads.
+- The diff download still needs the rows. It reports a row-less chunk as an integrity failure
+  until the content is published again.
+
+**Cost of the catalogue checks (F13).**
+
+| Measurement | Result |
+|---|---|
+| Index-only check, 20 000 chunks across 4 060 buckets (opt-in `RepairByUploadTests.Index_only_lookup_cost_for_a_release_of_twenty_thousand_chunks`) | 1 018 ms cold, 521 ms warm (16-way parallel; sequential was about 5 s). Bucket opens dominate, since the handler cache holds 256 of 4 096 buckets. |
+| Live: unchanged republish of 3 000 files / 5 629 chunks (245 MB), `files/missing` check, definitions read 16 at a time (3 runs) | 1.0–2.9 s: definitions 0.56–2.36 s, catalogue 15–62 ms, index 0.42–0.51 s |
+| Same, definitions read 4 × cores at a time (capped at 64; 24-core machine; 3 runs, final setting) | 1.3–1.7 s: definitions 0.57–0.83 s, catalogue 117–173 ms, index 0.58–0.71 s |
+| Same, finalize index pass | 0.43–0.67 s (first setting), 0.67–1.27 s (second) |
+| Same, whole unchanged publish (client hashing included) | 3.5–5.4 s wall (both settings) |
+| 132-chunk release, `files/missing` check | 53–146 ms |
+
+In plain terms: on an unchanged republish of a 3 000-file release, the checks add roughly 2–3 s
+of server time to a 3.5–5.4 s publish (24 cores, small entries). Raising the definition-read
+concurrency narrowed the spread (worst definition read 2.4 s → 0.8 s) but shows no clear gain in
+wall time. Whether this overhead is acceptable for larger releases is a decision to make. If it
+is not, the finalize pass, which repeats the index check, is the obvious thing to drop.
+
+**GC compaction (F17 remainder).** `CompactPacksAsync` now uses the validating scan:
+- Damage under a live index entry leaves the whole source pack untouched (not retired, its doomed
+  objects deferred) and is reported in the job warnings.
+- Damage nothing points into — typically the copy a repair superseded — is dropped and reported.
+  It is never copied.
+- A valid entry that cannot be keyed (pre-LSM) also leaves its pack untouched.
+
+**Catalogue-row conflicts (gRPC and REST).** Rows are inserted with `INSERT … ON CONFLICT DO
+NOTHING` in the same transaction as the session counters and the GC-quarantine lifts
+(`CatalogueRows`). A row another session inserted first no longer throws away the call's other
+rows. Verified against PostgreSQL 17: `CatalogueRowConflictTests.Postgres_*`.
+
+### Behaviour worth knowing
+
+- **Damage to the newest entry of a pack is treated as crash damage.** At open, its log record is
+  dropped. The read reports the object as not indexed instead of a checksum mismatch, and the
+  damaged bytes are cut off before the next append. The verify job still names it. Older entries
+  read as `InvalidDataException`.
+- **A lost pack leaves the bucket degraded until a rebuild.** The log replay stops at the record
+  whose pack is gone. The re-upload repairs the object, but purge and compaction stay refused for
+  that bucket until a rebuild.
+- **A removed catalogue row means a publish re-uploads the object.** Until then the diff download
+  of an affected release is refused, and the billing footprint snapshot is skipped ("reachable
+  chunks have no catalogue row").
+- **A bucket with an unloadable segment is invisible to the index-only check.** Its misses are
+  not evidence, so `files/missing`, `chunks/missing` and finalize report nothing for that bucket
+  until a rebuild clears the degraded state. The read path and the verify job still find real
+  damage there.
+- **A removed row stays removed until the content is published again.** If it never is, the diff
+  download of an affected release stays refused and the tenant's billing snapshot stays skipped.
+  The full download is not affected.
+- **Replacing a file definition is the one deliberate exception to never replacing an intact
+  entry.** `ReplaceFileDefinitionAsync` repoints away from an entry that is valid as bytes. It runs
+  only from the ingest paths, after the stored definition failed to reassemble to its file and the
+  uploaded one passed. Whether that exception is acceptable is a decision to confirm.
+- **Some tests do not run by default.**
+  - The PostgreSQL tests need `BINSTASH_TEST_POSTGRES` and are skipped otherwise, in CI too.
+  - The 20 000-chunk measurement needs `BINSTASH_MEASURE=1`.
+
+### Verified end to end (2026-12-11)
+
+Server from source over HTTPS, PostgreSQL 17 in Docker, the Release CLI.
+
+Both scenarios were run twice:
+- During development, as described below.
+- On the final build, from a fresh database and store. The corrupt-chunk republish was 1.0.1 and
+  the unchanged republish 1.0.2 there.
+
+The outcomes and log lines were the same, and 1.0.0 still installed SHA-256 identical after a
+server restart.
+
+**(a) Corrupt chunk, then republish.**
+1. One byte flipped inside a chunk entry (server stopped). The entry was the older of two in
+   `chunks1c0-0.pack`, so it stays indexed.
+2. `release install 1.0.0` failed: the transfer was aborted. The server logged `INTEGRITY FAILURE
+   … Chunk 1c0175… (InvalidDataException: Checksum mismatch)` and removed the chunk's row.
+3. `release add` of the same folder as 1.0.3 re-sent one file and one chunk. The server logged
+   `repaired by upload — re-indexed 1c0175… to a fresh copy at chunks1c0-0.pack@94856+68951; the
+   previous entry chunks1c0-0.pack@0+68951 was unusable (checksum mismatch)`.
+4. 1.0.0 then installed SHA-256 identical, before and after a server restart.
+
+The same flow for a damaged *newest* entry (dropped at load) healed the same way, with 1.0.1 and
+1.0.2.
+
+**(b) Lost bytes, unchanged republish.**
+1. `chunks4c8-0.pack` deleted (server stopped). Its catalogue row and the file definitions stayed.
+2. Republishing the unchanged folder as 1.0.4 logged `INTEGRITY FAILURE … 1 chunk(s) listed in the
+   catalogue are not in the store, found while checking the file definitions a client was about
+   to skip`. The CLI re-sent 1 definition and uploaded 1 chunk.
+3. 1.0.4 and 1.0.0 installed SHA-256 identical.
+
+### Pilot verdict (2026-12-11)
+
+**Pilot it with BinStash as the primary download source. Keep SVN as the system of record until
+the pilot exit criteria below are met.**
+
+The reasons are no longer known defects. With GC off, every silent-loss path found by the audit
+is closed, and damage is detected loudly and repairable by republishing. What is missing is
+evidence: no long-running production use, no rehearsed restore on the pilot's Linux host, no
+crash-consistency harness (§4.3 #19), and F18's unsynced pack-directory entry on Linux.
+
+**Exit criteria for retiring SVN** for releases published during the pilot:
+- The pilot runs at least 4–8 weeks with:
+  - every weekly verify job clean;
+  - every weekly download-and-compare against SVN identical;
+  - no unexplained `INTEGRITY FAILURE` in the server log.
+- One backup is restored on the pilot host and compared (docs/backup-and-restore.md).
+- The new-pack directory fsync (F18) is fixed.
+
+GC stays off until F07, F08, F09 and F21 are fixed.
+
+### Updated remediation plan
+
+**Before the pilot.** All eight items of the original §4.1 (#0–#8) are done:
+
+| Item | Fix | Done in |
+|---|---|---|
+| #0 | Zip archives stored opaque | `89ea39f` |
+| #1 | Durable, verified `.rdef` | `2205635` |
+| #2 | Torn index-log and pack tails repaired at open | `edc5d3c` |
+| #3 | Tolerant rebuild | `edc5d3c` |
+| #4 | Content verification on read, download and in the CLI | `d82262f` |
+| #5 | Upload verification | `d82262f` |
+| #6 | Store lock | `2205635` |
+| #7 | Degraded state | `edc5d3c` |
+| #8 | Verify job | `edc5d3c` |
+
+The package bump (F27) is `8d328c9`. Recommended before the pilot, though not blocking:
+- fsync the directory when a new pack file is created (F18, XS);
+- a free-space guard on ingest (F19, S).
+
+**During the pilot.** These operational precautions still apply:
+- **SVN remains the system of record** (see the verdict).
+- **Storage:** local disk only: NTFS, or ext4/xfs. Never a NAS or SMB/NFS (F24).
+- **Antivirus:** exclude the store directory from on-access scanning (F05, F24). A transient lock
+  no longer hides objects permanently, but it still degrades a bucket until a rebuild.
+- **Power:** a UPS, or a controller cache with a battery (F18).
+- **One server per store.** This is now enforced by the store lock.
+- **Leave GC off** (the default). If an admin enables it anyway:
+  - keep `retentionHours` at 24 or more and never use 0 (F21);
+  - run the verify job before the first run;
+  - treat F07–F09 as live risks.
+- **Run the verify job** (instance admin, chunk-store page) weekly, and after every unclean
+  shutdown or power event. Any finding is an incident: stop ingest, back up, then republish the
+  affected content. The job names the affected releases.
+- **Weekly comparison:** install a sample of releases, including the newest, with
+  `binstash release install`. It verifies every file against its hash and exits non-zero on any
+  failure: 3 on a content mismatch, and an aborted transfer is non-zero too.
+  Also compare them against SVN.
+- **Watch the server log** for `INTEGRITY FAILURE` and `repaired by upload`.
+- **Back up** with the offline procedure in docs/backup-and-restore.md (stop, `pg_dump`, copy the
+  store, start). No live copies.
+- **Upgrades:** back up first; migrations still auto-apply (F20). Make sure no GC, rebuild,
+  verify or upgrade job is pending.
+- **Rebuild after a crash** is no longer needed for crash damage, which is repaired at open. A
+  rebuild is still what clears a degraded bucket. It is now safe on legacy stores too (F17).
+- **Ingest:** only with the official CLI, and Write only for CI service accounts.
+
+**Later** (before GC is enabled or SVN is retired):
+
+| Original item | Finding | State |
+|---|---|---|
+| #9 | F07 | Open |
+| #10 | F08 | Open |
+| #11 | F09 race | Open; its end state now self-heals |
+| #13 | F21 | Open |
+| #15 | F05, F18 | Checksums for segments, blooms and log records: open. Directory fsync: done except for new packs. |
+| #17 | F13 reconcile | Partly done. Lost objects found on read or at publish lose their rows; the verify job names affected releases. A job that walks **all** rows against the store, and a "verify findings → drop rows" action, are still open. |
+| #18 | F20, F23 | Migration gate and StoreMigration in CI: open |
+| #19 | regression harness | Crash-consistency harness: open |
+
+#12 (purge refusal, `edc5d3c`), #14 (pack rewrite, `0e16221`) and #16 (repair API, this change)
+are done.
+
+---
+
 Audit date: 2026-12-10 · Code base: `master` at `576ec64` · Scope: everything between an ingest
 request and the bytes a download returns. That covers the store format, its durability, its index,
 GC, the DB-to-store ordering, detection, recovery, upgrade and operations.
@@ -30,6 +314,11 @@ All paths are relative to `src/` unless noted.
 ---
 
 ## 1. Executive summary (pilot decision)
+
+> **Superseded (2026-12-11):** the verdict, the list of reasons and the precautions below
+> describe `master` at audit time. Every item in "What makes it unsafe as the sole copy today" has
+> since been fixed or reduced to GC-only or operational risk; see the
+> [status update](#status-update--2026-12-11) for the current verdict and precautions.
 
 **Verdict: pilot it, but not as the system of record.** BinStash can run alongside SVN, with SVN
 staying authoritative for the whole pilot and the precautions below in force. It is not yet safe to
@@ -108,6 +397,10 @@ each.
 
 ## 2. Findings
 
+> **Superseded (2026-12-11):** the table describes `master` at audit time; line numbers refer
+> to that revision. The current state of each finding is in the
+> [status update](#status-update--2026-12-11).
+
 Severity is rated against "silently losing or corrupting a stored release".
 
 Likelihood is rated for a single-instance pilot on local disk, with occasional crashes and power
@@ -160,8 +453,15 @@ triggered manually by an admin.
   DbSets). The only way is a forward walk over every `ReleaseVariant` → rdef → file definitions →
   chunks. That is exactly what the GC mark phase does (`ReleaseReachabilityWalker`), so a "which
   releases contain X" tool is a small adaptation of existing code. It does not exist today.
+  **Superseded (2026-12-11):** the verify job (`edc5d3c`) does this walk and names the releases
+  affected by each bad object.
 
 ### Answers to the audit questions in brief
+
+> **Superseded (2026-12-11)** in part. Torn tails are now repaired at open (F03, F04). Content is
+> verified end to end (F10). A verify job exists (F15). Rebuild survives damage, and re-upload
+> repairs a damaged object (F14). The rdef and index writes are durable, directory fsync
+> included (F01, F18). See the [status update](#status-update--2026-12-11).
 
 1. **Write durability.** Packs and logs are fsync'd per entry, segments and blooms are fsync'd
    before rename, rdefs are not fsync'd (F01), and directories never are (F18). Behaviour on
@@ -214,6 +514,48 @@ triggered manually by an admin.
 
 ## 3. Experiments
 
+### Status of each experiment (2026-12-11)
+
+`docs/data-integrity-experiments/DataIntegrityExperiments.cs` is still deliberately not compiled.
+Experiments whose asserted (buggy) behaviour no longer holds have been **deleted from it**,
+because each is covered by a real regression test in `tests/BinStash.Server.Tests/Storage` that
+asserts the fixed behaviour.
+
+The four that remain still pass when the file is copied into the test project (re-run
+2026-12-11):
+- E1 and E2, which record correct behaviour.
+- E10 and E10b, which still reproduce the open F08.
+
+| Exp | Status | Regression test (class.method) |
+|-----|--------|--------------------------------|
+| E1 | Kept; holds: detected, never served. The flipped entry is the newest in its pack, so opening the bucket now drops its record (`KeyNotFoundException`) instead of reporting a checksum mismatch; an older entry still reads as `InvalidDataException`. | Also covered by `ChunkStoreRebuildTests.E11_rebuild_skips_a_rotted_entry_keeps_its_siblings_and_lets_a_reupload_repair_it` (rot detected on read) |
+| E2 | Kept; holds. Four of the five header flips now surface as `KeyNotFoundException` for the same reason. | — |
+| E3 | Superseded, deleted | `ChunkStoreCrashRecoveryTests.E3_torn_pack_tail_is_cut_before_the_next_append_and_the_bucket_stays_rebuildable` |
+| E4 | Superseded, deleted | `ChunkStoreCrashRecoveryTests.E4_torn_log_tail_is_cut_before_the_next_append_so_later_entries_survive_restarts` |
+| E5 | Superseded, deleted. A lost log no longer hides the append pack's chunks: they are re-indexed when the bucket opens. Sealed packs need a rebuild. | `ChunkStoreCrashRecoveryTests.Valid_entry_appended_but_never_logged_is_reindexed_and_never_truncated`, `ChunkStoreRebuildTests.Rebuild_from_packs_alone_recovers_every_intact_entry_around_garbage_and_a_bad_length` |
+| E6, E6b | Superseded, deleted | `ChunkStoreDegradedStateTests.E6_corrupt_segment_degrades_the_bucket_and_purge_and_compaction_are_refused_until_rebuild`, `ChunkStoreDegradedStateTests.E6b_corrupt_only_segment_with_empty_log_deletes_nothing` |
+| E7 | Superseded, deleted | `ObjectStoreContentVerificationTests.E7_swapped_index_entries_are_detected_instead_of_serving_the_other_chunk`, `ChunkStoreVerifyTests.E7_misdirected_index_entries_are_reported_with_their_hashes`, `RepairByUploadTests.Reupload_repairs_an_index_entry_that_points_at_another_chunk` |
+| E8 | Superseded, deleted | `ReleaseDefinitionIntegrityTests.E8_every_single_bit_flip_in_a_stored_definition_is_refused_on_read` |
+| E9 | Superseded, deleted | `PackRewriteTests.E9_pack_rewrite_on_a_freshly_opened_bucket_completes` |
+| E10, E10b | Kept; still reproduce F08 (open) | — (`ObjectStoreGarbageCollectorTests.Watermark_excludes_objects_written_after_it_was_taken` covers only the simple case) |
+| E11 | Superseded, deleted | `ChunkStoreRebuildTests.E11_rebuild_skips_a_rotted_entry_keeps_its_siblings_and_lets_a_reupload_repair_it`, `RepairByUploadTests.E11_reupload_of_a_rotted_chunk_stores_a_fresh_copy_that_survives_restart_and_rebuild` |
+| E12 | Superseded, deleted | `ChunkStoreDegradedStateTests.E12_segment_unavailable_at_open_is_picked_up_on_a_read_miss_and_keeps_the_bucket_degraded`, `ChunkStoreDegradedStateTests.Transient_sharing_violation_on_a_segment_is_reported_then_healed_by_a_read_miss` |
+| E13 | Superseded, deleted | `ChunkStoreCrashRecoveryTests.E13_torn_tail_then_append_then_lost_log_is_fully_recoverable` |
+
+Regression tests added by this change for behaviour no experiment covered:
+- `RepairByUploadTests`: repair across log replay, flush, compaction and restart; a pack that
+  lost its bytes; a crash in the middle of a repair; index-only lookups.
+- `CompactionDamageTests`: no laundering during GC compaction.
+- `CatalogueRowConflictTests`: row conflicts, in memory and on PostgreSQL.
+- `IngestContentValidationTests`: `Files_missing_*`, `Chunks_missing_*`, and replacing a stored
+  definition.
+- `ReleaseDownloadVerificationTests.Corrupt_chunk_is_an_integrity_failure_that_drops_its_catalogue_row_so_a_publish_repairs_it`
+
+The original description of the experiments follows. Where it says what the store does, it
+describes `master` at audit time.
+
+### Original audit text
+
 All experiments live in `docs/data-integrity-experiments/DataIntegrityExperiments.cs`
 (trait `Category=DataIntegrityAudit`). They are scratch tests: each logs its observations and
 asserts the behaviour observed on `master`, so a fix will flip the assertion. Last full run: 16
@@ -265,6 +607,10 @@ Caveats:
 ---
 
 ## 4. Remediation plan
+
+> **Superseded (2026-12-11):** the plan as written at audit time. What has been done, what is
+> left, and the precautions that still apply are in the
+> [updated remediation plan](#updated-remediation-plan).
 
 Effort: XS < 2 h, S ≈ ½–1 day, M ≈ 2–4 days, L > 1 week.
 
@@ -387,8 +733,14 @@ written separately.
     `IndexedPackFileHandler.cs:531`): a live copy can capture a `.log` record that points past the
     end of the copied `.pack`. After restore that chunk reads as torn, and re-uploading it is
     silently skipped as a dedup hit. Pack and log must come from the same point in time.
+    **Superseded (2026-12-11)** in its consequence. Opening the bucket drops a log record that
+    points past the pack end (`edc5d3c`). The next publish reports the chunk missing (F13), and a
+    re-upload stores it again instead of deduplicating (F14). A live copy is still not a
+    supported backup.
 - **Indexes are derived data, but only rebuildable if the packs are clean** (F04, F14). Back up the
-  index files too; do not rely on a rebuild after restore.
+  index files too; do not rely on a rebuild after restore. **Superseded (2026-12-11):** rebuild
+  now indexes every valid entry around damage (`edc5d3c`). Backing up the index files is still
+  recommended, because a rebuild of a large store is slow.
 - **Can be excluded:** `.gc/` (scratch for GC mark spills, `ChunkStoreGcService.cs:167`, and for tenant-footprint computation, `TenantFootprintCalculator.cs:96-98`), `*.packtmp`, `*.tmp`.
 - **The DB holds things the store cannot regenerate:** tenants, users, permissions, variant targets,
   metrics and GC tombstones. The store holds things the DB cannot regenerate: all content. Both are
@@ -396,8 +748,11 @@ written separately.
 - **After a restore:**
   - Start a single instance (F16).
   - Keep GC off until a verify walk (§4.1 #8, or a scripted download-and-compare) has passed.
+    (2026-12-11: the verify job exists; run it after every restore.)
   - Tombstones restored with the DB refer to pack offsets. They must match the restored store, so
     **restore the DB and store from the same backup set**.
 - **Restore test:** periodically restore into a scratch environment and download-compare a sample
   of releases against SVN. That is currently the only end-to-end integrity check available (F10,
-  F15).
+  F15). **Superseded (2026-12-11)** in part: downloads, installs and the verify job now check
+  content end to end. The periodic restore-and-compare is still the only check that the
+  *backup* works.

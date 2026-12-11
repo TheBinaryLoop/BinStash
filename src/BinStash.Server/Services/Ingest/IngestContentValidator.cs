@@ -50,8 +50,10 @@ internal static class IngestContentValidator
     /// definitions the catalogue does not have yet — the new or changed files of a release — and
     /// is the only check that proves the chunk list is right rather than merely plausible:
     /// lengths and existence can all line up for a list that is in the wrong order or names
-    /// another file's chunks. A corrupt stored chunk surfaces as a
-    /// <see cref="ContentIntegrityException"/>, which is a server-side fault and is not caught here.
+    /// another file's chunks. A chunk the store cannot produce — not indexed, its pack gone, its
+    /// entry corrupt or holding other bytes — is reported in
+    /// <see cref="FileDefinitionCheck.MissingChunks"/>; the caller decides with
+    /// <see cref="LostChunkTriage"/> whether that is the client's fault or the store's.
     /// </remarks>
     public static async Task<string?> ValidateFileDefinitionAsync(
         IChunkStoreService chunkStoreService,
@@ -190,6 +192,47 @@ internal static class IngestContentValidator
     }
 
     /// <summary>
+    /// Replaces a stored file definition that <see cref="ValidateStoredFileDefinitionAsync"/> found
+    /// invalid with <paramref name="validatedBlob"/>, which the caller has validated for the same
+    /// file.
+    /// </summary>
+    /// <remarks>
+    /// Before the store could replace an entry, such a definition could not be healed by any
+    /// upload (F14): every publish of the file failed. Now the validated definition is stored as a
+    /// fresh entry and the index repointed to it; the store still refuses to replace anything
+    /// without this proof.
+    /// </remarks>
+    /// <returns><c>null</c> when replaced; otherwise a client-facing reason it could not be.</returns>
+    public static async Task<string?> TryReplaceStoredFileDefinitionAsync(
+        IChunkStoreService chunkStoreService,
+        ChunkStore store,
+        Hash32 fileHash,
+        ReadOnlyMemory<byte> validatedBlob,
+        string storedError,
+        ILogger logger)
+    {
+        try
+        {
+            await chunkStoreService.ReplaceFileDefinitionAsync(store, validatedBlob, storedError).ConfigureAwait(false);
+        }
+        catch (NotSupportedException)
+        {
+            logger.LogError(
+                "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): the stored file definition {FileHash} is invalid " +
+                "and this backend cannot replace it: {Reason}",
+                store.Name, store.Id, fileHash.ToHexString(), storedError);
+            return $"The chunk store already holds an invalid file definition for {fileHash.ToHexString()} and cannot replace it; " +
+                   "an administrator must repair the store.";
+        }
+
+        logger.LogWarning(
+            "INTEGRITY REPAIR in chunk store {ChunkStoreName} ({ChunkStoreId}): the stored file definition {FileHash} was invalid ({Reason}); " +
+            "it was replaced by the validated definition just uploaded",
+            store.Name, store.Id, fileHash.ToHexString(), storedError);
+        return null;
+    }
+
+    /// <summary>
     /// Whether a stored definition's length is the "unknown" marker rather than a length:
     /// BinStash.StoreMigration writes 0 for legacy definitions whose catalogue row was missing.
     /// A genuinely empty file has no chunks, so 0 with chunks is unambiguous.
@@ -212,14 +255,20 @@ internal static class IngestContentValidator
             // of them is stored as new.
             return new ChunkRead(null, NotIndexed: true);
         }
-        catch (FileNotFoundException)
+        catch (IncompleteIndexException)
         {
-            // Indexed, but the pack the index points into is gone. An upload would be deduplicated
-            // against the dead index entry and repair nothing.
-            return new ChunkRead(null, NotIndexed: false);
+            // The bucket's index is incomplete right now, so the chunk may well be stored. Asking
+            // the client for it costs one upload (stored again as a second copy) and lets the
+            // publish go through; refusing would block every publish that touches the bucket
+            // until a rebuild.
+            return new ChunkRead(null, NotIndexed: true);
         }
-        catch (DirectoryNotFoundException)
+        catch (Exception ex) when (StoredContentCheck.IsDamage(ex))
         {
+            // Indexed, but the entry cannot produce the chunk: its pack is gone, the entry is
+            // corrupt, or it holds another chunk's bytes. A re-upload of the chunk stores a fresh
+            // copy and repoints the index (the store never keeps a damaged entry over an upload),
+            // so this is as repairable as a chunk that is not indexed at all.
             return new ChunkRead(null, NotIndexed: false);
         }
     }

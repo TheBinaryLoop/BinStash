@@ -271,6 +271,53 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
     }
 
     /// <summary>
+    /// A chunk whose pack entry fails its checksum (the store's InvalidDataException, not a content
+    /// mismatch) is an integrity failure too, and the download remembers it by dropping the chunk's
+    /// catalogue row: the next publish of the same content is asked to upload the chunk again, which
+    /// repairs the store. A second download is refused the same way instead of failing with an
+    /// unrelated error about the missing row.
+    /// </summary>
+    [Fact]
+    public async Task Corrupt_chunk_is_an_integrity_failure_that_drops_its_catalogue_row_so_a_publish_repairs_it()
+    {
+        var file = ValidFile("a.bin", 4000, 3000);
+        var harness = await SeedAsync(file);
+        var corrupt = HashOf(file.Chunks[1]);
+        harness.Store.CorruptChunk = corrupt;
+
+        var first = await DownloadAsync(harness);
+
+        var problem = first.Should().BeOfType<ProblemHttpResult>().Subject;
+        problem.StatusCode.Should().Be(500);
+        problem.ProblemDetails.Extensions["objectHash"].Should().Be(corrupt.ToHexString());
+        (await _db.Chunks.AnyAsync(c => c.Checksum == corrupt, Ct)).Should().BeFalse("the row is what made a publish skip the chunk");
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(1, "only the damaged chunk is forgotten");
+
+        var second = await DownloadAsync(new Harness { TenantId = harness.TenantId, ReleaseId = harness.ReleaseId, Store = harness.Store });
+        second.Should().BeOfType<ProblemHttpResult>().Which.ProblemDetails.Extensions["objectHash"].Should().Be(corrupt.ToHexString());
+    }
+
+    /// <summary>
+    /// A removed catalogue row is a request to re-upload, not a verdict: if the chunk turns out to
+    /// be readable after all (the earlier failure was an incomplete index that has since been
+    /// rebuilt), the release still downloads and verifies.
+    /// </summary>
+    [Fact]
+    public async Task Release_whose_chunk_lost_its_row_but_is_intact_still_downloads()
+    {
+        var file = ValidFile("a.bin", 4000, 3000);
+        var harness = await SeedAsync(file);
+        _db.Chunks.Remove(await _db.Chunks.FirstAsync(c => c.Checksum == HashOf(file.Chunks[0]), Ct));
+        await _db.SaveChangesAsync(Ct);
+
+        var result = await DownloadAsync(harness);
+
+        result.Should().BeOfType<EmptyHttpResult>();
+        harness.Body.Position = 0;
+        (await ReleaseArchiveVerifier.VerifyArchiveAsync(harness.Body, Ct)).Select(v => v.Hash).Should().Equal(file.FileHash);
+    }
+
+    /// <summary>
     /// A definition converted by BinStash.StoreMigration without its catalogue row carries
     /// FileLength 0. That is "unknown", not a disagreement: the file is still served, and still
     /// verified in full while streaming.
@@ -418,6 +465,9 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         /// <summary>A chunk whose read fails the way ObjectStore reports misdirected content.</summary>
         public Hash32? FailingChunk { get; set; }
 
+        /// <summary>A chunk whose pack entry fails its checksum, as ObjectStore reports rot.</summary>
+        public Hash32? CorruptChunk { get; set; }
+
         /// <summary>Makes the release definition declare a different length than the file definition.</summary>
         public long? ReleaseLengthOverride { get; set; }
 
@@ -429,6 +479,8 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
             var hash = Hash32.FromHexString(chunkId);
             if (hash == FailingChunk)
                 throw new ContentIntegrityException(ContentObjectKind.Chunk, hash, HashOf([0]), $"Chunk {chunkId} failed content verification.");
+            if (hash == CorruptChunk)
+                throw new InvalidDataException("Checksum mismatch – data corrupted");
 
             return Task.FromResult(Chunks.TryGetValue(hash, out var data) ? data : null);
         }

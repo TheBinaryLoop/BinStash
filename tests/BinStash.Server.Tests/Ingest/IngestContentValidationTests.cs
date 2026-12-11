@@ -361,22 +361,127 @@ public sealed class IngestContentValidationTests : IDisposable
         (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
     }
 
+    /// <summary>
+    /// A stored definition that is intact as bytes but does not reassemble to its file used to be a
+    /// dead end (F14): every upload of the file failed. It is now replaced by the validated upload.
+    /// </summary>
     [Fact]
-    public async Task Grpc_stored_definition_that_is_invalid_is_not_adopted_by_a_correct_upload()
+    public async Task Grpc_stored_definition_that_is_invalid_is_replaced_by_a_correct_upload()
     {
         await SeedAsync();
         var file = StoredFile();
 
         // A definition written before validation existed: the store holds it, the catalogue does not.
-        _store.FileDefinitions[file.FileHash] = new FileDefinitionRecord
+        var wrong = new FileDefinitionRecord
         {
             FileHash = file.FileHash, FileLength = file.Length, ChunkHashes = [file.Chunks[2], file.Chunks[1], file.Chunks[0]]
         }.Serialize();
+        _store.FileDefinitions[file.FileHash] = wrong;
 
-        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+        await UploadFileDefinitionsViaGrpcAsync(file);
 
-        (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.Internal);
-        (await _db.FileDefinitions.CountAsync(Ct)).Should().Be(0);
+        _store.Replacements.Should().ContainSingle().Which.Should().Be(file.FileHash);
+        FileDefinitionRecord.Deserialize(_store.FileDefinitions[file.FileHash]).ChunkHashes.Should().Equal(file.Chunks);
+        (await _db.FileDefinitions.SingleAsync(Ct)).Checksum.Should().Be(file.FileHash);
+    }
+
+    [Fact]
+    public async Task Rest_stored_definition_that_is_invalid_is_replaced_by_a_correct_upload()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        _store.FileDefinitions[file.FileHash] = new FileDefinitionRecord
+        {
+            FileHash = file.FileHash, FileLength = file.Length, ChunkHashes = [file.Chunks[1], file.Chunks[0], file.Chunks[2]]
+        }.Serialize();
+
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
+            SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(file))));
+
+        StatusOf(result).Should().Be(201);
+        FileDefinitionRecord.Deserialize(_store.FileDefinitions[file.FileHash]).ChunkHashes.Should().Equal(file.Chunks);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Negotiation: catalogued is not the same as stored (F13 remainder)
+
+    private async Task<List<Hash32>> AskMissingAsync(string endpoint, params Hash32[] hashes)
+    {
+        var body = new MemoryStream(ChecksumCompressor.TransposeCompress(hashes.Select(h => h.GetBytes()).ToList()));
+        var result = await InvokeEndpoint(endpoint, _repoId, _sessionId, SessionRequest(body), _db, _store, NullLoggerFactory.Instance);
+        var bytes = result.Should().BeOfType<Microsoft.AspNetCore.Http.HttpResults.FileContentHttpResult>().Which.FileContents.ToArray();
+        return (await ChecksumCompressor.TransposeDecompressHashesAsync(new MemoryStream(bytes))).ToList();
+    }
+
+    private async Task<(Hash32 FileHash, long Length, List<Hash32> Chunks)> CataloguedFileAsync()
+    {
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.FileDefinitions[file.FileHash] = new FileDefinitionRecord { FileHash = file.FileHash, FileLength = file.Length, ChunkHashes = file.Chunks }.Serialize();
+        _db.FileDefinitions.Add(new FileDefinition { Checksum = file.FileHash, ChunkStoreId = _chunkStore.Id, Length = file.Length });
+        await _db.SaveChangesAsync(Ct);
+        return file;
+    }
+
+    [Fact]
+    public async Task Files_missing_skips_a_catalogued_definition_whose_content_is_all_stored()
+    {
+        await SeedAsync();
+        var healthy = await CataloguedFileAsync();
+        var unknown = HashOf(RandomBytes(10));
+
+        (await AskMissingAsync("GetMissingFileDefinitionsAsync", healthy.FileHash, unknown)).Should().BeEquivalentTo([unknown]);
+    }
+
+    [Fact]
+    public async Task Files_missing_reports_an_unchanged_definition_whose_chunk_the_store_lost_and_drops_that_chunks_row()
+    {
+        await SeedAsync();
+        var healthy = await CataloguedFileAsync();
+        var damaged = await CataloguedFileAsync();
+        _store.Chunks.TryRemove(damaged.Chunks[1], out _);
+
+        (await AskMissingAsync("GetMissingFileDefinitionsAsync", healthy.FileHash, damaged.FileHash)).Should().BeEquivalentTo([damaged.FileHash],
+            "the CLI only chunks and re-uploads the files this answer names");
+
+        (await _db.Chunks.AnyAsync(c => c.Checksum == damaged.Chunks[1], Ct)).Should().BeFalse("chunks/missing must then report it");
+        (await _db.FileDefinitions.CountAsync(Ct)).Should().Be(2, "the definition itself is intact and keeps its row");
+        (await AskMissingAsync("GetMissingChunksAsync", damaged.Chunks.ToArray())).Should().BeEquivalentTo([damaged.Chunks[1]]);
+    }
+
+    [Fact]
+    public async Task Files_missing_reports_a_definition_whose_chunk_lost_its_catalogue_row_after_a_failed_download()
+    {
+        await SeedAsync();
+        var file = await CataloguedFileAsync();
+        _db.Chunks.Remove(await _db.Chunks.SingleAsync(c => c.Checksum == file.Chunks[0], Ct));
+        await _db.SaveChangesAsync(Ct);
+
+        (await AskMissingAsync("GetMissingFileDefinitionsAsync", file.FileHash)).Should().BeEquivalentTo([file.FileHash]);
+    }
+
+    [Fact]
+    public async Task Files_missing_reports_and_forgets_a_catalogued_definition_the_store_cannot_read()
+    {
+        await SeedAsync();
+        var file = await CataloguedFileAsync();
+        _store.FileDefinitions.TryRemove(file.FileHash, out _);
+
+        (await AskMissingAsync("GetMissingFileDefinitionsAsync", file.FileHash)).Should().BeEquivalentTo([file.FileHash]);
+        (await _db.FileDefinitions.CountAsync(Ct)).Should().Be(0, "the upload that follows must store it again");
+    }
+
+    [Fact]
+    public async Task Chunks_missing_reports_a_catalogued_chunk_the_store_lost_and_drops_its_row()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.PackMissing[file.Chunks[2]] = true;
+
+        (await AskMissingAsync("GetMissingChunksAsync", file.Chunks.ToArray())).Should().BeEquivalentTo([file.Chunks[2]]);
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(2);
     }
 
     /// <summary>
@@ -531,8 +636,13 @@ public sealed class IngestContentValidationTests : IDisposable
         (await _db.Chunks.CountAsync(Ct)).Should().Be(3);
     }
 
+    /// <summary>
+    /// A chunk still indexed but whose data is gone used to be a dead end: a re-upload was
+    /// deduplicated against the dead entry (F14). The store now replaces such an entry, so it is
+    /// reported like any other lost chunk and the client's re-upload repairs it.
+    /// </summary>
     [Fact]
-    public async Task Grpc_chunk_still_indexed_but_unreadable_is_internal_and_its_row_is_kept()
+    public async Task Grpc_chunk_still_indexed_but_unreadable_is_data_loss_and_its_row_is_dropped()
     {
         await SeedAsync();
         var file = StoredFile();
@@ -542,9 +652,45 @@ public sealed class IngestContentValidationTests : IDisposable
         var act = () => UploadFileDefinitionsViaGrpcAsync(file);
 
         var ex = (await act.Should().ThrowAsync<RpcException>()).Which;
-        ex.StatusCode.Should().Be(StatusCode.Internal, "a re-upload would be deduplicated against the dead index entry");
-        ex.Trailers.Get(LostChunks.TrailerKey).Should().BeNull();
-        (await _db.Chunks.CountAsync(Ct)).Should().Be(3, "the row is not dropped when an upload cannot repair the chunk");
+        ex.StatusCode.Should().Be(StatusCode.DataLoss);
+        ex.Trailers.GetValue(LostChunks.TrailerKey).Should().Be(file.Chunks[1].ToHexString());
+        (await _db.Chunks.AnyAsync(c => c.Checksum == file.Chunks[1], Ct)).Should().BeFalse("chunks/missing must report it again");
+    }
+
+    /// <summary>
+    /// A chunk in a bucket whose index is incomplete (a segment did not load) may be stored. The
+    /// validator still asks for it — the upload stores a harmless second copy — so a publish is not
+    /// blocked until an administrator rebuilds the bucket.
+    /// </summary>
+    [Fact]
+    public async Task Grpc_chunk_behind_an_incomplete_index_is_requested_again_instead_of_blocking_the_publish()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.IndexIncomplete[file.Chunks[0]] = true;
+
+        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+
+        var ex = (await act.Should().ThrowAsync<RpcException>()).Which;
+        ex.StatusCode.Should().Be(StatusCode.DataLoss);
+        ex.Trailers.GetValue(LostChunks.TrailerKey).Should().Be(file.Chunks[0].ToHexString());
+    }
+
+    [Fact]
+    public async Task Grpc_chunk_whose_stored_entry_is_corrupt_is_data_loss_and_its_row_is_dropped()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.Corrupt[file.Chunks[1]] = true;
+
+        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+
+        var ex = (await act.Should().ThrowAsync<RpcException>()).Which;
+        ex.StatusCode.Should().Be(StatusCode.DataLoss, "a corrupt stored chunk is the store's fault, not a 500 for the client to puzzle over");
+        ex.Trailers.GetValue(LostChunks.TrailerKey).Should().Be(file.Chunks[1].ToHexString());
+        (await _db.Chunks.AnyAsync(c => c.Checksum == file.Chunks[1], Ct)).Should().BeFalse();
     }
 
     [Fact]
@@ -694,7 +840,7 @@ public sealed class IngestContentValidationTests : IDisposable
             });
 
         var result = await InvokeEndpoint("FinalizeIngestSessionAsync", _repoId, _sessionId, _db, _store,
-            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), null, null, null, context.Request);
+            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), null, null, null, context.Request, NullLoggerFactory.Instance);
 
         StatusOf(result).Should().Be(400);
         result.Should().BeOfType<Microsoft.AspNetCore.Http.HttpResults.BadRequest<string>>().Which.Value.Should().Contain("comp/archive.zip");
@@ -707,28 +853,46 @@ public sealed class IngestContentValidationTests : IDisposable
     // Fakes
 
     /// <summary>Chunk and file-definition store in memory; unknown chunks are a KeyNotFound, as in ObjectStore.</summary>
-    private sealed class InMemoryChunkStoreService : IChunkStoreService
+    internal sealed class InMemoryChunkStoreService : IChunkStoreService
     {
         public ConcurrentDictionary<Hash32, byte[]> Chunks { get; } = new();
         public ConcurrentDictionary<Hash32, byte[]> FileDefinitions { get; } = new();
         public ConcurrentQueue<Hash32> ChunkWrites { get; } = new();
 
-        public Task<(bool Success, bool WasNew, int BytesWritten)> StoreChunkAsync(ChunkStore store, string chunkId, ReadOnlyMemory<byte> chunkData)
+        /// <summary>Runs after a chunk is stored; lets a test interleave a concurrent session.</summary>
+        public Func<Hash32, Task>? OnStoreChunk { get; set; }
+
+        public async Task<(bool Success, bool WasNew, int BytesWritten)> StoreChunkAsync(ChunkStore store, string chunkId, ReadOnlyMemory<byte> chunkData)
         {
             var hash = HashOf(chunkData.ToArray());
             ChunkWrites.Enqueue(hash);
             var wasNew = Chunks.TryAdd(hash, chunkData.ToArray());
-            return Task.FromResult((true, wasNew, chunkData.Length));
+            if (OnStoreChunk is not null)
+                await OnStoreChunk(hash);
+            return (true, wasNew, chunkData.Length);
         }
 
         /// <summary>Chunks still indexed whose pack is gone: reads fail with FileNotFound, as in ObjectStore.</summary>
         public ConcurrentDictionary<Hash32, bool> PackMissing { get; } = new();
+
+        /// <summary>Chunks whose stored entry fails its checksum: reads fail with InvalidData, as in ObjectStore.</summary>
+        public ConcurrentDictionary<Hash32, bool> Corrupt { get; } = new();
+
+        /// <summary>Chunks behind a segment that did not load: reads fail with IncompleteIndexException, as in ObjectStore.</summary>
+        public ConcurrentDictionary<Hash32, bool> IndexIncomplete { get; } = new();
+
+        public Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<Hash32>>(hashes.Where(h => !Chunks.ContainsKey(h) || PackMissing.ContainsKey(h)).Distinct().ToList());
 
         public Task<byte[]?> RetrieveChunkAsync(ChunkStore store, string chunkId)
         {
             var hash = Hash32.FromHexString(chunkId);
             if (PackMissing.ContainsKey(hash))
                 throw new FileNotFoundException("pack file missing", chunkId);
+            if (Corrupt.ContainsKey(hash))
+                throw new InvalidDataException("Checksum mismatch – data corrupted");
+            if (IndexIncomplete.ContainsKey(hash))
+                throw new BinStash.Core.Storage.IncompleteIndexException("segment not loaded");
 
             return Chunks.TryGetValue(hash, out var data)
                 ? Task.FromResult<byte[]?>(data)
@@ -743,7 +907,19 @@ public sealed class IngestContentValidationTests : IDisposable
         }
 
         public Task<byte[]?> RetrieveFileDefinitionAsync(ChunkStore store, string fileHash)
-            => Task.FromResult(FileDefinitions.TryGetValue(Hash32.FromHexString(fileHash), out var blob) ? blob : null);
+            => FileDefinitions.TryGetValue(Hash32.FromHexString(fileHash), out var blob)
+                ? Task.FromResult<byte[]?>(blob)
+                : throw new System.Collections.Generic.KeyNotFoundException(fileHash);
+
+        public ConcurrentQueue<Hash32> Replacements { get; } = new();
+
+        public Task<bool> ReplaceFileDefinitionAsync(ChunkStore store, ReadOnlyMemory<byte> recordBlob, string reason)
+        {
+            var hash = FileDefinitionRecord.Deserialize(recordBlob.Span).FileHash;
+            Replacements.Enqueue(hash);
+            FileDefinitions[hash] = recordBlob.ToArray();
+            return Task.FromResult(true);
+        }
 
         public int ReleasePackageWrites;
 
@@ -761,14 +937,14 @@ public sealed class IngestContentValidationTests : IDisposable
         public Task<ChunkStorePhysicalStats> GetPhysicalStatsAsync(ChunkStore store) => Task.FromResult(new ChunkStorePhysicalStats());
     }
 
-    private sealed class NoOpMetering : IUsageMeteringService
+    internal sealed class NoOpMetering : IUsageMeteringService
     {
         public void RecordIngest(Guid tenantId, long bytes) { }
         public void RecordEgress(Guid tenantId, long bytes) { }
         public Task RecordStorageSnapshotAsync(Guid tenantId, long bytes, CancellationToken ct = default) => Task.CompletedTask;
     }
 
-    private sealed class AllowAllAuthorizationService : IAuthorizationService
+    internal sealed class AllowAllAuthorizationService : IAuthorizationService
     {
         public Task<AuthorizationResult> AuthorizeAsync(ClaimsPrincipal user, object? resource, IEnumerable<IAuthorizationRequirement> requirements)
             => Task.FromResult(AuthorizationResult.Success());
@@ -777,7 +953,7 @@ public sealed class IngestContentValidationTests : IDisposable
             => Task.FromResult(AuthorizationResult.Success());
     }
 
-    private sealed class ListStreamReader<T>(IReadOnlyList<T> items) : IAsyncStreamReader<T>
+    internal sealed class ListStreamReader<T>(IReadOnlyList<T> items) : IAsyncStreamReader<T>
     {
         private int _index = -1;
         public T Current => items[_index];
@@ -786,7 +962,7 @@ public sealed class IngestContentValidationTests : IDisposable
             => Task.FromResult(++_index < items.Count);
     }
 
-    private sealed class FakeServerCallContext : ServerCallContext
+    internal sealed class FakeServerCallContext : ServerCallContext
     {
         private readonly Metadata _requestHeaders;
 
