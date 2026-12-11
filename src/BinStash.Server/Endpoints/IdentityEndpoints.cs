@@ -24,6 +24,7 @@ using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
+using BinStash.Server.Auth.Tokens;
 using BinStash.Server.Configuration;
 using BinStash.Server.Extensions;
 using Microsoft.AspNetCore.Authentication.BearerToken;
@@ -432,14 +433,24 @@ public static class IdentityEndpoints
 
             if (user is not null && await userManager.IsEmailConfirmedAsync(user))
             {
+                // An account that may not reset its password by itself gets no mail, and the
+                // response below stays the same, so the refusal reveals nothing about the account.
+                if (await GetSelfServiceResetRefusalAsync(sp, userManager, user) is { } refusal)
+                {
+                    await AuditAuthAsync(sp, AuditActions.UserPasswordResetRequested, AuditOutcome.Denied, user.Id, user.Email,
+                        new Dictionary<string, object?> { ["reason"] = refusal });
+                    return TypedResults.Ok();
+                }
+
                 var code = await userManager.GeneratePasswordResetTokenAsync(user);
                 code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(code));
 
                 await emailSender.SendPasswordResetCodeAsync(user, resetRequest.Email, HtmlEncoder.Default.Encode(code));
 
-                // Only written when a mail actually went out. The endpoint deliberately answers
-                // the same way for an unknown address, and an entry for every probe would turn
-                // the audit log into the account-existence oracle the response refuses to be.
+                // Written only for an existing, confirmed account — when a mail went out, or when
+                // one was refused above. The endpoint deliberately answers the same way for an
+                // unknown address, and an entry for every probe would turn the audit log into the
+                // account-existence oracle the response refuses to be.
                 await AuditAuthAsync(sp, AuditActions.UserPasswordResetRequested, AuditOutcome.Success, user.Id, user.Email);
             }
 
@@ -463,6 +474,16 @@ public static class IdentityEndpoints
                 return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
             }
 
+            // Checked before the token, and answered exactly like an invalid one: a reset code
+            // issued before the restriction applied (or before the account became SSO-only) must
+            // not get through, and the answer must not say which accounts are restricted.
+            if (await GetSelfServiceResetRefusalAsync(sp, userManager, user) is { } refusal)
+            {
+                await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = refusal });
+                return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
+            }
+
             IdentityResult result;
             try
             {
@@ -481,7 +502,14 @@ public static class IdentityEndpoints
                 return CreateValidationProblem(result);
             }
 
-            await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Success, user.Id, user.Email);
+            // ResetPasswordAsync has rotated the security stamp, but /refresh does not check it:
+            // without this, whoever held a session before the reset could keep renewing it. The
+            // same mechanism as the admin reset (UserAdminMutationService.ResetUserPasswordAsync).
+            var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(
+                sp.GetRequiredService<BinStashDbContext>(), user.Id, CancellationToken.None);
+
+            await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Success, user.Id, user.Email,
+                new Dictionary<string, object?> { ["revokedSessions"] = revokedSessions });
 
             return TypedResults.Ok();
         })
@@ -730,6 +758,41 @@ public static class IdentityEndpoints
 
         return !await userManager.IsInRoleAsync(user, ExternalLoginResolver.InstanceAdminRole);
     }
+
+    /// <summary>
+    /// Why the account may not reset its password through <c>/forgotPassword</c> and
+    /// <c>/resetPassword</c>, or <c>null</c> when it may.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><c>password_login_disabled</c> — <see cref="IsPasswordLoginDisabledAsync"/>, the exact
+    /// predicate the password-login gate uses: a password the account could not sign in with is
+    /// not worth resetting, and the reset mail is one more thing that would bypass SSO.</item>
+    /// <item><c>sso_only_account</c> — <see cref="IsSsoOnlyAccountAsync"/>, regardless of that
+    /// switch and of role: forgot-password must not be the way an IdP-provisioned account acquires
+    /// a local credential that outlives its deprovisioning at the IdP.</item>
+    /// </list>
+    /// The admin-initiated reset (<c>resetUserPassword</c>) is deliberately not subject to either.
+    /// It is the break-glass path.
+    /// </remarks>
+    internal static async Task<string?> GetSelfServiceResetRefusalAsync(IServiceProvider sp, UserManager<BinStashUser> userManager, BinStashUser user)
+    {
+        if (await IsPasswordLoginDisabledAsync(sp, userManager, user))
+            return "password_login_disabled";
+
+        if (await IsSsoOnlyAccountAsync(userManager, user))
+            return "sso_only_account";
+
+        return null;
+    }
+
+    /// <summary>
+    /// An account with no local password and at least one external login — what SSO
+    /// just-in-time provisioning creates. A local account later linked to an IdP keeps its
+    /// password and is not SSO-only.
+    /// </summary>
+    internal static async Task<bool> IsSsoOnlyAccountAsync(UserManager<BinStashUser> userManager, BinStashUser user) =>
+        !await userManager.HasPasswordAsync(user) && (await userManager.GetLoginsAsync(user)).Count > 0;
 
     private static ValidationProblem CreateValidationProblem(string errorCode, string errorDescription) =>
         TypedResults.ValidationProblem(new Dictionary<string, string[]> {

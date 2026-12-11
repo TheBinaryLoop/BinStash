@@ -126,6 +126,11 @@ SSO start requests (`/login`, `/cli`) and the CLI token exchange share the
 `RateLimiting:Authentication` budget with password logins. The default is 10 requests per minute
 per client IP. Raise it if many users sign in from behind one NAT or proxy address.
 
+The completion step (`/api/auth/sso/complete`) has its own, more generous budget,
+`RateLimiting:SsoCompletion`: by default 60 requests per minute per client IP. A tight limit there
+would discard logins the user has just finished at the IdP. Like every policy it is configured with
+`PermitLimit` and `Window`, e.g. `RateLimiting__SsoCompletion__PermitLimit=120`.
+
 Example environment for a container deployment:
 
 ```bash
@@ -200,6 +205,32 @@ for everyone except instance admins:
 - The login page hides the password form behind an *Administrator? Sign in with a password* link.
 - The setting has no effect while no provider is active, so users can never be locked out
   entirely.
+- Non-admins cannot use self-service password reset either (see below).
+
+### Self-service password reset
+
+*Forgot password* (`/api/auth/forgotPassword`, `/api/auth/resetPassword`) is refused when:
+
+1. `DisablePasswordLoginForNonAdmins` is in effect for the account: the same condition the
+   password sign-in check uses (switch on, at least one provider active, account not an instance
+   admin).
+2. The account is **SSO-only**: it has no local password and at least one external login, which is
+   what just-in-time provisioning creates. This applies regardless of the switch and of the
+   account's roles. A local account that was later linked to an IdP keeps its password and is not
+   affected.
+
+`forgotPassword` then answers exactly as for an unknown address and sends no mail, so the refusal
+does not reveal anything about the account. `resetPassword` answers exactly as for an invalid
+reset code, including for a code that was issued before the restriction applied. Each refusal is
+recorded in the audit log as `user.password.reset_requested` or `user.password.reset_completed`
+with outcome `Denied` and a `reason` of `password_login_disabled` or `sso_only_account`.
+
+A successful self-service reset revokes all of the account's refresh tokens, as the admin reset
+does, so sessions from before the reset cannot be renewed.
+
+**Break-glass:** an instance admin can still set a password on any account, including an SSO-only
+one, with the `resetUserPassword` mutation (Instance → Users). That path is never blocked and is
+audited as `user.admin.password_reset`.
 
 ## Setup: Keycloak
 
@@ -292,12 +323,10 @@ redeemed twice within its two-minute lifetime, but only by someone who also hold
 
 ## Operational notes and limitations
 
-- **Deprovisioning is not automatic.** Disabling a user at the IdP stops new SSO logins, but:
-  - existing BinStash sessions and refresh tokens stay valid until they expire (30 days);
-  - a JIT user can set a local password through *Forgot password*, because their email is
-    confirmed.
-
-  Disable the user in BinStash as well.
+- **Deprovisioning is not automatic.** Disabling a user at the IdP stops new SSO logins, but
+  existing BinStash sessions and refresh tokens stay valid until they expire (30 days). Disable
+  the user in BinStash as well. (A JIT user cannot give themselves a local password through
+  *Forgot password*; see [Self-service password reset](#self-service-password-reset).)
 - No SAML or LDAP. ADFS and Entra are supported through OIDC.
 - No IdP-initiated login, no front-channel or back-channel logout, and no group-to-role mapping.
   New users always start as plain members, and admins assign roles in BinStash.

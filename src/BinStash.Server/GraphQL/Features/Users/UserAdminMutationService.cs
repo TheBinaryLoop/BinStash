@@ -19,6 +19,8 @@ using BinStash.Core.Auth.Instance;
 using BinStash.Core.Auth.Tenant;
 using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
+using BinStash.Server.Auth.Tenant;
+using BinStash.Server.Auth.Tokens;
 using BinStash.Server.GraphQL.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -57,6 +59,7 @@ public sealed class UserAdminMutationService
     private readonly UserManager<BinStashUser> _userManager;
     private readonly IOptions<IdentityOptions> _identityOptions;
     private readonly IAuditLogWriter _audit;
+    private readonly TenantJoinService _tenantJoin;
 
     public UserAdminMutationService(
         BinStashDbContext db,
@@ -64,7 +67,8 @@ public sealed class UserAdminMutationService
         IAuthorizationService authorizationService,
         UserManager<BinStashUser> userManager,
         IOptions<IdentityOptions> identityOptions,
-        IAuditLogWriter audit)
+        IAuditLogWriter audit,
+        TenantJoinService tenantJoin)
     {
         _db = db;
         _httpContextAccessor = httpContextAccessor;
@@ -72,12 +76,20 @@ public sealed class UserAdminMutationService
         _userManager = userManager;
         _identityOptions = identityOptions;
         _audit = audit;
+        _tenantJoin = tenantJoin;
     }
 
     /// <summary>
     /// Creates an account that can sign in immediately: its email is already confirmed, so the
     /// instance's mail delivery is never involved.
     /// </summary>
+    /// <remarks>
+    /// In single-tenant mode the account also joins the default tenant, as self-registered and
+    /// SSO-provisioned accounts do — otherwise it could sign in to an instance with nothing in it
+    /// for it. It joins as a plain member with no role: unlike self-registration it never becomes
+    /// the tenant's admin, even when the tenant has none yet. Multi-tenant mode joins nothing;
+    /// <see cref="AddUserToTenantAsync"/> places the account explicitly.
+    /// </remarks>
     public async Task<AdminUserPasswordResultGql> CreateUserAsync(CreateUserInput input, CancellationToken ct)
     {
         await EnsureInstanceAdminAsync();
@@ -102,6 +114,10 @@ public sealed class UserAdminMutationService
         if (await _userManager.FindByEmailAsync(email) is not null)
             throw Validation("An account with this email address already exists.");
 
+        // Resolved before the account exists, so a stale default tenant cannot fail the membership
+        // insert after CreateAsync — which would leave an account whose generated password is lost.
+        var defaultTenantId = await _tenantJoin.ResolveDefaultTenantAsync(ct);
+
         var generatedPassword = string.IsNullOrEmpty(input.Password)
             ? InitialPasswordGenerator.Generate(_identityOptions.Value.Password)
             : null;
@@ -124,6 +140,10 @@ public sealed class UserAdminMutationService
         if (!result.Succeeded)
             throw Validation(result);
 
+        var joinedTenantId = defaultTenantId is { } tenantId && await _tenantJoin.JoinAsMemberAsync(user.Id, tenantId, ct)
+            ? tenantId
+            : (Guid?)null;
+
         await _audit.WriteAsync(new AuditEntryDraft
         {
             Action = AuditActions.UserCreatedByAdmin,
@@ -134,9 +154,29 @@ public sealed class UserAdminMutationService
             Metadata = new Dictionary<string, object?>
             {
                 ["emailConfirmed"] = true,
-                ["passwordGenerated"] = generatedPassword is not null
+                ["passwordGenerated"] = generatedPassword is not null,
+                ["tenantId"] = joinedTenantId
             }
         }, ct);
+
+        if (joinedTenantId is { } joined)
+        {
+            // Also on the tenant's own trail, as AddUserToTenantAsync records it, so the tenant's
+            // admins can see who joined and how.
+            await _audit.WriteAsync(new AuditEntryDraft
+            {
+                Action = AuditActions.MemberAddedByAdmin,
+                TenantId = joined,
+                TargetType = nameof(TenantMember),
+                TargetId = user.Id.ToString(),
+                TargetName = user.Email,
+                Metadata = new Dictionary<string, object?>
+                {
+                    ["roles"] = Array.Empty<string>(),
+                    ["reason"] = "single_tenant_default"
+                }
+            }, ct);
+        }
 
         return new AdminUserPasswordResultGql { User = ToGql(user), GeneratedPassword = generatedPassword };
     }
@@ -185,6 +225,12 @@ public sealed class UserAdminMutationService
     /// security stamp change). A lockout from
     /// failed attempts is cleared too, since a user who has forgotten their password is usually
     /// also locked out by the time they ask an admin.
+    /// <para>
+    /// This is the break-glass path, and it is deliberately not subject to the restrictions on
+    /// self-service reset (<c>/api/auth/forgotPassword</c>, <c>/resetPassword</c>): it works while
+    /// password sign-in is disabled for non-admins, and it can give an SSO-only account a local
+    /// password. Only an instance admin can call it, and every use is audited.
+    /// </para>
     /// </remarks>
     public async Task<AdminUserPasswordResultGql> ResetUserPasswordAsync(ResetUserPasswordInput input, CancellationToken ct)
     {
@@ -209,13 +255,8 @@ public sealed class UserAdminMutationService
             await _userManager.SetLockoutEndDateAsync(user, null);
         await _userManager.ResetAccessFailedCountAsync(user);
 
-        var now = DateTimeOffset.UtcNow;
-        var activeTokens = await _db.UserRefreshTokens
-            .Where(t => t.UserId == user.Id && t.RevokedAt == null && t.ExpiresAt > now)
-            .ToListAsync(ct);
-        foreach (var refreshToken in activeTokens)
-            refreshToken.RevokedAt = now;
-        await _db.SaveChangesAsync(ct);
+        // ResetPasswordAsync has already rotated the security stamp; the refresh tokens are what it misses.
+        var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(_db, user.Id, ct);
 
         await _audit.WriteAsync(new AuditEntryDraft
         {
@@ -227,7 +268,7 @@ public sealed class UserAdminMutationService
             Metadata = new Dictionary<string, object?>
             {
                 ["passwordGenerated"] = generatedPassword is not null,
-                ["revokedSessions"] = activeTokens.Count
+                ["revokedSessions"] = revokedSessions
             }
         }, ct);
 

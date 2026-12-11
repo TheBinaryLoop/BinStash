@@ -22,6 +22,7 @@ using BinStash.Infrastructure.Data;
 using BinStash.Server.Auth;
 using BinStash.Server.Auth.Instance;
 using BinStash.Server.Auth.Tenant;
+using BinStash.Server.Configuration;
 using BinStash.Server.GraphQL.Features.Users;
 using FluentAssertions;
 using HotChocolate;
@@ -54,6 +55,9 @@ public sealed class UserAdminMutationServiceTests : IAsyncDisposable
     private readonly AsyncServiceScope _scope;
     private readonly MutableHttpContextAccessor _http = new();
     private readonly RecordingAuditWriter _audit = new();
+
+    /// <summary>Multi-tenant by default, so the existing tests see no automatic tenant join.</summary>
+    private TenancySettings _tenancy = new() { Mode = TenancyMode.Multi };
 
     private BinStashDbContext Db => _scope.ServiceProvider.GetRequiredService<BinStashDbContext>();
     private UserManager<BinStashUser> Users => _scope.ServiceProvider.GetRequiredService<UserManager<BinStashUser>>();
@@ -104,6 +108,8 @@ public sealed class UserAdminMutationServiceTests : IAsyncDisposable
 
         services.AddSingleton<IHttpContextAccessor>(_http);
         services.AddSingleton<IAuditLogWriter>(_audit);
+        services.AddSingleton<IOptionsMonitor<TenancySettings>>(_ => new StaticMonitor<TenancySettings>(() => _tenancy));
+        services.AddScoped<TenantJoinService>();
         services.AddScoped<UserAdminMutationService>();
 
         _root = services.BuildServiceProvider();
@@ -366,6 +372,87 @@ public sealed class UserAdminMutationServiceTests : IAsyncDisposable
         (await act.Should().ThrowAsync<GraphQLException>()).Which.Errors.Should().ContainSingle(e => e.Code == "VALIDATION");
     }
 
+    [Fact]
+    public async Task CreateUser_InSingleTenantMode_JoinsTheDefaultTenantAsAPlainMember_EvenWhenItHasNoAdmin()
+    {
+        await SeedAsync();
+        // A default tenant nobody administers yet: exactly the case in which self-registration
+        // would make the joiner its TenantAdmin. An admin-created account must not get that.
+        var defaultTenant = new Tenant { Id = Guid.NewGuid(), Name = "Default", Slug = "default", CreatedByUserId = _instanceAdmin.Id, Status = TenantStatus.Active };
+        Db.Tenants.Add(defaultTenant);
+        await Db.SaveChangesAsync(Ct);
+        (await Db.TenantRoleAssignments.AnyAsync(r => r.TenantId == defaultTenant.Id, Ct)).Should().BeFalse();
+        _tenancy = new TenancySettings { Mode = TenancyMode.Single, DefaultTenantId = defaultTenant.Id };
+        ActAs(_instanceAdmin);
+
+        var result = await Sut.CreateUserAsync(new CreateUserInput
+        {
+            Email = "single@example.test", FirstName = "Sin", LastName = "Gle", Password = StrongPassword
+        }, Ct);
+
+        var userId = result.User.Id;
+        Db.ChangeTracker.Clear();
+        (await Db.TenantMembers.CountAsync(m => m.UserId == userId, Ct)).Should().Be(1);
+        (await Db.TenantMembers.AnyAsync(m => m.UserId == userId && m.TenantId == defaultTenant.Id, Ct)).Should().BeTrue();
+        (await Db.TenantRoleAssignments.AnyAsync(r => r.UserId == userId, Ct)).Should().BeFalse();
+
+        // Proven against the real tenant authorization rules: a member, and nothing more.
+        var principal = MutableHttpContextAccessor.PrincipalFor(userId);
+        var authorization = _scope.ServiceProvider.GetRequiredService<IAuthorizationService>();
+        (await AuthChecker.CheckTenantPermissionAsync(principal, authorization, defaultTenant.Id, TenantPermission.Member)).Succeeded.Should().BeTrue();
+        (await AuthChecker.CheckTenantPermissionAsync(principal, authorization, defaultTenant.Id, TenantPermission.Admin)).Succeeded.Should().BeFalse();
+
+        _audit.Entries.Should().HaveCount(2);
+        var created = _audit.Entries.Single(e => e.Action == AuditActions.UserCreatedByAdmin);
+        created.InstanceScoped.Should().BeTrue();
+        created.Metadata!["tenantId"].Should().Be(defaultTenant.Id);
+        var added = _audit.Entries.Single(e => e.Action == AuditActions.MemberAddedByAdmin);
+        added.TenantId.Should().Be(defaultTenant.Id);
+        added.TargetId.Should().Be(userId.ToString());
+        ((string[])added.Metadata!["roles"]!).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task CreateUser_InMultiTenantMode_JoinsNoTenant_EvenWithADefaultTenantConfigured()
+    {
+        await SeedAsync();
+        _tenancy = new TenancySettings { Mode = TenancyMode.Multi, DefaultTenantId = _tenant.Id };
+        ActAs(_instanceAdmin);
+
+        var result = await Sut.CreateUserAsync(new CreateUserInput
+        {
+            Email = "multi@example.test", FirstName = "Mul", LastName = "Ti", Password = StrongPassword
+        }, Ct);
+
+        var userId = result.User.Id;
+        Db.ChangeTracker.Clear();
+        (await Db.TenantMembers.AnyAsync(m => m.UserId == userId, Ct)).Should().BeFalse();
+        (await Db.TenantRoleAssignments.AnyAsync(r => r.UserId == userId, Ct)).Should().BeFalse();
+
+        var entry = _audit.Entries.Should().ContainSingle().Subject;
+        entry.Action.Should().Be(AuditActions.UserCreatedByAdmin);
+        entry.Metadata!["tenantId"].Should().BeNull();
+    }
+
+    [Fact]
+    public async Task CreateUser_InSingleTenantMode_WithAMissingDefaultTenant_StillCreatesTheAccount()
+    {
+        await SeedAsync();
+        // Before the setup wizard has created the default tenant, or after it was deleted.
+        _tenancy = new TenancySettings { Mode = TenancyMode.Single, DefaultTenantId = Guid.NewGuid() };
+        ActAs(_instanceAdmin);
+
+        var result = await Sut.CreateUserAsync(new CreateUserInput
+        {
+            Email = "orphan@example.test", FirstName = "Or", LastName = "Phan"
+        }, Ct);
+
+        result.GeneratedPassword.Should().NotBeNullOrEmpty();
+        Db.ChangeTracker.Clear();
+        (await Db.TenantMembers.AnyAsync(m => m.UserId == result.User.Id, Ct)).Should().BeFalse();
+        _audit.Entries.Should().ContainSingle().Which.Metadata!["tenantId"].Should().BeNull();
+    }
+
     // -------------------------------------------------------------------------
     // Confirm email
     // -------------------------------------------------------------------------
@@ -462,6 +549,27 @@ public sealed class UserAdminMutationServiceTests : IAsyncDisposable
         result.GeneratedPassword.Should().NotBeNullOrEmpty();
         var stored = await Users.FindByIdAsync(_plainUser.Id.ToString());
         (await Users.CheckPasswordAsync(stored!, result.GeneratedPassword!)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ResetUserPassword_ForAnSsoOnlyAccount_IsAllowed_AsTheBreakGlassPath()
+    {
+        await SeedAsync();
+        // What SSO just-in-time provisioning creates: no password, one external login. Self-service
+        // reset refuses this account; the admin reset deliberately does not.
+        var ssoUser = new BinStashUser
+        {
+            Id = Guid.NewGuid(), Email = "sso@example.test", UserName = "sso@example.test", EmailConfirmed = true, FirstName = "S", LastName = "O"
+        };
+        (await Users.CreateAsync(ssoUser)).Succeeded.Should().BeTrue();
+        (await Users.AddLoginAsync(ssoUser, new UserLoginInfo("https://idp.example", "sub-sso", "Corp"))).Succeeded.Should().BeTrue();
+        ActAs(_instanceAdmin);
+
+        var result = await Sut.ResetUserPasswordAsync(new ResetUserPasswordInput { UserId = ssoUser.Id }, Ct);
+
+        var stored = await Users.FindByIdAsync(ssoUser.Id.ToString());
+        (await Users.CheckPasswordAsync(stored!, result.GeneratedPassword!)).Should().BeTrue();
+        _audit.Entries.Should().ContainSingle().Which.Action.Should().Be(AuditActions.UserPasswordResetByAdmin);
     }
 
     [Fact]
@@ -624,6 +732,13 @@ public sealed class UserAdminMutationServiceTests : IAsyncDisposable
 
         public static ClaimsPrincipal PrincipalFor(Guid userId)
             => new(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, userId.ToString())], "Test"));
+    }
+
+    private sealed class StaticMonitor<T>(Func<T> value) : IOptionsMonitor<T>
+    {
+        public T CurrentValue => value();
+        public T Get(string? name) => value();
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
     }
 
     /// <summary>Only so a <see cref="UserManager{TUser}"/> can be constructed for the password validator.</summary>

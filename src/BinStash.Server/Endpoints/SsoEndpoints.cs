@@ -78,10 +78,13 @@ public static class SsoEndpoints
         group.MapGet("/{provider}/cli", StartCliLogin)
             .RequireRateLimiting(RateLimitPolicies.Authentication);
 
-        // Not rate limited: it does nothing without the external cookie, which only a successful
-        // IdP round trip (already throttled at /login and /cli) produces. Throttling it would
-        // throw away a login the user has just completed at the IdP.
-        group.MapGet("/complete", CompleteAsync);
+        // Its own, generous budget rather than the shared Authentication one: it does nothing
+        // without the external cookie, which only a completed IdP round trip (already throttled
+        // at /login and /cli) produces, and a tight limit here would throw away a login the user
+        // has just completed at the IdP. It is still limited, because each call resolves — and
+        // may provision — an account.
+        group.MapGet("/complete", CompleteAsync)
+            .RequireRateLimiting(RateLimitPolicies.SsoCompletion);
 
         group.MapPost("/cli/token", RedeemCliCodeAsync)
             .RequireRateLimiting(RateLimitPolicies.Authentication);
