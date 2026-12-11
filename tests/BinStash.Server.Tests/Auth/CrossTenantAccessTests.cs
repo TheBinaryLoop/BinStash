@@ -54,6 +54,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using BinStash.Server.Services.Releases;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -319,7 +320,7 @@ public sealed class CrossTenantAccessTests : IAsyncDisposable
             tenantId, repoId, releaseId, null, null, null, diffReleaseId,
             httpContext.Response, Db, new IngestContentValidationTests.InMemoryChunkStoreService(),
             new IngestContentValidationTests.NoOpMetering(), new BufferedTrafficRecorder(), quota,
-            Options.Create(new BillingSettings()), new NullAudit(), NullLoggerFactory.Instance, CancellationToken.None
+            Options.Create(new BillingSettings()), new NullAudit(), new ReleaseDownloadFailures(new MemoryCache(new MemoryCacheOptions())), NullLoggerFactory.Instance, CancellationToken.None
         ])!;
     }
 

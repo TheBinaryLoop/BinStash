@@ -292,11 +292,11 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         harness.Lifetime.Aborted.Should().BeTrue();
     }
 
-    private static IResult LookUpFailure(Guid tenantId, Guid releaseId, Guid downloadId, ReleaseDownloadFailures failures)
+    private async Task<IResult> LookUpFailure(Guid tenantId, Guid repoId, Guid releaseId, Guid downloadId, ReleaseDownloadFailures failures)
     {
         var method = typeof(ReleaseEndpoints).GetMethod("GetReleaseDownloadFailure", BindingFlags.NonPublic | BindingFlags.Static);
         method.Should().NotBeNull();
-        return (IResult)method!.Invoke(null, [tenantId, releaseId, downloadId, failures])!;
+        return await (Task<IResult>)method!.Invoke(null, [tenantId, repoId, releaseId, downloadId, _db, failures, CancellationToken.None])!;
     }
 
     private static Guid DownloadIdOf(Harness harness)
@@ -323,15 +323,16 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         harness.Lifetime.Aborted.Should().BeTrue();
         var downloadId = DownloadIdOf(harness);
 
-        var problem = LookUpFailure(harness.TenantId, harness.ReleaseId, downloadId, harness.Failures)
+        var problem = (await LookUpFailure(harness.TenantId, harness.RepoId, harness.ReleaseId, downloadId, harness.Failures))
             .Should().BeOfType<ProblemHttpResult>().Subject;
         problem.StatusCode.Should().Be(500);
         problem.ProblemDetails.Extensions[ReleaseIntegrityErrorMiddleware.IntegrityCodeExtension].Should().Be("stored-content-corrupt");
         problem.ProblemDetails.Extensions["objectHash"].Should().Be(HashOf(bad.Chunks[0]).ToHexString());
 
-        LookUpFailure(Guid.NewGuid(), harness.ReleaseId, downloadId, harness.Failures).Should().BeOfType<NotFound>("another tenant cannot read it");
-        LookUpFailure(harness.TenantId, Guid.NewGuid(), downloadId, harness.Failures).Should().BeOfType<NotFound>("nor can it be read through another release");
-        LookUpFailure(harness.TenantId, harness.ReleaseId, Guid.NewGuid(), harness.Failures).Should().BeOfType<NotFound>();
+        (await LookUpFailure(Guid.NewGuid(), harness.RepoId, harness.ReleaseId, downloadId, harness.Failures)).Should().BeOfType<NotFound>("another tenant cannot read it");
+        (await LookUpFailure(harness.TenantId, harness.RepoId, Guid.NewGuid(), downloadId, harness.Failures)).Should().BeOfType<NotFound>("nor can it be read through another release");
+        (await LookUpFailure(harness.TenantId, harness.RepoId, harness.ReleaseId, Guid.NewGuid(), harness.Failures)).Should().BeOfType<NotFound>();
+        (await LookUpFailure(harness.TenantId, Guid.NewGuid(), harness.ReleaseId, downloadId, harness.Failures)).Should().BeOfType<NotFound>("nor through a repository the release is not in");
     }
 
     [Fact]
@@ -342,7 +343,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         await DownloadAsync(harness);
 
         harness.Lifetime.Aborted.Should().BeFalse();
-        LookUpFailure(harness.TenantId, harness.ReleaseId, DownloadIdOf(harness), harness.Failures).Should().BeOfType<NotFound>();
+        (await LookUpFailure(harness.TenantId, harness.RepoId, harness.ReleaseId, DownloadIdOf(harness), harness.Failures)).Should().BeOfType<NotFound>();
     }
 
     [Fact]
