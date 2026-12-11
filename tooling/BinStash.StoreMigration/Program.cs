@@ -16,6 +16,7 @@
 using System.Diagnostics;
 using BinStash.Contracts.Hashing;
 using BinStash.Core.Compression;
+using BinStash.Infrastructure.Storage.Durability;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Infrastructure.Storage.Indexing;
 using BinStash.Infrastructure.Storage.Packing;
@@ -69,6 +70,25 @@ if (!Directory.Exists(fileDefsRoot))
     Console.Error.WriteLine($"ERROR: FileDefs directory not found: {fileDefsRoot}");
     return 1;
 }
+
+// The same exclusive lock a server takes when it opens the store (ObjectStore's constructor), held
+// until the process exits: this tool rewrites packs and indexes directly, without an ObjectStore,
+// so nothing else would stop it running under a live server. Taken for a dry run too, since a
+// survey of a store that a server is writing would report a state that never existed. Acquiring
+// it creates <storeRoot>/.binstash.lock and .binstash.lock.owner if they are not there yet.
+StoreLock storeLock;
+try
+{
+    storeLock = StoreLock.Acquire(storeRoot);
+}
+catch (StoreLockedException ex)
+{
+    Console.Error.WriteLine($"ERROR: {ex.Message}");
+    Console.Error.WriteLine("Stop the BinStash server that uses this store before migrating it.");
+    return 2;
+}
+
+using var heldStoreLock = storeLock;
 
 const long maxPackSize = 4L * 1024 * 1024 * 1024; // must match ObjectStore.MaxPackSize
 

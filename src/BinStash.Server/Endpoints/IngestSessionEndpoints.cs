@@ -21,6 +21,7 @@ using BinStash.Contracts.Release;
 using BinStash.Core.Auth.Repository;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Extensions;
 using BinStash.Core.Serialization;
 using BinStash.Core.Serialization.Utils;
@@ -258,40 +259,10 @@ public static class IngestSessionEndpoints
         if (ingestSession.State == IngestSessionState.Created)
             ingestSession.State = IngestSessionState.InProgress;
 
-        var fileDefinitions = new Dictionary<Hash32, (List<Hash32> Chunks, long Length)>();
-        /*using var ms = new MemoryStream();
-        await using var decompressionStream = new ZstdNet.DecompressionStream(request.Body);
-        await decompressionStream.CopyToAsync(ms);
-        ms.Position = 0;*/
+        Dictionary<Hash32, (List<Hash32> Chunks, long Length)> fileDefinitions;
         try
         {
-            await using var decompressionStream = new DecompressionStream(request.Body);
-            using var reader = new BinaryReader(decompressionStream);
-            var chunkChecksums = await ChecksumCompressor.TransposeDecompressHashesAsync(decompressionStream);
-            var batchCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-            for (var i = 0; i < batchCount; i++)
-            {
-                var fileChecksumBytes = reader.ReadBytes(32);
-                if (fileChecksumBytes.Length != 32)
-                    return Results.BadRequest("Truncated file checksum in batch.");
-
-                var fileChecksum = new Hash32(fileChecksumBytes);
-                var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
-                var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-                if (chunkCount < 0)
-                    return Results.BadRequest("Invalid chunk count in batch.");
-
-                // Capacity is capped: the count is client-supplied and only bounded by the payload.
-                var chunks = new List<Hash32>(Math.Min(chunkCount, 4096));
-                for (var j = 0; j < chunkCount; j++)
-                {
-                    var chunkIndex = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-                    if (chunkIndex < 0 || chunkIndex >= chunkChecksums.Count)
-                        return Results.BadRequest("Invalid chunk index in batch.");
-                    chunks.Add(chunkChecksums[chunkIndex]);
-                }
-                fileDefinitions[fileChecksum] = (chunks, fileLength);
-            }
+            fileDefinitions = await FileDefinitionBatchCodec.DecodeAsync(request.Body, request.HttpContext.RequestAborted);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or ZstdException)
         {
@@ -315,11 +286,38 @@ public static class IngestSessionEndpoints
 
         // Every definition in the batch is checked before any is stored: the store keeps the first
         // definition written for a file hash forever, so a wrong one must never get that far.
+        string? firstMissingChunkError = null;
+        var missingChunks = new List<MissingChunk>();
         foreach (var (fileHash, (chunks, length)) in newFileDefinitions)
         {
-            var error = await IngestContentValidator.ValidateFileDefinitionAsync(chunkStoreService, storeMeta, fileHash, length, chunks, request.HttpContext.RequestAborted);
-            if (error is not null)
-                return Results.BadRequest(error);
+            var check = await IngestContentValidator.CheckFileDefinitionAsync(chunkStoreService, storeMeta, fileHash, length, chunks, request.HttpContext.RequestAborted);
+            if (check.Error is null)
+                continue;
+
+            if (check.MissingChunks.Count == 0)
+                return Results.BadRequest(check.Error);
+
+            // Collected across the batch: whether a missing chunk is the client's fault or the
+            // store's depends on the catalogue, and the answer should cover all of them at once.
+            firstMissingChunkError ??= check.Error;
+            missingChunks.AddRange(check.MissingChunks);
+        }
+
+        if (firstMissingChunkError is not null)
+        {
+            var lost = await LostChunkTriage.TriageAsync(db, storeMeta, missingChunks, ingestSession.Id, repoId,
+                loggerFactory.CreateLogger(typeof(IngestSessionEndpoints).FullName!), request.HttpContext.RequestAborted);
+
+            if (lost is null)
+                return Results.BadRequest(firstMissingChunkError);
+
+            return Results.Problem(
+                title: lost.CanBeRepairedByUpload ? "Chunks lost by the chunk store" : "Stored chunk data is missing",
+                detail: lost.Describe(),
+                statusCode: StatusCodes.Status500InternalServerError,
+                extensions: lost.CanBeRepairedByUpload
+                    ? new Dictionary<string, object?> { [LostChunks.TrailerKey] = lost.ListedHex() }
+                    : null);
         }
 
         foreach (var fileDefinition in newFileDefinitions)
@@ -419,17 +417,8 @@ public static class IngestSessionEndpoints
 
     private static async Task<IResult> UploadChunkAsync(Guid repoId, Guid sessionId, string chunkChecksum, BinStashDbContext db, Stream chunkStream, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine)
     {
-        Hash32 checksum;
-        try
-        {
-            // Not Hash32.FromHexString: it ignores the parse status, so non-hex input silently
-            // becomes a partly zeroed hash instead of an error.
-            checksum = new Hash32(Convert.FromHexString(chunkChecksum));
-        }
-        catch (Exception ex) when (ex is FormatException or ArgumentException)
-        {
+        if (!Hash32.TryParse(chunkChecksum, out var checksum))
             return Results.BadRequest("The chunk checksum must be 64 hexadecimal characters.");
-        }
 
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
@@ -521,15 +510,8 @@ public static class IngestSessionEndpoints
             if (chunk.Data is null || chunk.Data.Length == 0)
                 return Results.BadRequest($"Chunk {chunk.Checksum} has no data.");
 
-            Hash32 claimed;
-            try
-            {
-                claimed = new Hash32(Convert.FromHexString(chunk.Checksum ?? string.Empty));
-            }
-            catch (Exception ex) when (ex is FormatException or ArgumentException)
-            {
+            if (!Hash32.TryParse(chunk.Checksum, out var claimed))
                 return Results.BadRequest($"Invalid chunk checksum '{chunk.Checksum}': must be 64 hexadecimal characters.");
-            }
 
             var actual = IngestContentValidator.HashChunk(chunk.Data);
             if (actual != claimed)

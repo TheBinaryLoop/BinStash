@@ -51,9 +51,11 @@ public static class Program
     private static bool IsCliFxStackTraceParseFailure(FormatException ex) =>
         ex.Message.StartsWith("Failed to parse stacktrace", StringComparison.Ordinal);
 
-    private static CommandLineApplication BuildApplication() =>
+    /// <param name="console">The console to use instead of the process's; for tests.</param>
+    internal static CommandLineApplication BuildApplication(CliFx.Infrastructure.IConsole? console = null) =>
         new CommandLineApplicationBuilder()
             .AddCommandsFromThisAssembly()
+            .UseConsole(console ?? new CliFx.Infrastructure.SystemConsole())
             .UseTypeInstantiator(_ =>
             {
                 var services = new ServiceCollection();

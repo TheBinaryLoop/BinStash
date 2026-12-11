@@ -29,6 +29,7 @@ using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Server.Billing;
 using BinStash.Server.Configuration;
 using BinStash.Server.Endpoints;
+using BinStash.Server.Middlewares;
 using BinStash.Server.Services.ChunkStores;
 using BinStash.Server.Services.Usage;
 using FluentAssertions;
@@ -37,6 +38,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -131,7 +133,9 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         return new Harness { TenantId = tenantId, ReleaseId = releaseId, Store = fake };
     }
 
-    private async Task<IResult> DownloadAsync(Harness harness)
+    private async Task<IResult> DownloadAsync(Harness harness) => await DownloadAsync(harness, diffReleaseId: null);
+
+    private async Task<IResult> DownloadAsync(Harness harness, Guid? diffReleaseId)
     {
         var method = typeof(ReleaseEndpoints).GetMethod("GetReleaseDownloadAsync", BindingFlags.NonPublic | BindingFlags.Static);
         method.Should().NotBeNull();
@@ -145,7 +149,7 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
             new TenantUsageService(_db), harness.Audit);
 
         return await (Task<IResult>)method!.Invoke(null, [
-            harness.TenantId, harness.ReleaseId, null, null, null, (Guid?)null,
+            harness.TenantId, harness.ReleaseId, null, null, null, diffReleaseId,
             httpContext.Response, _db, harness.Store, new NoOpMetering(), new BufferedTrafficRecorder(), quota,
             Options.Create(new BillingSettings()), harness.Audit, NullLoggerFactory.Instance, CancellationToken.None
         ])!;
@@ -299,6 +303,110 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
         harness.Body.Length.Should().Be(0);
     }
 
+    /// <summary>
+    /// A diff download (against an older release of the same target) carries a content hash on
+    /// every entry, so the CLI's verifier accepts it. Unchanged files used to break it: they
+    /// resolved to a zero hash on the base side and the download failed with a 500.
+    /// </summary>
+    [Fact]
+    public async Task Diff_download_entries_all_carry_verifiable_hashes()
+    {
+        var kept = ValidFile("kept.bin", 4000, 3000);
+        var oldChanged = ValidFile("changed.bin", 2000, 1000);
+        var newChanged = oldChanged with { Chunks = [oldChanged.Chunks[0], RandomBytes(1500)] };
+        newChanged = newChanged with { FileHash = HashOf(newChanged.Chunks.SelectMany(c => c).ToArray()), Length = 3500 };
+        var added = ValidFile("added.bin", 700);
+        var harness = await SeedAsync(kept, oldChanged, newChanged, added);
+
+        var baseReleaseId = Guid.NewGuid();
+        var baseDefinition = HashOf([42]);
+        var repo = await _db.Repositories.SingleAsync(Ct);
+        var baseRelease = new Release { Id = baseReleaseId, Version = "0.9.0", RepoId = repo.Id, Repository = repo, CreatedAt = DateTimeOffset.UtcNow };
+        _db.Releases.Add(baseRelease);
+        _db.ReleaseVariants.Add(new ReleaseVariant
+        {
+            ReleaseId = baseReleaseId, Release = baseRelease, TargetKey = ReleaseTarget.Default,
+            ReleaseDefinitionChecksum = baseDefinition, CreatedAt = DateTimeOffset.UtcNow, SerializerVersion = 0,
+        });
+        await _db.SaveChangesAsync(Ct);
+
+        harness.Store.FilesByDefinition[default(Hash32).ToHexString()] = [kept, newChanged with { Name = "changed.bin" }, added];
+        harness.Store.FilesByDefinition[baseDefinition.ToHexString()] = [kept, oldChanged];
+
+        var result = await DownloadAsync(harness, baseReleaseId);
+
+        result.Should().BeOfType<EmptyHttpResult>();
+        harness.Lifetime.Aborted.Should().BeFalse();
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(harness.Body.ToArray()), Ct);
+        verified.Select(v => v.Name).Should().BeEquivalentTo(
+            "delta-manifest.json",
+            $"chunks/{HashOf(newChanged.Chunks[1]).ToHexString()}",
+            $"files/{added.FileHash.ToHexString()}");
+        verified.Single(v => v.Name.StartsWith("files/", StringComparison.Ordinal)).Hash.Should().Be(added.FileHash);
+    }
+
+    /// <summary>
+    /// The release row exists and names a definition the store no longer has: a server-side data
+    /// loss, raised for ReleaseIntegrityErrorMiddleware to answer — not a bare 500, not a 404.
+    /// </summary>
+    [Fact]
+    public async Task Missing_release_definition_is_an_integrity_error_naming_the_release()
+    {
+        var harness = await SeedAsync(ValidFile("a.bin", 100));
+        harness.Store.ReleaseDefinitionMissing = true;
+
+        var act = () => DownloadAsync(harness);
+
+        var ex = (await act.Should().ThrowAsync<ReleasePackageIntegrityException>()).Which;
+        ex.IsMissing.Should().BeTrue();
+        ex.ReleaseId.Should().Be(harness.ReleaseId.ToString());
+        ex.ExpectedHash.Should().Be(default(Hash32).ToHexString());
+        harness.Body.Length.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true, "Release definition is missing", ReleaseIntegrityErrorMiddleware.MissingCode)]
+    [InlineData(false, "Release definition is corrupt", ReleaseIntegrityErrorMiddleware.CorruptCode)]
+    public async Task Middleware_answers_a_lost_or_corrupt_definition_with_a_logged_problem(bool missing, string title, string code)
+    {
+        var releaseId = Guid.NewGuid().ToString();
+        var hash = new string('a', 64);
+        var ex = missing
+            ? ReleasePackageIntegrityException.Missing(hash, releaseId)
+            : new ReleasePackageIntegrityException(hash, new string('b', 64), "x.rdef");
+
+        var logger = new CapturingLogger();
+        var middleware = new ReleaseIntegrityErrorMiddleware(_ => throw ex, logger);
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+        context.Request.RouteValues["id"] = missing ? "not-used-when-the-exception-names-it" : releaseId;
+
+        await middleware.InvokeAsync(context);
+
+        context.Response.StatusCode.Should().Be(500);
+        context.Response.ContentType.Should().StartWith("application/problem+json");
+        context.Response.Body.Position = 0;
+        using var json = await System.Text.Json.JsonDocument.ParseAsync(context.Response.Body, cancellationToken: Ct);
+        json.RootElement.GetProperty("title").GetString().Should().Be(title);
+        json.RootElement.GetProperty("detail").GetString().Should().Contain(releaseId).And.Contain(hash);
+        json.RootElement.GetProperty(ReleaseIntegrityErrorMiddleware.IntegrityCodeExtension).GetString().Should().Be(code);
+        json.RootElement.GetProperty("releaseId").GetString().Should().Be(releaseId);
+        logger.ErrorCount.Should().Be(1);
+    }
+
+    private sealed class CapturingLogger : ILogger<ReleaseIntegrityErrorMiddleware>
+    {
+        public int ErrorCount { get; private set; }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Error)
+                ErrorCount++;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
     // Fakes
 
@@ -337,11 +445,21 @@ public sealed class ReleaseDownloadVerificationTests : IDisposable
             return Task.FromResult<byte[]?>(record.Serialize());
         }
 
+        /// <summary>Per release definition hash, the files it lists; otherwise every file in <see cref="Files"/>.</summary>
+        public Dictionary<string, List<ServedFile>> FilesByDefinition { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Makes the release definition read fail the way ObjectStore reports a missing file.</summary>
+        public bool ReleaseDefinitionMissing { get; set; }
+
         public Task<byte[]?> RetrieveReleasePackageAsync(ChunkStore store, string packageId)
         {
+            if (ReleaseDefinitionMissing)
+                throw new FileNotFoundException(packageId + ".rdef");
+
+            var files = FilesByDefinition.TryGetValue(packageId, out var listed) ? listed : Files;
             var package = new ReleasePackage
             {
-                OutputArtifacts = Files.Select(f => new OutputArtifact
+                OutputArtifacts = files.Select(f => new OutputArtifact
                 {
                     Path = $"comp/{f.Name}",
                     ComponentName = "comp",

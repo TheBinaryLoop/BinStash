@@ -29,6 +29,7 @@ using BinStash.Contracts.Repo;
 using BinStash.Contracts.Tenant;
 using BinStash.Core.Chunking;
 using BinStash.Core.Compression;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization;
 using BinStash.Core.Serialization.Utils;
 using CliFx.Infrastructure;
@@ -42,9 +43,32 @@ namespace BinStash.Cli.Clients;
 public class BinStashApiClient
 {
     private readonly HttpClient _httpClient;
-    private readonly IAsyncPolicy<HttpResponseMessage> _retryPolicy = HttpPolicyExtensions.HandleTransientHttpError().OrResult(msg => msg.StatusCode == HttpStatusCode.TooManyRequests).WaitAndRetryAsync(5, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)));
+    // Transient failures are retried. A 500 that carries a problem+json body is not: the server
+    // produced it deliberately (an integrity failure of its stored data, for instance), so asking
+    // again only delays the same answer by a minute of back-off. A crash's 500 has no such body.
+    private readonly IAsyncPolicy<HttpResponseMessage> _retryPolicy = Policy<HttpResponseMessage>
+        .Handle<HttpRequestException>()
+        .OrResult(msg => (IsTransientServerError(msg) && !IsDeliberateServerError(msg)) || msg.StatusCode == HttpStatusCode.TooManyRequests)
+        .WaitAndRetryAsync(5, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)));
     private readonly IConsole? _console;
-    
+
+    private static bool IsTransientServerError(HttpResponseMessage msg)
+        => (int)msg.StatusCode >= 500 || msg.StatusCode == HttpStatusCode.RequestTimeout;
+
+    internal static bool IsDeliberateServerError(HttpResponseMessage msg)
+        => msg.StatusCode == HttpStatusCode.InternalServerError
+           && string.Equals(msg.Content.Headers.ContentType?.MediaType, "application/problem+json", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// For tests: talks through <paramref name="handler"/> directly, without authentication or the
+    /// retry policy.
+    /// </summary>
+    internal BinStashApiClient(string rootUrl, HttpMessageHandler handler, IConsole? console = null)
+    {
+        _httpClient = new HttpClient(handler) { BaseAddress = new Uri(rootUrl) };
+        _console = console;
+    }
+
     public BinStashApiClient(string rootUrl, Func<Task<string>>? authTokenFactory = null!, IConsole? console = null, string authScheme = "Bearer")
     {
         authTokenFactory ??= () => Task.FromResult(string.Empty);
@@ -181,7 +205,7 @@ public class BinStashApiClient
         
         await serializeTask; // propagate any serializer exception
         
-        response.EnsureSuccessStatusCode();
+        await EnsureCompatibleAsync(response);
         
         if (response.StatusCode != HttpStatusCode.Created)
         {
@@ -208,18 +232,11 @@ public class BinStashApiClient
 
         var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.ToString());
         var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
-        if (response.StatusCode == HttpStatusCode.BadRequest)
-        {
-            _console?.WriteLine($"Bad request: {await response.Content.ReadAsStringAsync()}");
-            return null;
-        }
-        
+
+        // A 400 included (for instance "a target must be specified"): the server's reason is the
+        // message, rather than a raw body on the console and a generic failure.
         if (!response.IsSuccessStatusCode)
-        {
-            var body = await response.Content.ReadAsStringAsync();
-            throw new HttpRequestException(
-                $"Download failed with {(int)response.StatusCode} {response.StatusCode}: {body}", null, response.StatusCode);
-        }
+            throw await BinStashApiException.FromResponseAsync(response, "Download failed");
 
         // Written to a side file and moved into place only once complete and verified, so that
         // neither an interrupted transfer nor a failed verification leaves something at
@@ -310,7 +327,7 @@ public class BinStashApiClient
             request.Content = JsonContent.Create(uploadDtos, SourceGenerationContext.Default.ListChunkUploadDto);
             
             var response = await _httpClient.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureCompatibleAsync(response);
 
             uploaded += batch.Length;
             if (progressCallback != null)
@@ -326,39 +343,14 @@ public class BinStashApiClient
 
         foreach (var batch in fileDefinitionsToUpload.Chunk(batchSize))
         {
-            var hashesForBatch = batch.SelectMany(x => x.Value.Chunks).Distinct().ToList();
-            using var ms = new MemoryStream();
-            await using (var compressionStream = new CompressionStream(ms))
-            {
-                await compressionStream.WriteAsync(
-                    ChecksumCompressor.TransposeCompress(hashesForBatch.Select(x => x.GetBytes()).ToList()),
-                    cancellationToken);
+            var compressedData = await FileDefinitionBatchCodec.EncodeAsync(batch, cancellationToken);
 
-                await VarIntUtils.WriteVarIntAsync(compressionStream, batch.Length, cancellationToken);
-
-                foreach (var (fileHash, (chunkList, fileLength)) in batch)
-                {
-                    await compressionStream.WriteAsync(fileHash.GetBytes(), cancellationToken);
-                    await VarIntUtils.WriteVarIntAsync(compressionStream, fileLength, cancellationToken);
-                    await VarIntUtils.WriteVarIntAsync(compressionStream, chunkList.Count, cancellationToken);
-
-                    var indexMap = new Dictionary<Hash32,int>(hashesForBatch.Count);
-                    for (var idx = 0; idx < hashesForBatch.Count; idx++)
-                        indexMap[hashesForBatch[idx]] = idx;
-
-                    foreach (var chunkHash in chunkList)
-                        await VarIntUtils.WriteVarIntAsync(compressionStream, indexMap[chunkHash], cancellationToken);
-                }
-            } // the scope ends here, so we're disposing the compression stream which ensures end-of-frame is written
-
-            var compressedData = ms.ToArray();
-        
             var request = new HttpRequestMessage(HttpMethod.Post, $"tenants/{tenantId}/repositories/{repoId}/ingest/sessions/{ingestSessionId}/files/batch");
             request.Headers.Add("X-Ingest-Session-Id", ingestSessionId.ToString());
             request.Content = new ByteArrayContent(compressedData);
             
             var response = await _httpClient.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureCompatibleAsync(response);
 
             uploaded += batch.Length;
             if (progressCallback != null)
@@ -400,7 +392,8 @@ public class BinStashApiClient
             throw new CliVersionIncompatibleException(clientVersion, minimumVersion, serverVersion);
         }
 
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+            throw await BinStashApiException.FromResponseAsync(response);
     }
 
     private async Task<T?> GetAsync<T>(string path, JsonTypeInfo<T> typeInfo)

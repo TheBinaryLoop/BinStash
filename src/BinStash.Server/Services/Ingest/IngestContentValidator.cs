@@ -60,52 +60,83 @@ internal static class IngestContentValidator
         long fileLength,
         IReadOnlyList<Hash32> chunks,
         CancellationToken ct = default)
+        => (await CheckFileDefinitionAsync(chunkStoreService, store, fileHash, fileLength, chunks, ct).ConfigureAwait(false)).Error;
+
+    /// <summary>
+    /// <see cref="ValidateFileDefinitionAsync"/>, also reporting every chunk of the definition
+    /// that the store could not produce.
+    /// </summary>
+    /// <remarks>
+    /// A missing chunk is a client error only if the client could have known: when the catalogue
+    /// lists the chunk, the store lost it, and the caller must tell the two apart (see
+    /// <see cref="LostChunkTriage"/>). All of a definition's chunks are still read once one is
+    /// missing, so a single round trip reports all of them.
+    /// </remarks>
+    public static async Task<FileDefinitionCheck> CheckFileDefinitionAsync(
+        IChunkStoreService chunkStoreService,
+        ChunkStore store,
+        Hash32 fileHash,
+        long fileLength,
+        IReadOnlyList<Hash32> chunks,
+        CancellationToken ct = default)
     {
         var fileHex = fileHash.ToHexString();
 
         if (fileLength < 0)
-            return $"File definition {fileHex} has a negative length ({fileLength}).";
+            return FileDefinitionCheck.Invalid($"File definition {fileHex} has a negative length ({fileLength}).");
 
         if (chunks.Count == 0 && fileLength != 0)
-            return $"File definition {fileHex} declares {fileLength} bytes but lists no chunks.";
+            return FileDefinitionCheck.Invalid($"File definition {fileHex} declares {fileLength} bytes but lists no chunks.");
 
         if (chunks.Count > 0 && fileLength == 0)
-            return $"File definition {fileHex} is empty but lists {chunks.Count} chunk(s).";
+            return FileDefinitionCheck.Invalid($"File definition {fileHex} is empty but lists {chunks.Count} chunk(s).");
 
         using var verifier = new FileContentVerifier(fileHash, fileLength);
 
-        var inFlight = new Queue<(Hash32 Hash, Task<byte[]?> Read)>(ReadAhead);
+        var inFlight = new Queue<(Hash32 Hash, Task<ChunkRead> Read)>(ReadAhead);
         var next = 0;
+        List<MissingChunk>? missing = null;
 
         while (next < chunks.Count && inFlight.Count < ReadAhead)
-            inFlight.Enqueue((chunks[next], ReadChunkOrNullAsync(chunkStoreService, store, chunks[next++])));
+            inFlight.Enqueue((chunks[next], ReadChunkAsync(chunkStoreService, store, chunks[next++])));
 
         while (inFlight.Count > 0)
         {
             ct.ThrowIfCancellationRequested();
 
             var (hash, read) = inFlight.Dequeue();
-            var data = await read.ConfigureAwait(false);
+            var result = await read.ConfigureAwait(false);
 
-            if (data is null)
+            if (result.Data is null)
             {
-                // Let the reads already started finish before returning; their results no longer matter.
-                await DrainAsync(inFlight).ConfigureAwait(false);
-                return $"File definition {fileHex} references chunk {hash.ToHexString()}, which is not in the chunk store. " +
-                       "Upload the chunks before the file definitions that use them.";
+                // Keep going: the rest of the list is read only to find the other missing chunks.
+                missing ??= [];
+                if (!missing.Exists(m => m.Hash == hash))
+                    missing.Add(new MissingChunk(hash, result.NotIndexed));
             }
-
-            verifier.Append(data);
-
-            // Fail fast on an over-long list rather than reading the rest of it.
-            if (verifier.BytesSeen > fileLength)
+            else if (missing is null)
             {
-                await DrainAsync(inFlight).ConfigureAwait(false);
-                return $"File definition {fileHex} declares {fileLength} bytes but its chunks add up to more.";
+                verifier.Append(result.Data);
+
+                // Fail fast on an over-long list rather than reading the rest of it.
+                if (verifier.BytesSeen > fileLength)
+                {
+                    await DrainAsync(inFlight).ConfigureAwait(false);
+                    return FileDefinitionCheck.Invalid($"File definition {fileHex} declares {fileLength} bytes but its chunks add up to more.");
+                }
             }
 
             if (next < chunks.Count)
-                inFlight.Enqueue((chunks[next], ReadChunkOrNullAsync(chunkStoreService, store, chunks[next++])));
+                inFlight.Enqueue((chunks[next], ReadChunkAsync(chunkStoreService, store, chunks[next++])));
+        }
+
+        if (missing is not null)
+        {
+            return new FileDefinitionCheck(
+                $"File definition {fileHex} references chunk {missing[0].Hash.ToHexString()}, which is not in the chunk store" +
+                (missing.Count > 1 ? $" ({missing.Count} chunks of it are missing)" : "") +
+                ". Upload the chunks before the file definitions that use them.",
+                missing);
         }
 
         try
@@ -114,10 +145,10 @@ internal static class IngestContentValidator
         }
         catch (ContentIntegrityException ex)
         {
-            return $"File definition {fileHex} does not describe that file: {ex.Message}";
+            return FileDefinitionCheck.Invalid($"File definition {fileHex} does not describe that file: {ex.Message}");
         }
 
-        return null;
+        return FileDefinitionCheck.Valid;
     }
 
     /// <summary>
@@ -165,27 +196,35 @@ internal static class IngestContentValidator
     /// </summary>
     public static bool IsLegacyUnknownLength(long fileLength, int chunkCount) => fileLength == 0 && chunkCount > 0;
 
-    private static async Task<byte[]?> ReadChunkOrNullAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 hash)
+    /// <summary>A chunk read: the bytes, or why there are none.</summary>
+    private readonly record struct ChunkRead(byte[]? Data, bool NotIndexed);
+
+    private static async Task<ChunkRead> ReadChunkAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 hash)
     {
         try
         {
-            return await chunkStoreService.RetrieveChunkAsync(store, hash.ToHexString()).ConfigureAwait(false);
+            var data = await chunkStoreService.RetrieveChunkAsync(store, hash.ToHexString()).ConfigureAwait(false);
+            return new ChunkRead(data, NotIndexed: data is null);
         }
         catch (System.Collections.Generic.KeyNotFoundException)
         {
-            return null;
+            // The store's index has no entry for the hash: the bytes are not there, and an upload
+            // of them is stored as new.
+            return new ChunkRead(null, NotIndexed: true);
         }
         catch (FileNotFoundException)
         {
-            return null;
+            // Indexed, but the pack the index points into is gone. An upload would be deduplicated
+            // against the dead index entry and repair nothing.
+            return new ChunkRead(null, NotIndexed: false);
         }
         catch (DirectoryNotFoundException)
         {
-            return null;
+            return new ChunkRead(null, NotIndexed: false);
         }
     }
 
-    private static async Task DrainAsync(Queue<(Hash32 Hash, Task<byte[]?> Read)> inFlight)
+    private static async Task DrainAsync(Queue<(Hash32 Hash, Task<ChunkRead> Read)> inFlight)
     {
         while (inFlight.Count > 0)
         {

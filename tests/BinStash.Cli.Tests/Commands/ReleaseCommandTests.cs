@@ -1,0 +1,219 @@
+// Copyright (C) 2025-2026  Lukas Eßmann
+//
+//     This program is free software: you can redistribute it and/or modify
+//     it under the terms of the GNU Affero General Public License as published
+//     by the Free Software Foundation, either version 3 of the License, or
+//     (at your option) any later version.
+//
+//     This program is distributed in the hope that it will be useful,
+//     but WITHOUT ANY WARRANTY; without even the implied warranty of
+//     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//     GNU Affero General Public License for more details.
+//
+//     You should have received a copy of the GNU Affero General Public License
+//     along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+using BinStash.Cli.Commands;
+using BinStash.Cli.Tests.TestSupport;
+using CliFx.Infrastructure;
+using FluentAssertions;
+using static BinStash.Cli.Tests.TestSupport.TestArchives;
+
+namespace BinStash.Cli.Tests.Commands;
+
+/// <summary>
+/// The release commands run end to end — argument parsing, HTTP against a fake server, extraction,
+/// exit code — the way a build script runs them. Credentials come from <c>--token</c>, so the
+/// user's stored CLI login is never read.
+/// </summary>
+public sealed class ReleaseCommandTests : IAsyncDisposable
+{
+    private const string Slug = "acme";
+    private static readonly Guid TenantId = Guid.NewGuid();
+    private static readonly Guid RepoId = Guid.NewGuid();
+    private static readonly Guid ReleaseId = Guid.NewGuid();
+
+    private readonly FakeBinStashServer _server = new();
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "binstash-cli-tests", Guid.NewGuid().ToString("N"));
+
+    public ReleaseCommandTests()
+    {
+        Directory.CreateDirectory(_root);
+        _server.Json("/api/tenants", $$"""[{"tenantId":"{{TenantId}}","name":"Acme","slug":"{{Slug}}","joinedAt":"2026-01-01T00:00:00Z","role":"Owner"}]""");
+        _server.Json($"/api/tenants/{TenantId}/repositories", $$"""[{"id":"{{RepoId}}","name":"app","storageClass":"standard"}]""");
+        _server.Json($"/api/tenants/{TenantId}/repositories/{RepoId}/releases", $$"""[{"id":"{{ReleaseId}}","version":"1.0.0","createdAt":"2026-01-01T00:00:00Z"}]""");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        try { Directory.Delete(_root, recursive: true); }
+        catch (IOException) { /* temp dir */ }
+    }
+
+    private string DownloadPath => $"/api/tenants/{TenantId}/repositories/{RepoId}/releases/{ReleaseId}/download";
+
+    private string Target => Path.Combine(_root, "target");
+
+    private async Task<(int ExitCode, string Output, string Error)> RunAsync(params string[] args)
+    {
+        using var console = new FakeInMemoryConsole();
+        var exitCode = await Program.BuildApplication(console).RunAsync(
+            [.. args, "--url", _server.Url, "--tenant", Slug, "--token", "test-token"],
+            new Dictionary<string, string>());
+        return (exitCode, console.ReadOutputString(), console.ReadErrorString());
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Not found is a failure
+
+    [Theory]
+    [InlineData("install")]
+    [InlineData("download")]
+    public async Task Unknown_repository_exits_non_zero_naming_it(string command)
+    {
+        var (exitCode, _, error) = await RunAsync("release", command, "-r", "nope", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.NotFound);
+        error.Should().Contain("Repository 'nope' not found").And.Contain("app");
+    }
+
+    [Theory]
+    [InlineData("install")]
+    [InlineData("download")]
+    public async Task Unknown_release_exits_non_zero_naming_it(string command)
+    {
+        var (exitCode, _, error) = await RunAsync("release", command, "-r", "app", "-v", "9.9.9", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.NotFound);
+        error.Should().Contain("Release '9.9.9' not found in repository 'app'");
+        Directory.Exists(Target).Should().BeFalse("nothing is created for a release that does not exist");
+    }
+
+    [Fact]
+    public async Task Release_list_of_an_unknown_repository_exits_non_zero()
+    {
+        var (exitCode, _, error) = await RunAsync("release", "list", "-r", "nope");
+
+        exitCode.Should().Be(CliExitCodes.NotFound);
+        error.Should().Contain("Repository 'nope' not found");
+    }
+
+    [Fact]
+    public async Task Repository_without_releases_reports_the_release_as_not_found()
+    {
+        _server.Json($"/api/tenants/{TenantId}/repositories/{RepoId}/releases", "[]");
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.NotFound);
+        error.Should().Contain("has no releases");
+    }
+
+    [Fact]
+    public async Task Unknown_tenant_exits_non_zero()
+    {
+        using var console = new FakeInMemoryConsole();
+        var exitCode = await Program.BuildApplication(console).RunAsync(
+            ["release", "list", "-r", "app", "--url", _server.Url, "--tenant", "other", "--token", "t"],
+            new Dictionary<string, string>());
+
+        exitCode.Should().NotBe(0);
+        console.ReadErrorString().Should().Contain("The tenant 'other' does not exist");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Install verifies the archive before and after extracting it
+
+    [Fact]
+    public async Task Install_extracts_and_verifies_every_file()
+    {
+        var a = RandomBytes(3000);
+        var b = RandomBytes(10);
+        _server.Bytes(DownloadPath, await BuildAsync(("comp/a.bin", a, null), ("comp/sub/b.txt", b, null)));
+
+        var (exitCode, output, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(0, error);
+        output.Should().Contain("Verified 2 installed file(s)");
+        (await File.ReadAllBytesAsync(Path.Combine(Target, "comp", "a.bin"), TestContext.Current.CancellationToken)).Should().Equal(a);
+        (await File.ReadAllBytesAsync(Path.Combine(Target, "comp", "sub", "b.txt"), TestContext.Current.CancellationToken)).Should().Equal(b);
+        File.Exists(Path.Combine(Target, "release-id.txt")).Should().BeTrue();
+        File.Exists(Path.Combine(Target, "1.0.0.tar.zst")).Should().BeFalse("the downloaded archive is removed after installing");
+    }
+
+    [Fact]
+    public async Task Install_of_an_archive_that_fails_verification_extracts_nothing_and_exits_with_the_integrity_code()
+    {
+        var a = RandomBytes(3000);
+        _server.Bytes(DownloadPath, await BuildAsync(("comp/a.bin", a, HashOf(RandomBytes(3000)))));
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.IntegrityFailure);
+        error.Should().Contain("INTEGRITY ERROR").And.Contain("comp/a.bin");
+        File.Exists(Path.Combine(Target, "comp", "a.bin")).Should().BeFalse("nothing is extracted from an archive that failed verification");
+        File.Exists(Path.Combine(Target, "release-id.txt")).Should().BeFalse();
+        Directory.EnumerateFiles(Target, "*", SearchOption.AllDirectories).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Install_with_a_path_over_300_characters_works()
+    {
+        var name = string.Join('/', Enumerable.Range(0, 20).Select(i => $"segment-{i:00}")) + "/" + new string('f', 120) + ".bin";
+        name.Length.Should().BeGreaterThan(300);
+        var a = RandomBytes(100);
+        _server.Bytes(DownloadPath, await BuildAsync((name, a, null)));
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(0, error);
+        (await File.ReadAllBytesAsync(Path.Combine(Target, name), TestContext.Current.CancellationToken)).Should().Equal(a);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Server problems are reported in the server's words
+
+    [Fact]
+    public async Task Corrupt_release_definition_on_the_server_is_explained_and_exits_with_the_integrity_code()
+    {
+        _server.Json(DownloadPath,
+            $$"""{"title":"Release definition is corrupt","status":500,"detail":"The stored definition of release {{ReleaseId}} (abcdef) failed its integrity check and was not used.","integrityError":"release-definition-corrupt","releaseId":"{{ReleaseId}}","definitionHash":"abcdef"}""",
+            status: 500, contentType: "application/problem+json");
+
+        var (exitCode, _, error) = await RunAsync("release", "download", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.IntegrityFailure);
+        error.Should().Contain("Release definition is corrupt")
+            .And.Contain(ReleaseId.ToString())
+            .And.Contain("abcdef")
+            .And.Contain("administrator");
+        error.Should().NotContain("Response status code does not indicate success");
+    }
+
+    [Fact]
+    public async Task A_download_the_server_refuses_as_a_bad_request_shows_its_reason()
+    {
+        // What the server answers for a release with several targets when none is named.
+        _server.Json(DownloadPath, "\"This release has 2 variants, so a target must be specified. Available: linux-x64, win-x64.\"",
+            status: 400, contentType: "application/json");
+
+        var (exitCode, _, error) = await RunAsync("release", "install", "-r", "app", "-v", "1.0.0", "-f", Target);
+
+        exitCode.Should().Be(CliExitCodes.Failure);
+        error.Should().Contain("400").And.Contain("a target must be specified").And.Contain("linux-x64");
+    }
+
+    [Fact]
+    public async Task A_server_error_on_a_listing_call_shows_the_problem_detail()
+    {
+        _server.Json($"/api/tenants/{TenantId}/repositories",
+            """{"title":"Forbidden","status":403,"detail":"You do not have access to this tenant's repositories."}""",
+            status: 403, contentType: "application/problem+json");
+
+        var (exitCode, _, error) = await RunAsync("release", "list", "-r", "app");
+
+        exitCode.Should().Be(CliExitCodes.Failure);
+        error.Should().Contain("403").And.Contain("You do not have access");
+    }
+}

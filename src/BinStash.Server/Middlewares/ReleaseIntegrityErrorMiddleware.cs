@@ -31,6 +31,15 @@ namespace BinStash.Server.Middlewares;
 /// </remarks>
 public sealed class ReleaseIntegrityErrorMiddleware(RequestDelegate next, ILogger<ReleaseIntegrityErrorMiddleware> logger)
 {
+    /// <summary>Problem-details extension naming the kind of integrity failure.</summary>
+    public const string IntegrityCodeExtension = "integrityError";
+
+    /// <summary><see cref="IntegrityCodeExtension"/> for a release definition that fails its hash check.</summary>
+    public const string CorruptCode = "release-definition-corrupt";
+
+    /// <summary><see cref="IntegrityCodeExtension"/> for a release definition missing from the store.</summary>
+    public const string MissingCode = "release-definition-missing";
+
     public async Task InvokeAsync(HttpContext ctx)
     {
         try
@@ -39,26 +48,46 @@ public sealed class ReleaseIntegrityErrorMiddleware(RequestDelegate next, ILogge
         }
         catch (ReleasePackageIntegrityException ex)
         {
-            // The release endpoints address a release as {id}; name it when the route has one.
-            var releaseId = ctx.GetRouteValue("id")?.ToString();
+            // The release endpoints address a release as {id}; name it when the route has one,
+            // unless the reader named the release itself (a diff base, for instance).
+            var releaseId = ex.ReleaseId ?? ctx.GetRouteValue("id")?.ToString();
             var subject = releaseId is null ? "this release" : $"release {releaseId}";
 
-            logger.LogError(ex,
-                "Release definition integrity check failed for {Subject} ({Method} {Path}): definition {ExpectedHash} hashes to {ActualHash}",
-                subject, ctx.Request.Method, ctx.Request.Path, ex.ExpectedHash, ex.ActualHash);
+            if (ex.IsMissing)
+            {
+                logger.LogError(ex,
+                    "Release definition missing for {Subject} ({Method} {Path}): definition {ExpectedHash} is not in the chunk store",
+                    subject, ctx.Request.Method, ctx.Request.Path, ex.ExpectedHash);
+            }
+            else
+            {
+                logger.LogError(ex,
+                    "Release definition integrity check failed for {Subject} ({Method} {Path}): definition {ExpectedHash} hashes to {ActualHash}",
+                    subject, ctx.Request.Method, ctx.Request.Path, ex.ExpectedHash, ex.ActualHash);
+            }
 
             if (ctx.Response.HasStarted)
                 throw;
 
             ctx.Response.Clear();
             ctx.Response.StatusCode = StatusCodes.Status500InternalServerError;
-            await ctx.Response.WriteAsJsonAsync(new ProblemDetails
+            var problem = new ProblemDetails
             {
                 Status = StatusCodes.Status500InternalServerError,
-                Title = "Release definition is corrupt",
-                Detail = $"The stored definition of {subject} ({ex.ExpectedHash}) failed its integrity check " +
-                         "and was not used. No content was served. An administrator must restore the file from a backup."
-            }, options: null, contentType: "application/problem+json");
+                Title = ex.IsMissing ? "Release definition is missing" : "Release definition is corrupt",
+                Detail = ex.IsMissing
+                    ? $"The stored definition of {subject} ({ex.ExpectedHash}) is missing from the chunk store. " +
+                      "No content was served. An administrator must restore the file from a backup."
+                    : $"The stored definition of {subject} ({ex.ExpectedHash}) failed its integrity check " +
+                      "and was not used. No content was served. An administrator must restore the file from a backup."
+            };
+
+            // Machine-readable, for clients that want to say more than the status code.
+            problem.Extensions[IntegrityCodeExtension] = ex.IsMissing ? MissingCode : CorruptCode;
+            problem.Extensions["releaseId"] = releaseId;
+            problem.Extensions["definitionHash"] = ex.ExpectedHash;
+
+            await ctx.Response.WriteAsJsonAsync(problem, options: null, contentType: "application/problem+json");
         }
     }
 }

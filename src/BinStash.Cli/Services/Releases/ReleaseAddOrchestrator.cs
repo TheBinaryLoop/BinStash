@@ -198,17 +198,37 @@ public sealed class ReleaseAddOrchestrator
 
                 if (uploadPlan.FileDefinitions.Count > 0)
                 {
-                    ctx.Status("Uploading file definitions...");
-                    await grpcClient.UploadFileDefinitionsAsync(
-                        repository.Id,
-                        ingestSessionId,
-                        uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
-                        progressCallback: (uploaded, total) =>
+                    await LostChunkRecovery.UploadFileDefinitionsAsync(
+                        async () =>
                         {
-                            ctx.Status($"Uploading file definitions ({uploaded}/{total}, {(double)uploaded / total:P2})...");
-                            return Task.CompletedTask;
+                            ctx.Status("Uploading file definitions...");
+                            await grpcClient.UploadFileDefinitionsAsync(
+                                repository.Id,
+                                ingestSessionId,
+                                uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
+                                progressCallback: (uploaded, total) =>
+                                {
+                                    ctx.Status($"Uploading file definitions ({uploaded}/{total}, {(double)uploaded / total:P2})...");
+                                    return Task.CompletedTask;
+                                },
+                                cancellationToken: ct);
                         },
-                        cancellationToken: ct);
+                        async () =>
+                        {
+                            ctx.Status("Re-uploading chunks lost by the server...");
+                            var replan = await _serverUploadPlanner.CreateAsync(
+                                restClient, request.TenantId, repository.Id, ingestSessionId, hashingResult, chunkMapResult, ct);
+
+                            if (replan.MissingChunkEntries.Count > 0)
+                            {
+                                await grpcClient.UploadChunksAsync(
+                                    repository.Id, ingestSessionId, chunker, replan.MissingChunkEntries.ToList(), cancellationToken: ct);
+                            }
+
+                            console.MarkupLineInterpolated($"[yellow]The server had lost {replan.MissingChunkEntries.Count} chunk(s) of this release; they were uploaded again.[/]");
+                            return replan.MissingChunkEntries.Count;
+                        },
+                        log);
                 }
 
                 var releasePackage = _releasePackageBuilder.Build(

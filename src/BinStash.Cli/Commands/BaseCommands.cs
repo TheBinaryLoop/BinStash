@@ -18,6 +18,7 @@ using BinStash.Cli.Versioning;
 using CliFx;
 using CliFx.Binding;
 using CliFx.Infrastructure;
+using Grpc.Core;
 
 namespace BinStash.Cli.Commands;
 
@@ -27,21 +28,31 @@ public abstract class CommandBase : ICommand
 
     public async ValueTask ExecuteAsync(IConsole console)
     {
-        if (!await PreCheckAsync(console)) // TODO: Let precheck return a list of errors instead of a bool
-        {
-            // Exit early if the check fails
-            await console.Error.WriteLineAsync("Pre-checks failed. Aborting.");
-            return;
-        }
-
+        // Every failure leaves through a CommandException, so the process exits non-zero: a
+        // command that printed an error and then exited 0 would let a script carry on as if it
+        // had worked.
         try
         {
+            // The pre-checks print what is wrong themselves.
+            if (!await PreCheckAsync(console)) // TODO: Let precheck return a list of errors instead of a bool
+                throw new CommandException("Pre-checks failed. Aborting.", CliExitCodes.Failure);
+
             await ExecuteCommandAsync(console);
         }
         catch (CliVersionIncompatibleException ex)
         {
-            await console.Error.WriteLineAsync(
-                $"[ERROR] {ex.Message}");
+            throw new CommandException($"[ERROR] {ex.Message}", CliExitCodes.Failure);
+        }
+        catch (BinStashApiException ex)
+        {
+            // The server's own words (problem+json title and detail), not a bare status code.
+            throw new CommandException(ex.Message, ex.IsIntegrityFailure ? CliExitCodes.IntegrityFailure : CliExitCodes.Failure);
+        }
+        catch (RpcException ex)
+        {
+            throw new CommandException(
+                $"The server answered {ex.StatusCode}: {ex.Status.Detail}",
+                ex.StatusCode == StatusCode.DataLoss ? CliExitCodes.IntegrityFailure : CliExitCodes.Failure);
         }
     }
 
@@ -231,6 +242,11 @@ public abstract class TenantCommandBase : AuthenticatedCommandBase
         catch (CliVersionIncompatibleException ex)
         {
             await console.Error.WriteLineAsync($"[ERROR] {ex.Message}");
+            return false;
+        }
+        catch (BinStashApiException ex)
+        {
+            await console.Error.WriteLineAsync($"Failed to retrieve tenants: {ex.Message}");
             return false;
         }
 

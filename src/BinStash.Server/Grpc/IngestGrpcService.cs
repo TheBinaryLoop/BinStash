@@ -20,6 +20,7 @@ using BinStash.Core.Billing;
 using BinStash.Core.Traffic;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization.Utils;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Grpc;
@@ -114,12 +115,11 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         while (await requestStream.MoveNext(context.CancellationToken))
         {
             var msg = requestStream.Current;
-            var batchPayload = msg.Payload.Memory.ToArray();
-
             Dictionary<Hash32, (List<Hash32> Chunks, long Length)> batch;
             try
             {
-                batch = await DecodeFileDefinitionsBatchAsync(batchPayload, context.CancellationToken);
+                await using var payloadStream = new MemoryStream(msg.Payload.Memory.ToArray(), writable: false);
+                batch = await FileDefinitionBatchCodec.DecodeAsync(payloadStream, context.CancellationToken);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or ZstdException)
             {
@@ -140,6 +140,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             // Validated before any definition of the batch is stored: the store keeps the first
             // definition written for a file hash forever, so a wrong one must never get there.
             var toStore = new List<(Hash32 FileHash, long Length, List<Hash32> Chunks)>();
+            string? firstMissingChunkError = null;
+            var missingChunks = new List<MissingChunk>();
             foreach (var fileDefinition in batch)
             {
                 var fileHash = fileDefinition.Key;
@@ -152,12 +154,37 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 if (existingSet.Contains(fileHash))
                     continue;
 
-                var error = await IngestContentValidator.ValidateFileDefinitionAsync(
+                var check = await IngestContentValidator.CheckFileDefinitionAsync(
                     _chunkStoreService, store, fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks, context.CancellationToken);
-                if (error is not null)
-                    throw new RpcException(new Status(StatusCode.InvalidArgument, error));
+                if (check.Error is not null)
+                {
+                    if (check.MissingChunks.Count == 0)
+                        throw new RpcException(new Status(StatusCode.InvalidArgument, check.Error));
+
+                    // Collected across the batch; see the REST endpoint for why.
+                    firstMissingChunkError ??= check.Error;
+                    missingChunks.AddRange(check.MissingChunks);
+                    continue;
+                }
 
                 toStore.Add((fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks));
+            }
+
+            if (firstMissingChunkError is not null)
+            {
+                var lost = await LostChunkTriage.TriageAsync(_db, store, missingChunks, ingestId, repo.Id, _logger, context.CancellationToken);
+                if (lost is null)
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, firstMissingChunkError));
+
+                // DATA_LOSS, not INVALID_ARGUMENT: the store lost data the client had every reason to
+                // believe was there. The trailer tells a current client that re-uploading the listed
+                // chunks (they are now reported missing again) and retrying will succeed.
+                if (!lost.CanBeRepairedByUpload)
+                    throw new RpcException(new Status(StatusCode.Internal, lost.Describe()));
+
+                throw new RpcException(
+                    new Status(StatusCode.DataLoss, lost.Describe()),
+                    new Metadata { { LostChunks.TrailerKey, lost.ListedHex() } });
             }
 
             foreach (var (fileHash, fileLength, chunkList) in toStore)
@@ -316,6 +343,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         var chunksWrittenNew = 0;
 
         // Buffer incoming chunks and process in batches to minimise per-chunk DB round trips.
+        //
+        // A call is not all-or-nothing, deliberately. Each full batch is written to the store as
+        // soon as it is verified, but catalogue rows are only collected and saved once, after the
+        // whole stream has been read. So when a later message fails (a checksum mismatch, a store
+        // error, a cancelled call), the earlier batches leave bytes without catalogue rows, and
+        // never the reverse: this call never saves a row for bytes it did not store. Bytes without
+        // a row are recoverable: chunks/missing still reports them missing, the client uploads
+        // them again, the store deduplicates the write (WasNew=false) and the row is written then.
+        // Bytes nothing ever references are unreachable to garbage collection like any other
+        // unreferenced object (its interplay with a concurrent re-upload is F09 in
+        // docs/data-integrity-assessment.md, not specific to this path). Holding a whole call in
+        // memory to make it atomic would buy nothing over that and cost a call's worth of chunk
+        // data in RAM. The unique-violation fallback below errs the same way: it drops this call's
+        // rows rather than ever writing one without bytes.
         const int batchSize = 64;
         var pendingBatch = new List<(Hash32 Hash, byte[] Data)>(batchSize);
 
@@ -449,47 +490,5 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             NewUniqueLogicalBytes = newlyWrittenLogicalBytes.Values.Sum(),
             NewCompressedBytes = newlyWrittenCompressedBytes.Values.Sum()
         };
-    }
-    
-    private static async Task<Dictionary<Hash32, (List<Hash32> Chunks, long Length)>> DecodeFileDefinitionsBatchAsync(byte[] payload, CancellationToken cancellationToken = default)
-    {
-        var result = new Dictionary<Hash32, (List<Hash32> Chunks, long Length)>();
-
-        await using var payloadStream = new MemoryStream(payload, writable: false);
-        await using var decompressionStream = new DecompressionStream(payloadStream);
-        using var reader = new BinaryReader(decompressionStream, Encoding.UTF8, leaveOpen: true);
-
-        var chunkChecksums = await ChecksumCompressor.TransposeDecompressHashesAsync(decompressionStream, cancellationToken);
-        var batchCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-
-        for (var i = 0; i < batchCount; i++)
-        {
-            var fileChecksumBytes = reader.ReadBytes(32);
-            if (fileChecksumBytes.Length != 32)
-                throw new InvalidOperationException("Invalid file checksum length in batch payload.");
-
-            var fileChecksum = new Hash32(fileChecksumBytes);
-            var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
-            var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-
-            if (chunkCount < 0)
-                throw new InvalidOperationException("Invalid chunk count in batch payload.");
-
-            // Capacity is capped: the count is client-supplied and only bounded by the payload.
-            var chunks = new List<Hash32>(Math.Min(chunkCount, 4096));
-
-            for (var j = 0; j < chunkCount; j++)
-            {
-                var chunkIndex = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-                if (chunkIndex < 0 || chunkIndex >= chunkChecksums.Count)
-                    throw new InvalidOperationException("Invalid chunk index in batch payload.");
-
-                chunks.Add(chunkChecksums[chunkIndex]);
-            }
-
-            result[fileChecksum] = (chunks, fileLength);
-        }
-
-        return result;
     }
 }

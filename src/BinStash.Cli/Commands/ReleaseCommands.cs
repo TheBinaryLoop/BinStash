@@ -16,6 +16,7 @@
 using System.Formats.Tar;
 using BinStash.Cli.Clients;
 using BinStash.Contracts.Release;
+using BinStash.Contracts.Repo;
 using BinStash.Core.Compression;
 using BinStash.Core.Storage;
 using CliFx;
@@ -43,23 +44,7 @@ public partial class ReleasesListCommand : TenantCommandBase
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
         var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
-        var repositories = await client.GetRepositoriesAsync(GetTenantId());
-        if (repositories == null || repositories.Count == 0)
-        {
-            console.WriteLine("No repositories found. Please create a repository first.");
-            return;
-        }
-        
-        var repository = repositories.FirstOrDefault(r => r.Name.Equals(RepositoryName, StringComparison.OrdinalIgnoreCase));
-        if (repository == null)
-        {
-            console.WriteLine($"Repository '{RepositoryName}' not found. Available repositories:");
-            foreach (var repo in repositories)
-            {
-                console.WriteLine($"- {repo.Name} (ID: {repo.Id})");
-            }
-            return;
-        }
+        var repository = await ReleaseDownload.ResolveRepositoryAsync(client, GetTenantId(), RepositoryName);
                 
         var releases = await client.GetReleasesForRepoAsync(GetTenantId(), repository.Id);
         releases ??= new List<ReleaseSummaryDto>();
@@ -113,37 +98,7 @@ public partial class ReleaseDownloadCommand : TenantCommandBase
         
         var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
 
-        var repositories = await client.GetRepositoriesAsync(GetTenantId());
-        if (repositories == null || repositories.Count == 0)
-        {
-            console.WriteLine("No repositories found. Please create a repository first.");
-            return;
-        }
-    
-        var repository = repositories.FirstOrDefault(r => r.Name.Equals(RepositoryName, StringComparison.OrdinalIgnoreCase));
-        if (repository == null)
-        {
-            console.WriteLine($"Repository '{RepositoryName}' not found. Available repositories:");
-            foreach (var repo in repositories)
-            {
-                console.WriteLine($"- {repo.Name} (ID: {repo.Id})");
-            }
-            return;
-        }
-            
-        var releases = await client.GetReleasesForRepoAsync(GetTenantId(), repository.Id);
-        if (releases == null || releases.Count == 0)
-        {
-            await console.Output.WriteLineAsync("No releases found.");
-            return;
-        }
-        
-        var release = releases.FirstOrDefault(r => r.Version.Equals(Version, StringComparison.OrdinalIgnoreCase));
-        if (release == null)
-        {
-            console.WriteLine($"Release with version '{Version}' not found in repository '{RepositoryName}'.");
-            return;
-        }
+        var (repository, release) = await ReleaseDownload.ResolveReleaseAsync(client, GetTenantId(), RepositoryName, Version);
         
         // Ensure the target folder exists
         if (!Directory.Exists(TargetFolder)) Directory.CreateDirectory(TargetFolder);
@@ -184,37 +139,7 @@ public partial class ReleaseInstallCommand : TenantCommandBase
         
         var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, console: console, authScheme: AuthScheme);
 
-        var repositories = await client.GetRepositoriesAsync(GetTenantId());
-        if (repositories == null || repositories.Count == 0)
-        {
-            console.WriteLine("No repositories found. Please create a repository first.");
-            return;
-        }
-    
-        var repository = repositories.FirstOrDefault(r => r.Name.Equals(RepositoryName, StringComparison.OrdinalIgnoreCase));
-        if (repository == null)
-        {
-            console.WriteLine($"Repository '{RepositoryName}' not found. Available repositories:");
-            foreach (var repo in repositories)
-            {
-                console.WriteLine($"- {repo.Name} (ID: {repo.Id})");
-            }
-            return;
-        }
-            
-        var releases = await client.GetReleasesForRepoAsync(GetTenantId(), repository.Id);
-        if (releases == null || releases.Count == 0)
-        {
-            await console.Output.WriteLineAsync("No releases found.");
-            return;
-        }
-        
-        var release = releases.FirstOrDefault(r => r.Version.Equals(Version, StringComparison.OrdinalIgnoreCase));
-        if (release == null)
-        {
-            console.WriteLine($"Release with version '{Version}' not found in repository '{RepositoryName}'.");
-            return;
-        }
+        var (repository, release) = await ReleaseDownload.ResolveReleaseAsync(client, GetTenantId(), RepositoryName, Version);
         
         // Ensure the target folder exists
         if (!Directory.Exists(TargetFolder)) Directory.CreateDirectory(TargetFolder);
@@ -261,14 +186,53 @@ public partial class ReleaseInstallCommand : TenantCommandBase
     }
 }
 
-/// <summary>Shared download step of <c>release download</c> and <c>release install</c>.</summary>
+/// <summary>Shared steps of the release commands.</summary>
 internal static class ReleaseDownload
 {
     /// <summary>
     /// Exit code for content that failed verification, distinct from the generic failure code so
     /// scripts can tell "the bytes are wrong" from "the request failed".
     /// </summary>
-    public const int IntegrityExitCode = 3;
+    public const int IntegrityExitCode = CliExitCodes.IntegrityFailure;
+
+    /// <summary>
+    /// Finds the repository named <paramref name="repositoryName"/>. Not finding it is a
+    /// <see cref="CommandException"/> (exit <see cref="CliExitCodes.NotFound"/>) that names it and
+    /// lists what there is — never a message followed by a successful exit.
+    /// </summary>
+    public static async Task<RepositorySummaryDto> ResolveRepositoryAsync(BinStashApiClient client, Guid tenantId, string repositoryName)
+    {
+        var repositories = await client.GetRepositoriesAsync(tenantId);
+        if (repositories == null || repositories.Count == 0)
+            throw new CommandException($"Repository '{repositoryName}' not found: there are no repositories. Create a repository first.", CliExitCodes.NotFound);
+
+        return repositories.FirstOrDefault(r => r.Name.Equals(repositoryName, StringComparison.OrdinalIgnoreCase))
+               ?? throw new CommandException(
+                   $"Repository '{repositoryName}' not found. Available repositories: " +
+                   string.Join(", ", repositories.Select(r => $"{r.Name} (ID: {r.Id})")) + ".",
+                   CliExitCodes.NotFound);
+    }
+
+    /// <summary>
+    /// Finds release <paramref name="version"/> in repository <paramref name="repositoryName"/>;
+    /// either not existing is a <see cref="CommandException"/> (exit <see cref="CliExitCodes.NotFound"/>).
+    /// </summary>
+    public static async Task<(RepositorySummaryDto Repository, ReleaseSummaryDto Release)> ResolveReleaseAsync(BinStashApiClient client, Guid tenantId, string repositoryName, string version)
+    {
+        var repository = await ResolveRepositoryAsync(client, tenantId, repositoryName);
+
+        var releases = await client.GetReleasesForRepoAsync(tenantId, repository.Id);
+        var release = releases?.FirstOrDefault(r => r.Version.Equals(version, StringComparison.OrdinalIgnoreCase));
+        if (release == null)
+        {
+            throw new CommandException(
+                $"Release '{version}' not found in repository '{repository.Name}'" +
+                (releases is { Count: > 0 } ? "." : ": the repository has no releases."),
+                CliExitCodes.NotFound);
+        }
+
+        return (repository, release);
+    }
 
     /// <summary>
     /// Downloads the release archive to <paramref name="downloadPath"/> and verifies every file in
@@ -294,6 +258,13 @@ internal static class ReleaseDownload
             throw new CommandException(
                 $"Downloaded release '{release.Version}' (ID: {release.Id}) could not be verified: {ex.Message} " +
                 "The download was discarded.", IntegrityExitCode);
+        }
+        catch (BinStashApiException ex)
+        {
+            // The server refused before sending anything and said why; its words are the message.
+            throw new CommandException(
+                $"Failed to download release '{release.Version}' (ID: {release.Id}): {ex.Message}",
+                ex.IsIntegrityFailure ? IntegrityExitCode : CliExitCodes.Failure);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {

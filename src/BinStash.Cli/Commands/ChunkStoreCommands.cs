@@ -146,10 +146,7 @@ public partial class ChunkStoreShowCommand : AuthenticatedCommandBase
         var chunkStore = await client.GetChunkStoreAsync(Id);
         
         if (chunkStore == null)
-        {
-            await console.Output.WriteLineAsync($"Chunk store with ID {Id} not found.");
-            return;
-        }
+            throw new CommandException($"Chunk store with ID {Id} not found.", CliExitCodes.NotFound);
         
         await console.Output.WriteLineAsync("Chunk Store Details:");
         await console.Output.WriteLineAsync($"- Name: {chunkStore.Name}");

@@ -167,6 +167,111 @@ public sealed class ReleaseArchiveVerificationTests : IDisposable
         await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
     }
 
+    public static TheoryData<string> LongPaths => new()
+    {
+        // Over 255 characters in all: no ustar name/prefix split can hold it.
+        string.Join('/', Enumerable.Range(0, 12).Select(i => $"directory-level-{i:00}-with-a-long-name")) + "/final-file-name.bin",
+        // Under 255 in all, but the last segment alone is over 100 characters.
+        "comp/" + new string('n', 140) + ".bin",
+        // A single segment over 100 characters with no slash at all.
+        new string('s', 180) + ".dat",
+    };
+
+    /// <summary>
+    /// Paths the ustar header cannot hold travel as a pax <c>path</c>, like non-ASCII names, so
+    /// any path a release can contain can be downloaded. Used to throw in the writer.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(LongPaths))]
+    public async Task Long_path_verifies_and_extracts_under_its_real_name(string name)
+    {
+        var a = RandomBytes(300);
+        var archive = await PaxArchiveAsync((name, a, HashOf(a)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+        verified.Should().ContainSingle().Which.Name.Should().Be(name);
+
+        Directory.CreateDirectory(_root);
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+            await TarFile.ExtractToDirectoryAsync(decompressor, _root, true, Ct);
+
+        (await File.ReadAllBytesAsync(Path.Combine(_root, name), Ct)).Should().Equal(a);
+        (await File.ReadAllBytesAsync(Path.Combine(_root, name + ".hash"), Ct)).Should().Equal(HashOf(a).GetBytes());
+        await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+    }
+
+    [Fact]
+    public async Task A_path_over_300_characters_round_trips_through_System_Formats_Tar()
+    {
+        var name = string.Join('/', Enumerable.Range(0, 20).Select(i => $"segment-{i:00}")) + "/" + new string('f', 120) + ".bin";
+        name.Length.Should().BeGreaterThan(300);
+        var a = RandomBytes(10);
+
+        using var ms = new MemoryStream();
+        await using (var tar = new TarWriter(ms))
+            await tar.WriteFileAsync(name, a);
+
+        ms.Position = 0;
+        await using var reader = new System.Formats.Tar.TarReader(ms);
+        var entry = await reader.GetNextEntryAsync(cancellationToken: Ct);
+        entry.Should().NotBeNull();
+        entry!.Name.Should().Be(name);
+        entry.Length.Should().Be(a.Length);
+        (await reader.GetNextEntryAsync(cancellationToken: Ct)).Should().BeNull();
+    }
+
+    /// <summary>A name the ustar header can hold is written exactly as before: no pax header.</summary>
+    [Theory]
+    [InlineData("comp/short.bin")]
+    [InlineData("a-directory-name-that-is-long-enough/to-need-the-ustar-prefix-field/because-the-whole-path-is-over-one-hundred-chars.bin")]
+    public async Task A_path_the_ustar_header_can_hold_gets_no_pax_header(string name)
+    {
+        using var ms = new MemoryStream();
+        await using (var tar = new TarWriter(ms))
+            await tar.WriteFileAsync(name, [1, 2, 3], new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        ms.Position = 0;
+        await using var reader = new System.Formats.Tar.TarReader(ms);
+        var entry = await reader.GetNextEntryAsync(cancellationToken: Ct);
+        entry.Should().BeOfType<UstarTarEntry>();
+        entry!.Name.Should().Be(name);
+    }
+
+    /// <summary>
+    /// A diff download (delta-manifest.json, chunks/, files/) carries a pax content hash on every
+    /// entry, so the same verifier that checks a full download accepts it — and catches a bad entry.
+    /// </summary>
+    [Fact]
+    public async Task Diff_archive_entries_verify_and_a_tampered_one_is_rejected()
+    {
+        var manifest = "{\"files\":[]}"u8.ToArray();
+        var chunk = RandomBytes(256);
+        var file = RandomBytes(512);
+
+        async Task<byte[]> DiffArchiveAsync(byte[] fileContent)
+        {
+            using var ms = new MemoryStream();
+            await using (var compressor = new CompressionStream(ms))
+            await using (var tar = new TarWriter(compressor))
+            {
+                await tar.WriteFileAsync("delta-manifest.json", manifest, extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf(manifest)));
+                await tar.WriteFileAsync($"chunks/{HashOf(chunk).ToHexString()}", chunk, extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf(chunk)));
+                await tar.WriteFileAsync($"files/{HashOf(file).ToHexString()}", fileContent, extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf(file)));
+            }
+
+            return ms.ToArray();
+        }
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(await DiffArchiveAsync(file)), Ct);
+        verified.Select(v => v.Name).Should().Equal("delta-manifest.json", $"chunks/{HashOf(chunk).ToHexString()}", $"files/{HashOf(file).ToHexString()}");
+
+        var tampered = (byte[])file.Clone();
+        tampered[7] ^= 0x01;
+        var tamperedArchive = await DiffArchiveAsync(tampered);
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(tamperedArchive), Ct);
+        await act.Should().ThrowAsync<ContentIntegrityException>();
+    }
+
     [Fact]
     public async Task Legacy_sidecar_disagreeing_with_the_pax_hash_is_rejected()
     {

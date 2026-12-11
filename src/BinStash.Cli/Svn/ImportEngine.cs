@@ -214,9 +214,10 @@ public sealed class SvnImportEngine
                         else
                         {
                             var cached = await _state.TryGetCachedFileAsync(file.CandidateKey);
-                            if (cached != null)
+                            // A cache entry whose hash does not parse is treated as a miss: the
+                            // file is fetched again rather than trusted under a mangled name.
+                            if (cached != null && Hash32.TryParse(cached.FileHashHex, out var fileHash))
                             {
-                                var fileHash = Hash32.FromHexString(cached.FileHashHex);
                                 var canonicalPath = Path.Combine(contentRoot, $"{fileHash.ToHexString()}.bin");
 
                                 if (File.Exists(canonicalPath))
@@ -455,15 +456,27 @@ public sealed class SvnImportEngine
         {
             await _progress.RunStatusAsync($"Uploading {uploadPlan.FileDefinitions.Count} stored content definitions for {version} ...", async ctx =>
             {
-                await _ingestClient.UploadFileDefinitionsAsync(
-                    _repository.Id,
-                    ingestSessionId,
-                    uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
-                    progressCallback: (uploaded, total) =>
+                await LostChunkRecovery.UploadFileDefinitionsAsync(
+                    () => _ingestClient.UploadFileDefinitionsAsync(
+                        _repository.Id,
+                        ingestSessionId,
+                        uploadPlan.FileDefinitions.ToDictionary(x => x.Key, x => x.Value),
+                        progressCallback: (uploaded, total) =>
+                        {
+                            ctx.Status($"Uploading file definitions {uploaded}/{total} ...");
+                            return Task.CompletedTask;
+                        }),
+                    async () =>
                     {
-                        ctx.Status($"Uploading file definitions {uploaded}/{total} ...");
-                        return Task.CompletedTask;
-                    });
+                        var replan = await _serverUploadPlanner.CreateAsync(
+                            _api, _tenantId, _repository.Id, ingestSessionId, hashingResult, chunkMapResult, CancellationToken.None);
+
+                        if (replan.MissingChunkEntries.Count > 0)
+                            await _ingestClient.UploadChunksAsync(_repository.Id, ingestSessionId, _chunker, replan.MissingChunkEntries);
+
+                        return replan.MissingChunkEntries.Count;
+                    },
+                    message => _progress.Info($"{tagName}: {message}"));
             });
         }
 

@@ -20,6 +20,8 @@ namespace BinStash.Core.Storage;
 /// stored under — and which the release row records as its checksum. The file is corrupt (bit
 /// rot, a torn or foreign write); its bytes must not be interpreted, because almost any
 /// single-bit change still decodes into a plausible but different release.
+/// Also raised (see <see cref="Missing"/>) when the definition a release row names is not in the
+/// store at all: equally a server-side data loss, and equally in need of a restore.
 /// </summary>
 public sealed class ReleasePackageIntegrityException : IOException
 {
@@ -32,9 +34,32 @@ public sealed class ReleasePackageIntegrityException : IOException
         ActualHash = actualHash;
     }
 
+    private ReleasePackageIntegrityException(string expectedHash, string? releaseId, string message, Exception? inner)
+        : base(message, inner)
+    {
+        ExpectedHash = expectedHash;
+        ReleaseId = releaseId;
+    }
+
+    /// <summary>
+    /// The release row names a definition that is not in the store. Thrown by the readers that
+    /// know the release (the store itself reports a missing file as <see cref="FileNotFoundException"/>).
+    /// </summary>
+    public static ReleasePackageIntegrityException Missing(string expectedHash, string? releaseId, Exception? inner = null)
+        => new(expectedHash, releaseId,
+            $"Release definition {expectedHash}{(releaseId is null ? "" : $" of release {releaseId}")} is missing from the chunk store. " +
+            "The release cannot be served until the file is restored from a backup.",
+            inner);
+
     /// <summary>The content address the release row records (BLAKE3 of the original bytes).</summary>
     public string ExpectedHash { get; }
 
-    /// <summary>BLAKE3 of the bytes actually on disk.</summary>
-    public string ActualHash { get; }
+    /// <summary>BLAKE3 of the bytes actually on disk; <c>null</c> when the file is missing.</summary>
+    public string? ActualHash { get; }
+
+    /// <summary>Whether the definition is missing rather than corrupt.</summary>
+    public bool IsMissing => ActualHash is null;
+
+    /// <summary>The release the definition belongs to, when the reader knew it.</summary>
+    public string? ReleaseId { get; }
 }

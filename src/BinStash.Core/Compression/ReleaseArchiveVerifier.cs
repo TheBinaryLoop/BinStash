@@ -92,15 +92,8 @@ public static class ReleaseArchiveVerifier
                 if (pending is { } unpairedBeforeFile)
                     throw MissingHash(unpairedBeforeFile.Name);
 
-                Hash32 declared;
-                try
-                {
-                    declared = new Hash32(Convert.FromHexString(declaredHex));
-                }
-                catch (Exception ex) when (ex is FormatException or ArgumentException)
-                {
-                    throw new InvalidDataException($"File '{entry.Name}' carries a malformed content hash '{declaredHex}'.", ex);
-                }
+                if (!Hash32.TryParse(declaredHex, out var declared))
+                    throw new InvalidDataException($"File '{entry.Name}' carries a malformed content hash '{declaredHex}'.");
 
                 var (actual, actualLength) = await HashEntryAsync(entry, buffer, ct).ConfigureAwait(false);
                 if (actual != declared)

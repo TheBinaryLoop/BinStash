@@ -38,6 +38,16 @@ namespace BinStash.Core.Compression;
 /// on extraction. A current CLI verifies archives from older servers by pairing each file with the
 /// <c>.hash</c> entry that immediately follows it.
 /// </para>
+/// <para>
+/// <b>Diff archives</b> (a download with <c>diffReleaseId</c>) hold <c>delta-manifest.json</c>,
+/// <c>chunks/&lt;hash&gt;</c> and <c>files/&lt;hash&gt;</c> entries. Each carries
+/// <see cref="ContentHashAttribute"/> as well — for a chunk or file entry it equals the hash in its
+/// name — so the same verifier checks them. They have no legacy sidecars.
+/// </para>
+/// <para>
+/// <b>Long and non-ASCII paths</b> travel as the standard pax <c>path</c> attribute; the ustar
+/// header then holds an ASCII stand-in (see <see cref="TarWriter"/>).
+/// </para>
 /// </remarks>
 public static class ReleaseArchiveFormat
 {

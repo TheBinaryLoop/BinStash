@@ -16,6 +16,7 @@
 using BinStash.Contracts.Hashing;
 using BinStash.Core.Chunking;
 using BinStash.Core.Compression;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization.Utils;
 using BinStash.Grpc;
 using Google.Protobuf;
@@ -59,7 +60,7 @@ public sealed class BinStashGrpcClient
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var payload = await BuildFileDefinitionsBatchPayloadAsync(batch, cancellationToken);
+            var payload = await FileDefinitionBatchCodec.EncodeAsync(batch, cancellationToken);
 
             await call.RequestStream.WriteAsync(new UploadFileDefinitionsRequest
             {
@@ -144,41 +145,5 @@ public sealed class BinStashGrpcClient
 
         if (completedCallback != null)
             await completedCallback(reply);
-    }
-    
-    private static async Task<byte[]> BuildFileDefinitionsBatchPayloadAsync(KeyValuePair<Hash32, (List<Hash32> Chunks, long Length)>[] batch, CancellationToken cancellationToken)
-    {
-        var hashesForBatch = batch
-            .SelectMany(x => x.Value.Chunks)
-            .Distinct()
-            .ToList();
-
-        var indexMap = new Dictionary<Hash32, int>(hashesForBatch.Count);
-        for (var idx = 0; idx < hashesForBatch.Count; idx++)
-            indexMap[hashesForBatch[idx]] = idx;
-
-        using var ms = new MemoryStream();
-
-        await using (var compressionStream = new CompressionStream(ms))
-        {
-            var transposedChecksums = ChecksumCompressor.TransposeCompress(
-                hashesForBatch.Select(x => x.GetBytes()).ToList());
-
-            await compressionStream.WriteAsync(transposedChecksums, cancellationToken);
-
-            await VarIntUtils.WriteVarIntAsync(compressionStream, batch.Length, cancellationToken);
-
-            foreach (var (fileHash, fileDef) in batch)
-            {
-                await compressionStream.WriteAsync(fileHash.GetBytes(), cancellationToken);
-                await VarIntUtils.WriteVarIntAsync(compressionStream, fileDef.Length, cancellationToken);
-                await VarIntUtils.WriteVarIntAsync(compressionStream, fileDef.Chunks.Count, cancellationToken);
-
-                foreach (var chunkHash in fileDef.Chunks)
-                    await VarIntUtils.WriteVarIntAsync(compressionStream, indexMap[chunkHash], cancellationToken);
-            }
-        }
-
-        return ms.ToArray();
     }
 }

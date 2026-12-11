@@ -30,6 +30,7 @@ using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Server.Extensions;
 using BinStash.Server.Helpers;
+using BinStash.Server.Middlewares;
 using BinStash.Server.Services.ChunkStores;
 using BinStash.Server.Services.Ingest;
 using BinStash.Core.Traffic;
@@ -107,12 +108,7 @@ public static class ReleaseEndpoints
 
         var variant = variantResult.Variant!;
 
-        var packageData = await chunkStoreService.RetrieveReleasePackageAsync(
-            repo.ChunkStore,
-            variant.ReleaseDefinitionChecksum.ToHexString());
-
-        if (packageData == null)
-            return Results.NotFound("Release package not found in the chunk store.");
+        var packageData = await ReadReleaseDefinitionAsync(chunkStoreService, repo.ChunkStore, variant.ReleaseDefinitionChecksum, release.Id);
 
         var (releasePackage, _) = await ReleasePackageSerializer.DeserializeAsync(packageData);
 
@@ -391,12 +387,7 @@ public static class ReleaseEndpoints
                     "used as a diff base for this download.");
             }
 
-            var diffPackageData = await chunkStoreService.RetrieveReleasePackageAsync(
-                repo.ChunkStore,
-                diffVariant.ReleaseDefinitionChecksum.ToHexString());
-
-            if (diffPackageData == null)
-                return Results.NotFound("Diff release package not found in the chunk store.");
+            var diffPackageData = await ReadReleaseDefinitionAsync(chunkStoreService, repo.ChunkStore, diffVariant.ReleaseDefinitionChecksum, diffRelease.Id);
 
             var (diffReleasePackage, _) = await ReleasePackageSerializer.DeserializeAsync(diffPackageData);
 
@@ -480,7 +471,14 @@ public static class ReleaseEndpoints
                 fileChunkMap.TryAdd(kvp.Key, kvp.Value);
 
             var currentFiles = ToLegacyDeltaFiles(opaqueArtifacts, storageKeyToFileHash);
-            var baseFiles = ToLegacyDeltaFiles(diffOpaqueArtifacts, diffStorageKeyToFileHash);
+            // The base release's files resolve through both maps: diffStorageKeyToFileHash only
+            // holds the content the current release does not also have. Resolving through it alone
+            // gave every unchanged file a zero hash on the base side, so it looked modified and the
+            // chunk-map lookup for that zero hash failed the whole diff download.
+            var baseKeyToFileHash = new Dictionary<Hash32, Hash32>(storageKeyToFileHash);
+            foreach (var (key, fileHash) in diffStorageKeyToFileHash)
+                baseKeyToFileHash[key] = fileHash;
+            var baseFiles = ToLegacyDeltaFiles(diffOpaqueArtifacts, baseKeyToFileHash);
 
             var (deltaManifest, newChunkChecksums, newFileChecksums) = DeltaCalculator.ComputeDeltaManifest(
                 baseFiles,
@@ -494,9 +492,14 @@ public static class ReleaseEndpoints
                 TargetReleaseId = release.Id.ToString(),
             };
 
+            // Every entry of a diff archive carries its content hash like a full download does, so
+            // the same verifier accepts both: the manifest's is computed here, a chunk's is its
+            // address, and a file's is the file hash its entry is named after. No legacy .hash
+            // sidecars: diff archives never had them.
             var deltaManifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(deltaManifest));
             currentEntry = "delta-manifest.json";
-            await tarWriter.WriteFileAsync("delta-manifest.json", deltaManifestBytes);
+            await tarWriter.WriteFileAsync("delta-manifest.json", deltaManifestBytes, release.CreatedAt.UtcDateTime,
+                ReleaseArchiveFormat.FileAttributes(IngestContentValidator.HashChunk(deltaManifestBytes)));
 
             foreach (var newChunks in newChunkChecksums)
             {
@@ -507,7 +510,8 @@ public static class ReleaseEndpoints
                 var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, newChunks.ToHexString())
                                 ?? throw new FileNotFoundException($"Chunk {newChunks} not found in the chunk store.");
 
-                await tarWriter.WriteFileAsync(currentEntry, chunkData);
+                await tarWriter.WriteFileAsync(currentEntry, chunkData, release.CreatedAt.UtcDateTime,
+                    ReleaseArchiveFormat.FileAttributes(newChunks));
             }
 
             foreach (var newFileChecksum in newFileChecksums)
@@ -533,7 +537,7 @@ public static class ReleaseEndpoints
                     }
 
                     verifier.Verify();
-                }, fileLength);
+                }, fileLength, release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.FileAttributes(newFileChecksum));
             }
         }
         else
@@ -603,6 +607,28 @@ public static class ReleaseEndpoints
     private static string ArchivePathFor(string componentName, string relativePath, string? component)
         => ToArchivePath(componentName, relativePath, component);
 
+    /// <summary>
+    /// Reads the release definition a release row names. Its absence is not a 404 — the release
+    /// exists, the client asked for it correctly, and the store lost its definition — so it is
+    /// raised as a <see cref="ReleasePackageIntegrityException"/>, which
+    /// <c>ReleaseIntegrityErrorMiddleware</c> logs and answers like a corrupt definition. The diff
+    /// path reaches this after the archive writer exists but before anything is written, so the
+    /// middleware still gets to set the status code.
+    /// </summary>
+    private static async Task<byte[]> ReadReleaseDefinitionAsync(IChunkStoreService chunkStoreService, ChunkStore store, Hash32 definitionChecksum, Guid releaseId)
+    {
+        var hash = definitionChecksum.ToHexString();
+        try
+        {
+            return await chunkStoreService.RetrieveReleasePackageAsync(store, hash)
+                   ?? throw ReleasePackageIntegrityException.Missing(hash, releaseId.ToString());
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw ReleasePackageIntegrityException.Missing(hash, releaseId.ToString(), ex);
+        }
+    }
+
     private static void LogIntegrityFailure(ILogger logger, ContentIntegrityException ex, Repository repo, Release release, string? target)
     {
         logger.LogError(ex,
@@ -618,7 +644,12 @@ public static class ReleaseEndpoints
             title: "Stored content failed integrity verification",
             detail: $"{ex.Kind} {ex.Expected.ToHexString()} does not match its content hash. The download was refused " +
                     "instead of serving wrong bytes; the server log has the details.",
-            statusCode: StatusCodes.Status500InternalServerError);
+            statusCode: StatusCodes.Status500InternalServerError,
+            extensions: new Dictionary<string, object?>
+            {
+                [ReleaseIntegrityErrorMiddleware.IntegrityCodeExtension] = "stored-content-corrupt",
+                ["objectHash"] = ex.Expected.ToHexString()
+            });
 
     /// <summary>
     /// Reports egress without letting a meter failure break the download. A dropped meter event

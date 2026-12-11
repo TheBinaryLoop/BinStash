@@ -21,6 +21,7 @@ using BinStash.Contracts.Ingest;
 using BinStash.Core.Billing;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization.Utils;
 using BinStash.Core.Storage.Stats;
 using BinStash.Core.Traffic;
@@ -30,6 +31,7 @@ using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Server.Endpoints;
 using BinStash.Server.Grpc;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
 using FluentAssertions;
 using Google.Protobuf;
 using Grpc.Core;
@@ -325,10 +327,9 @@ public sealed class IngestContentValidationTests : IDisposable
         var valid = StoredFile();
         var bad = Corrupt(kind, valid);
 
-        // Sent alongside a valid definition: a batch whose definitions name no chunks at all hits a
-        // pre-existing wire quirk (an empty checksum list is encoded as two zero bytes, the second
-        // of which decodes as a zero file count), which is not what this test is about.
-        var act = () => UploadFileDefinitionsViaGrpcAsync(bad, StoredFile());
+        // Sent on its own: "nonempty-without-chunks" is then a batch that names no chunks at all,
+        // encoded the way older clients encode it, which used to decode as an empty batch.
+        var act = () => UploadFileDefinitionsViaGrpcAsync(bad);
 
         (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
         _store.FileDefinitions.Should().BeEmpty();
@@ -439,6 +440,210 @@ public sealed class IngestContentValidationTests : IDisposable
     }
 
     // ---------------------------------------------------------------------------------------
+    // Empty files (a batch that names no chunks at all)
+
+    private static readonly Hash32 EmptyFileHash = HashOf([]);
+
+    [Fact]
+    public async Task Grpc_batch_of_only_empty_files_is_stored_and_recorded()
+    {
+        await SeedAsync();
+
+        // The current encoder's form of an empty chunk list.
+        var payload = await FileDefinitionBatchCodec.EncodeAsync([new(EmptyFileHash, ([], 0L))], Ct);
+        await NewGrpcService().UploadFileDefinitions(
+            new ListStreamReader<UploadFileDefinitionsRequest>([new UploadFileDefinitionsRequest { Payload = ByteString.CopyFrom(payload) }]),
+            new FakeServerCallContext(_sessionId, _repoId));
+
+        _store.FileDefinitions.Should().ContainKey(EmptyFileHash);
+        var row = await _db.FileDefinitions.SingleAsync(Ct);
+        row.Checksum.Should().Be(EmptyFileHash);
+        row.Length.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Grpc_batch_of_only_empty_files_from_an_older_client_is_stored_and_recorded()
+    {
+        await SeedAsync();
+
+        // EncodeFileDefinitionsAsync is the pre-fix encoder: an empty list is two zero bytes.
+        await UploadFileDefinitionsViaGrpcAsync((EmptyFileHash, 0, []));
+
+        (await _db.FileDefinitions.SingleAsync(Ct)).Checksum.Should().Be(EmptyFileHash);
+    }
+
+    [Fact]
+    public async Task Rest_batch_of_only_empty_files_is_stored_and_recorded()
+    {
+        await SeedAsync();
+
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
+            SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync((EmptyFileHash, 0, [])))));
+
+        StatusOf(result).Should().Be(201);
+        (await _db.FileDefinitions.SingleAsync(Ct)).Checksum.Should().Be(EmptyFileHash);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Chunks the store lost after they were catalogued (F13)
+
+    private async Task CatalogueAsync(params Hash32[] chunks)
+    {
+        foreach (var chunk in chunks)
+            _db.Chunks.Add(new Chunk { Checksum = chunk, ChunkStoreId = _chunkStore.Id, Length = 1, CompressedLength = 1 });
+        await _db.SaveChangesAsync(Ct);
+    }
+
+    /// <summary>A stored, catalogued file whose second chunk the store then loses (index entry and bytes).</summary>
+    private async Task<((Hash32 FileHash, long Length, List<Hash32> Chunks) File, byte[] LostBytes)> FileWithLostChunkAsync()
+    {
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.Chunks.TryRemove(file.Chunks[1], out var lost);
+        return (file, lost!);
+    }
+
+    [Fact]
+    public async Task Grpc_lost_chunk_is_data_loss_its_row_is_dropped_and_a_reupload_completes_the_definition()
+    {
+        await SeedAsync();
+        var (file, lostBytes) = await FileWithLostChunkAsync();
+
+        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+
+        var ex = (await act.Should().ThrowAsync<RpcException>()).Which;
+        ex.StatusCode.Should().Be(StatusCode.DataLoss, "the store lost the data; the client did nothing wrong");
+        ex.Trailers.GetValue(LostChunks.TrailerKey).Should().Be(file.Chunks[1].ToHexString());
+        _store.FileDefinitions.Should().BeEmpty();
+
+        // The stale row is gone, so the missing-chunks query reports the chunk again...
+        (await _db.Chunks.Select(c => c.Checksum).ToListAsync(Ct)).Should().BeEquivalentTo([file.Chunks[0], file.Chunks[2]]);
+
+        // ...the client uploads it, the store takes it as new, and the definition goes through.
+        await NewGrpcService().UploadChunks(
+            new ListStreamReader<UploadChunkRequest>([new UploadChunkRequest { Checksum = ByteString.CopyFrom(file.Chunks[1].GetBytes()), Data = ByteString.CopyFrom(lostBytes) }]),
+            new FakeServerCallContext(_sessionId, _repoId));
+        await UploadFileDefinitionsViaGrpcAsync(file);
+
+        _store.FileDefinitions.Should().ContainKey(file.FileHash);
+        (await _db.FileDefinitions.SingleAsync(Ct)).Checksum.Should().Be(file.FileHash);
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(3);
+    }
+
+    [Fact]
+    public async Task Grpc_chunk_still_indexed_but_unreadable_is_internal_and_its_row_is_kept()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks.ToArray());
+        _store.PackMissing[file.Chunks[1]] = true;
+
+        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+
+        var ex = (await act.Should().ThrowAsync<RpcException>()).Which;
+        ex.StatusCode.Should().Be(StatusCode.Internal, "a re-upload would be deduplicated against the dead index entry");
+        ex.Trailers.Get(LostChunks.TrailerKey).Should().BeNull();
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(3, "the row is not dropped when an upload cannot repair the chunk");
+    }
+
+    [Fact]
+    public async Task Grpc_chunk_unknown_to_catalogue_and_store_is_still_a_client_error()
+    {
+        await SeedAsync();
+        var file = StoredFile();
+        await CatalogueAsync(file.Chunks[0], file.Chunks[2]);
+        _store.Chunks.TryRemove(file.Chunks[1], out _);
+
+        var act = () => UploadFileDefinitionsViaGrpcAsync(file);
+
+        (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Rest_lost_chunk_is_a_500_problem_listing_it_and_its_row_is_dropped()
+    {
+        await SeedAsync();
+        var (file, _) = await FileWithLostChunkAsync();
+
+        var result = await InvokeEndpoint("UploadFileDefinitionsBatchAsync", _repoId, _db, _store,
+            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), NullLoggerFactory.Instance,
+            SessionRequest(new MemoryStream(await EncodeFileDefinitionsAsync(file))));
+
+        StatusOf(result).Should().Be(500);
+        var problem = result.Should().BeOfType<Microsoft.AspNetCore.Http.HttpResults.ProblemHttpResult>().Which.ProblemDetails;
+        problem.Extensions[LostChunks.TrailerKey].Should().Be(file.Chunks[1].ToHexString());
+        (await _db.Chunks.AnyAsync(c => c.Checksum == file.Chunks[1], Ct)).Should().BeFalse();
+        _store.FileDefinitions.Should().BeEmpty();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // gRPC chunk calls larger than one flush batch (64)
+
+    [Fact]
+    public async Task Grpc_bad_chunk_after_the_first_flush_leaves_bytes_without_rows_and_a_retry_heals_them()
+    {
+        await SeedAsync();
+        var chunks = Enumerable.Range(0, 150).Select(_ => RandomBytes(64)).ToList();
+        UploadChunkRequest Request(byte[] data, Hash32? claimed = null) => new()
+        {
+            Checksum = ByteString.CopyFrom((claimed ?? HashOf(data)).GetBytes()),
+            Data = ByteString.CopyFrom(data)
+        };
+
+        var withBadOne = chunks.Select(c => Request(c)).ToList();
+        withBadOne[100] = Request(chunks[100], HashOf(RandomBytes(64)));
+
+        var act = () => NewGrpcService().UploadChunks(new ListStreamReader<UploadChunkRequest>(withBadOne), new FakeServerCallContext(_sessionId, _repoId));
+
+        (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
+
+        // The first 64 were flushed to the store before message 100 arrived; none got a row.
+        _store.ChunkWrites.Should().HaveCount(64);
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(0, "a catalogue row is only ever saved once the whole call succeeded");
+
+        // The corrected retry (what a client does after chunks/missing reports all 150) writes a
+        // row for every chunk, including the 64 whose bytes were already stored.
+        await NewGrpcService().UploadChunks(new ListStreamReader<UploadChunkRequest>(chunks.Select(c => Request(c)).ToList()), new FakeServerCallContext(_sessionId, _repoId));
+
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(150);
+        foreach (var chunk in chunks)
+            (await _store.RetrieveChunkAsync(_chunkStore, HashOf(chunk).ToHexString())).Should().Equal(chunk);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Hash inputs
+
+    [Theory]
+    [InlineData("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")]
+    [InlineData("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")]
+    [InlineData("abc")]
+    [InlineData(null)]
+    public async Task Rest_chunk_batch_with_an_invalid_checksum_is_a_bad_request(string? checksum)
+    {
+        await SeedAsync();
+        var chunks = new List<BinStash.Contracts.ChunkStore.ChunkUploadDto> { new() { Checksum = checksum!, Data = RandomBytes(10) } };
+
+        var result = await InvokeEndpoint("UploadChunksBatchAsync", _repoId, chunks, _db, _store,
+            new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance), new BufferedTrafficRecorder(), SessionRequest());
+
+        StatusOf(result).Should().Be(400);
+        _store.ChunkWrites.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Rest_single_chunk_with_a_partly_hex_checksum_is_a_bad_request()
+    {
+        await SeedAsync();
+
+        var result = await InvokeEndpoint("UploadChunkAsync", _repoId, _sessionId, new string('a', 63) + "g", _db,
+            new MemoryStream(RandomBytes(10)), _store, new GcQuarantineService(_db, NullLogger<GcQuarantineService>.Instance));
+
+        StatusOf(result).Should().Be(400);
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Finalize
 
     /// <summary>
@@ -516,10 +721,19 @@ public sealed class IngestContentValidationTests : IDisposable
             return Task.FromResult((true, wasNew, chunkData.Length));
         }
 
+        /// <summary>Chunks still indexed whose pack is gone: reads fail with FileNotFound, as in ObjectStore.</summary>
+        public ConcurrentDictionary<Hash32, bool> PackMissing { get; } = new();
+
         public Task<byte[]?> RetrieveChunkAsync(ChunkStore store, string chunkId)
-            => Chunks.TryGetValue(Hash32.FromHexString(chunkId), out var data)
+        {
+            var hash = Hash32.FromHexString(chunkId);
+            if (PackMissing.ContainsKey(hash))
+                throw new FileNotFoundException("pack file missing", chunkId);
+
+            return Chunks.TryGetValue(hash, out var data)
                 ? Task.FromResult<byte[]?>(data)
                 : throw new System.Collections.Generic.KeyNotFoundException(chunkId);
+        }
 
         public Task<(bool Success, Hash32 FileHash, bool WasNew, int BytesWritten)> StoreFileDefinitionAsync(ChunkStore store, ReadOnlyMemory<byte> data)
         {

@@ -109,13 +109,15 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// The ustar header stores names as ASCII, which turns every other character into '?'. When
-    /// that would happen the real name travels as the standard pax <c>path</c> attribute, which
-    /// extractors (System.Formats.Tar, bsdtar, GNU tar) apply in place of the header name.
+    /// The ustar header stores names as ASCII, which turns every other character into '?', and
+    /// holds at most a 100-byte name plus a 155-byte directory prefix split at a slash. When a name
+    /// does not fit that, the real name travels as the standard pax <c>path</c> attribute, which
+    /// extractors (System.Formats.Tar, bsdtar, GNU tar) apply in place of the header name, and the
+    /// header holds an ASCII stand-in. A name that fits is written exactly as before, without one.
     /// </summary>
     private static IReadOnlyDictionary<string, string>? WithUnicodePath(string name, IReadOnlyDictionary<string, string>? attributes)
     {
-        if (System.Text.Ascii.IsValid(name))
+        if (System.Text.Ascii.IsValid(name) && TrySplitUstarName(name, out _, out _))
             return attributes;
 
         var withPath = attributes is null
@@ -181,30 +183,10 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
             Array.Copy(bytes, 0, buffer, offset, Math.Min(bytes.Length, length));
         }
 
-        // Split into name and prefix if needed
-        string name = fullName;
-        string? prefix = null;
-
-        if (Encoding.ASCII.GetByteCount(fullName) > 100)
-        {
-            var parts = fullName.Replace('\\', '/').Split('/');
-            for (int i = parts.Length - 1; i > 0; i--)
-            {
-                var candidateName = string.Join('/', parts.Skip(i));
-                var candidatePrefix = string.Join('/', parts.Take(i));
-
-                if (Encoding.ASCII.GetByteCount(candidateName) <= 100 &&
-                    Encoding.ASCII.GetByteCount(candidatePrefix) <= 155)
-                {
-                    name = candidateName;
-                    prefix = candidatePrefix;
-                    break;
-                }
-            }
-
-            if (Encoding.ASCII.GetByteCount(name) > 100)
-                throw new ArgumentException("File name too long and cannot be split into name and prefix");
-        }
+        // Split into name and prefix if needed. A name that cannot be split has already been
+        // written as a pax path attribute (WithUnicodePath); the header gets a stand-in.
+        if (!TrySplitUstarName(fullName, out var name, out var prefix))
+            (name, prefix) = UstarStandIn(fullName);
 
         WriteString(name, 0, 100);
         WriteOctal(0, 100, 8); // mode
@@ -228,6 +210,54 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
         WriteOctal(checksum, 148, 8);
 
         return buffer;
+    }
+
+    /// <summary>
+    /// Splits <paramref name="fullName"/> into the ustar name (at most 100 bytes) and prefix (at
+    /// most 155 bytes, cut at a slash); <c>false</c> if it cannot be.
+    /// </summary>
+    private static bool TrySplitUstarName(string fullName, out string name, out string? prefix)
+    {
+        name = fullName;
+        prefix = null;
+
+        if (Encoding.ASCII.GetByteCount(fullName) <= 100)
+            return true;
+
+        var parts = fullName.Replace('\\', '/').Split('/');
+        for (var i = parts.Length - 1; i > 0; i--)
+        {
+            var candidateName = string.Join('/', parts.Skip(i));
+            var candidatePrefix = string.Join('/', parts.Take(i));
+
+            if (Encoding.ASCII.GetByteCount(candidateName) <= 100 &&
+                Encoding.ASCII.GetByteCount(candidatePrefix) <= 155)
+            {
+                name = candidateName;
+                prefix = candidatePrefix;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The header name for an entry whose real name travels as a pax <c>path</c>: the start of the
+    /// directory and the end of the file name (which keeps its extension), truncated to fit. Only
+    /// a tool that ignores pax headers ever sees it.
+    /// </summary>
+    private static (string Name, string? Prefix) UstarStandIn(string fullName)
+    {
+        var normalized = fullName.Replace('\\', '/');
+        var slash = normalized.LastIndexOf('/');
+        var fileName = slash < 0 ? normalized : normalized[(slash + 1)..];
+        var directory = slash < 0 ? null : normalized[..slash];
+
+        // Encoding.ASCII turns each non-ASCII char into one '?', so char counts are byte counts.
+        var name = fileName.Length <= 100 ? fileName : fileName[^100..];
+        var prefix = directory is null ? null : directory.Length <= 155 ? directory : directory[..155];
+        return (name, prefix);
     }
 
     public void Dispose()
