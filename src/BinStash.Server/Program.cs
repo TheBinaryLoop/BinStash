@@ -162,6 +162,7 @@ public static class Program
         builder.Services.AddScoped<TenantMutationService>();
         builder.Services.AddScoped<TenantQueryService>();
         builder.Services.AddScoped<UserQueryService>();
+        builder.Services.AddScoped<UserAdminMutationService>();
         builder.Services.AddScoped<BackgroundJobService>();
         builder.Services.AddScoped<InstanceMutationService>();
         builder.Services.AddScoped<InstanceQueryService>();

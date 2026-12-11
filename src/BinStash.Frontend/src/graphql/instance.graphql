@@ -84,3 +84,39 @@ mutation SetDomainConfig($input: SetDomainConfigInput!) {
 mutation SendTestEmail($recipientEmail: String!) {
   sendTestEmail(recipientEmail: $recipientEmail) { success providerError }
 }
+
+# ---- Instance-admin account administration ----------------------------------------------------
+# These let an instance without working email onboard people: create a confirmed account, confirm
+# an address, set a password, and place an account into a workspace without an invitation.
+
+fragment AdminUserRow on UserGql {
+  id
+  firstName
+  middleName
+  lastName
+  email
+  isEmailVerified
+  isOnboardingCompleted
+}
+
+mutation CreateUser($input: CreateUserInput!) {
+  createUser(input: $input) {
+    generatedPassword
+    user { ...AdminUserRow }
+  }
+}
+
+mutation ConfirmUserEmail($userId: UUID!) {
+  confirmUserEmail(userId: $userId) { ...AdminUserRow }
+}
+
+mutation ResetUserPassword($input: ResetUserPasswordInput!) {
+  resetUserPassword(input: $input) {
+    generatedPassword
+    user { ...AdminUserRow }
+  }
+}
+
+mutation AddUserToTenant($input: AddUserToTenantInput!) {
+  addUserToTenant(input: $input) { id email roles }
+}

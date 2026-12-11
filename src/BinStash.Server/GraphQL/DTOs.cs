@@ -156,6 +156,20 @@ public sealed class UserGql
     public required bool IsOnboardingCompleted { get; init; }
 }
 
+/// <summary>
+/// The outcome of an instance admin setting a password on an account (on creation or reset).
+/// </summary>
+public sealed class AdminUserPasswordResultGql
+{
+    public required UserGql User { get; init; }
+
+    /// <summary>
+    /// The password the server generated, when the admin did not supply one. Returned exactly
+    /// once, here: it is not stored in clear text anywhere and cannot be retrieved again.
+    /// </summary>
+    public string? GeneratedPassword { get; init; }
+}
+
 public sealed class TenantGql
 {
     public required Guid Id { get; init; }

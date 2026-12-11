@@ -305,10 +305,25 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   deleteTenant(tenantId: UUID!): Boolean! @authorize @cost(weight: "10")
+  createUser(input: CreateUserInput!): AdminUserPasswordResultGql!
+    @authorize
+    @cost(weight: "10")
+  confirmUserEmail(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  resetUserPassword(input: ResetUserPasswordInput!): AdminUserPasswordResultGql!
+    @authorize
+    @cost(weight: "10")
+  addUserToTenant(input: AddUserToTenantInput!): TenantMemberGql!
+    @authorize
+    @cost(weight: "10")
 }
 
 type Subscription {
   backgroundJobProgress(jobId: UUID!): BackgroundJobProgressDto @authorize
+}
+
+type AdminUserPasswordResultGql {
+  user: UserGql!
+  generatedPassword: String
 }
 
 type ApiKeyInfoGql {
@@ -953,6 +968,12 @@ type UsersEdge {
   node: UserGql!
 }
 
+input AddUserToTenantInput {
+  userId: UUID!
+  tenantId: UUID!
+  roles: [String!]!
+}
+
 input AuditActorTypeOperationFilterInput {
   eq: AuditActorType @cost(weight: "10")
   neq: AuditActorType @cost(weight: "10")
@@ -1103,6 +1124,14 @@ input CreateServiceAccountInput {
 input CreateTenantInput {
   name: String!
   slug: String!
+}
+
+input CreateUserInput {
+  email: String!
+  firstName: String!
+  middleName: String
+  lastName: String!
+  password: String
 }
 
 input DateTimeOperationFilterInput {
@@ -1258,6 +1287,11 @@ input RepositoryGqlSortInput {
   storageClass: SortEnumType @cost(weight: "10")
   chunker: ChunkStoreChunkerGqlSortInput @cost(weight: "10")
   createdAt: SortEnumType @cost(weight: "10")
+}
+
+input ResetUserPasswordInput {
+  userId: UUID!
+  newPassword: String
 }
 
 input ServiceAccountGqlFilterInput {

@@ -1,14 +1,25 @@
 <script setup lang="ts">
-import { Search, Users } from '@lucide/vue'
+import { Search, UserPlus, UserRoundCog, Users } from '@lucide/vue'
 import { useDebounce } from '@vueuse/core'
 import { computed, ref } from 'vue'
+import { toast } from 'vue-sonner'
 
+import AddUserToTenantDialog from '@/components/app/AddUserToTenantDialog.vue'
 import AsyncSection from '@/components/app/AsyncSection.vue'
+import ConfirmDialog from '@/components/app/ConfirmDialog.vue'
+import CreateUserDialog from '@/components/app/CreateUserDialog.vue'
 import EmptyState from '@/components/app/EmptyState.vue'
 import PageHeader from '@/components/app/PageHeader.vue'
+import ResetUserPasswordDialog from '@/components/app/ResetUserPasswordDialog.vue'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import {
   Table,
@@ -18,9 +29,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { useQuery } from '@/composables/useGraphql'
-import { InstanceUsersDocument } from '@/graphql/generated'
+import { useMutation, useQuery } from '@/composables/useGraphql'
+import { ConfirmUserEmailDocument, InstanceUsersDocument } from '@/graphql/generated'
+import type { InstanceUsersQuery } from '@/graphql/generated'
+import { errorMessage } from '@/lib/errors'
 import { initialsOf } from '@/lib/format'
+
+type UserRow = NonNullable<InstanceUsersQuery['users']>['nodes'][number]
 
 const PAGE_SIZE = 30
 
@@ -56,6 +71,40 @@ async function loadMore() {
     loadingMore.value = false
   }
 }
+
+/* ---- account administration --------------------------------------------- */
+// Lets an instance without working email onboard people: every action here works without the
+// instance sending a single message.
+
+const createOpen = ref(false)
+
+/** The row an action dialog is open for. One at a time, so one ref serves all three. */
+const target = ref<UserRow | null>(null)
+const resetOpen = ref(false)
+const addOpen = ref(false)
+const confirmOpen = ref(false)
+
+function openAction(user: UserRow, action: 'reset' | 'add' | 'confirm') {
+  target.value = user
+  resetOpen.value = action === 'reset'
+  addOpen.value = action === 'add'
+  confirmOpen.value = action === 'confirm'
+}
+
+const { mutate: confirmEmail } = useMutation(ConfirmUserEmailDocument, {
+  refetchQueries: ['InstanceUsers'],
+})
+
+async function submitConfirmEmail() {
+  if (!target.value) return
+  try {
+    await confirmEmail({ userId: target.value.id })
+    confirmOpen.value = false
+    toast.success(`${target.value.email} is now confirmed and can sign in.`)
+  } catch (caught) {
+    toast.error(errorMessage(caught, 'Could not confirm the email address.'))
+  }
+}
 </script>
 
 <template>
@@ -63,6 +112,12 @@ async function loadMore() {
     <PageHeader title="Users" description="Every account registered on this instance.">
       <template #badge>
         <Badge v-if="totalCount" variant="secondary" class="font-mono">{{ totalCount }}</Badge>
+      </template>
+      <template #actions>
+        <Button class="gap-2" @click="createOpen = true">
+          <UserPlus class="size-4" />
+          Create user
+        </Button>
       </template>
     </PageHeader>
 
@@ -94,6 +149,7 @@ async function loadMore() {
                 <TableHead>User</TableHead>
                 <TableHead>Email</TableHead>
                 <TableHead class="w-40">Status</TableHead>
+                <TableHead class="w-12" />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -121,6 +177,33 @@ async function loadMore() {
                     </Badge>
                   </div>
                 </TableCell>
+                <TableCell>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger as-child>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        :aria-label="`Actions for ${user.email}`"
+                      >
+                        <UserRoundCog class="size-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        v-if="!user.isEmailVerified"
+                        @select="openAction(user, 'confirm')"
+                      >
+                        Confirm email
+                      </DropdownMenuItem>
+                      <DropdownMenuItem @select="openAction(user, 'add')">
+                        Add to workspace
+                      </DropdownMenuItem>
+                      <DropdownMenuItem @select="openAction(user, 'reset')">
+                        Reset password
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </TableCell>
               </TableRow>
             </TableBody>
           </Table>
@@ -133,5 +216,27 @@ async function loadMore() {
         </div>
       </div>
     </AsyncSection>
+
+    <CreateUserDialog v-model:open="createOpen" />
+
+    <template v-if="target">
+      <ResetUserPasswordDialog
+        v-model:open="resetOpen"
+        :user-id="target.id"
+        :email="target.email"
+      />
+      <AddUserToTenantDialog v-model:open="addOpen" :user-id="target.id" :email="target.email" />
+      <ConfirmDialog
+        v-model:open="confirmOpen"
+        title="Confirm email address?"
+        :description="`${target.email} will be able to sign in without confirming the address by mail.`"
+        confirm-label="Confirm email"
+        @confirm="submitConfirmEmail"
+      >
+        <p class="text-muted-foreground text-sm">
+          Only do this if you know the address belongs to this person.
+        </p>
+      </ConfirmDialog>
+    </template>
   </div>
 </template>

@@ -20,6 +20,7 @@ using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
 using BinStash.Server.GraphQL.Features.StorageClasses;
 using BinStash.Server.GraphQL.Features.Tenants;
+using BinStash.Server.GraphQL.Features.Users;
 
 namespace BinStash.Server.GraphQL;
 
@@ -113,4 +114,16 @@ public sealed class Mutation
 
     public Task<bool> DeleteTenant(Guid tenantId, [Service] TenantMutationService service, CancellationToken cancellationToken)
         => service.DeleteTenantAsync(tenantId, cancellationToken);
+
+    public Task<AdminUserPasswordResultGql> CreateUser(CreateUserInput input, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.CreateUserAsync(input, cancellationToken);
+
+    public Task<UserGql> ConfirmUserEmail(Guid userId, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.ConfirmUserEmailAsync(userId, cancellationToken);
+
+    public Task<AdminUserPasswordResultGql> ResetUserPassword(ResetUserPasswordInput input, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.ResetUserPasswordAsync(input, cancellationToken);
+
+    public Task<TenantMemberGql> AddUserToTenant(AddUserToTenantInput input, [Service] UserAdminMutationService service, CancellationToken cancellationToken)
+        => service.AddUserToTenantAsync(input, cancellationToken);
 }

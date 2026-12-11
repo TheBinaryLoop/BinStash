@@ -136,6 +136,21 @@ public static class AuditActions
     public const string UserTwoFactorEnabled = "user.two_factor.enabled";
     public const string UserTwoFactorDisabled = "user.two_factor.disabled";
 
+    // ---- Account administration by an instance admin ------------------------------------------
+    //
+    // Written when an instance admin provisions or repairs an account directly, which is how an
+    // instance without working email onboards anyone at all. The actor is the admin; the target is
+    // the account acted on. Passwords — chosen or generated — are never recorded.
+
+    /// <summary>An instance admin created an account, already email-confirmed.</summary>
+    public const string UserCreatedByAdmin = "user.admin.created";
+
+    /// <summary>An instance admin marked an account's email address as confirmed.</summary>
+    public const string UserEmailConfirmedByAdmin = "user.admin.email_confirmed";
+
+    /// <summary>An instance admin set a new password on an account.</summary>
+    public const string UserPasswordResetByAdmin = "user.admin.password_reset";
+
     /// <summary>
     /// A request was refused because the tenant is over its plan. Recorded because "the tenant
     /// says uploads stopped working" and "the tenant is out of quota" need to be the same
@@ -169,6 +184,12 @@ public static class AuditActions
     public const string MemberRemoved = "tenant.member.removed";
     public const string MemberLeft = "tenant.member.left";
     public const string InvitationAccepted = "tenant.invitation.accepted";
+
+    /// <summary>
+    /// An instance admin added an existing account to a tenant directly, without an invitation.
+    /// Written to the tenant it affects so the tenant's own admins can see who joined and how.
+    /// </summary>
+    public const string MemberAddedByAdmin = "tenant.member.added";
 
     public const string ChunkStoreCreated = "chunk_store.created";
     public const string ChunkStoreRebuildStarted = "chunk_store.rebuild.started";

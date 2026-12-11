@@ -17,6 +17,7 @@ using BinStash.Server.GraphQL.Features.Instance;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
 using BinStash.Server.GraphQL.Features.Tenants;
+using BinStash.Server.GraphQL.Features.Users;
 
 namespace BinStash.Server.GraphQL;
 
@@ -167,6 +168,29 @@ public sealed class MutationType : ObjectType<Mutation>
 
         descriptor
             .Field(x => x.DeleteTenant(Guid.Empty, null!, CancellationToken.None))
+            .Authorize();
+
+        // Instance-admin account administration. `.Authorize()` only requires a signed-in caller;
+        // the instance-admin check itself is the first thing UserAdminMutationService does, the
+        // same split every other instance-admin mutation uses.
+        descriptor
+            .Field(x => x.CreateUser(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<AdminUserPasswordResultGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.ConfirmUserEmail(Guid.Empty, null!, CancellationToken.None))
+            .Type<NonNullType<UserType>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.ResetUserPassword(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<AdminUserPasswordResultGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.AddUserToTenant(null!, null!, CancellationToken.None))
+            .Type<NonNullType<ObjectType<TenantMemberGql>>>()
             .Authorize();
     }
 }
