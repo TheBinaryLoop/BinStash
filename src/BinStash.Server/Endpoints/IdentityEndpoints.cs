@@ -376,6 +376,11 @@ public static class IdentityEndpoints
             
             var code = confirmEmailRequest.Code;
 
+            // An explicit null binds despite `required`; Base64UrlDecode would throw
+            // ArgumentNullException (500). Answer it like any other invalid code.
+            if (string.IsNullOrEmpty(code))
+                return TypedResults.Unauthorized();
+
             try
             {
                 code = Encoding.UTF8.GetString(WebEncoders.Base64UrlDecode(code));
@@ -415,7 +420,9 @@ public static class IdentityEndpoints
             ([FromBody] ResendConfirmationEmailRequest resendRequest, HttpContext context, [FromServices] IServiceProvider sp) =>
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
-            if (await userManager.FindByEmailAsync(resendRequest.Email) is not { } user)
+            // An explicit null email binds despite `required`; answer like an unknown address.
+            if (string.IsNullOrEmpty(resendRequest.Email) ||
+                await userManager.FindByEmailAsync(resendRequest.Email) is not { } user)
             {
                 return TypedResults.Ok();
             }
@@ -429,6 +436,10 @@ public static class IdentityEndpoints
             ([FromBody] ForgotPasswordRequest resetRequest, [FromServices] IServiceProvider sp) =>
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
+            // An explicit null email binds despite `required`; answer like an unknown address.
+            if (string.IsNullOrEmpty(resetRequest.Email))
+                return TypedResults.Ok();
+
             var user = await userManager.FindByEmailAsync(resetRequest.Email);
 
             if (user is not null && await userManager.IsEmailConfirmedAsync(user))
@@ -464,6 +475,12 @@ public static class IdentityEndpoints
             ([FromBody] ResetPasswordRequest resetRequest, [FromServices] IServiceProvider sp) =>
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
+
+            // A body with an explicit null field binds despite `required`; answer it like any
+            // other invalid reset instead of throwing ArgumentNullException (500) further down.
+            if (string.IsNullOrEmpty(resetRequest.Email) || string.IsNullOrEmpty(resetRequest.ResetCode) ||
+                string.IsNullOrEmpty(resetRequest.NewPassword))
+                return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
 
             var user = await userManager.FindByEmailAsync(resetRequest.Email);
 

@@ -243,6 +243,57 @@ public sealed class PasswordResetEndpointSpecs : IAsyncDisposable
         (await RefreshAsync(session)).StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
+    // -------------------------------------------------------------------------
+    // Explicit null fields bind despite `required` and must not surface as 500
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("""{"email":"alice@example.test","resetCode":null,"newPassword":"N3w-Passw0rd!"}""")]
+    [InlineData("""{"email":null,"resetCode":"abc","newPassword":"N3w-Passw0rd!"}""")]
+    [InlineData("""{"email":"alice@example.test","resetCode":"abc","newPassword":null}""")]
+    public async Task ResetPassword_WithANullField_IsAnsweredLikeAnInvalidToken(string body)
+    {
+        await StartAsync();
+        var userId = await SeedAsync("alice@example.test");
+        var session = await IssueRefreshTokenAsync(userId);
+
+        var response = await PostJsonAsync("/api/auth/resetPassword", body);
+        var garbage = await ResetAsync("alice@example.test", "not-a-valid-code");
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest, await DescribeAsync(response));
+        (await response.Content.ReadAsStringAsync(Ct)).Should().Be(await garbage.Content.ReadAsStringAsync(Ct));
+        (await RefreshAsync(session)).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Theory]
+    [InlineData("/api/auth/forgotPassword")]
+    [InlineData("/api/auth/resendConfirmationEmail")]
+    public async Task MailEndpoints_WithANullEmail_AnswerLikeAnUnknownAddress(string path)
+    {
+        await StartAsync();
+
+        var response = await PostJsonAsync(path, """{"email":null}""");
+        var unknown = await _client.PostAsJsonAsync(path, new { email = "nobody@example.test" }, Ct);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await DescribeAsync(response));
+        (await response.Content.ReadAsStringAsync(Ct)).Should().Be(await unknown.Content.ReadAsStringAsync(Ct));
+        _mail.ResetCodes.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ConfirmEmail_WithANullCode_IsUnauthorized()
+    {
+        await StartAsync();
+        var userId = await SeedAsync("alice@example.test");
+
+        var response = await PostJsonAsync("/api/auth/confirmEmail", $$"""{"userId":"{{userId}}","code":null}""");
+
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized, await DescribeAsync(response));
+    }
+
+    private Task<HttpResponseMessage> PostJsonAsync(string path, string json) =>
+        _client.PostAsync(path, new StringContent(json, Encoding.UTF8, "application/json"), Ct);
+
     [Fact]
     public async Task LinkedPasswordUser_IsNotSsoOnly_AndCanReset()
     {
