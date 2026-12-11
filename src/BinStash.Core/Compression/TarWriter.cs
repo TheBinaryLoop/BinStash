@@ -29,8 +29,13 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
         _baseStream = baseStream;
     }
 
-    public async Task WriteFileAsync(string name, byte[] data, DateTime? lastModifiedUtc = null)
+    /// <param name="extendedAttributes">
+    /// Optional POSIX pax attributes for the entry, written as a pax extended header in front of
+    /// it. Extractors apply the standard keys and ignore vendor keys such as <c>BINSTASH.*</c>.
+    /// </param>
+    public async Task WriteFileAsync(string name, byte[] data, DateTime? lastModifiedUtc = null, IReadOnlyDictionary<string, string>? extendedAttributes = null)
     {
+        await WriteExtendedAttributesAsync(WithUnicodePath(name, extendedAttributes), lastModifiedUtc);
         var header = CreateTarHeader(name, data.Length, lastModifiedUtc ?? DateTime.UtcNow);
         await _baseStream.WriteAsync(header);
         await _baseStream.WriteAsync(data);
@@ -38,12 +43,118 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
         await WritePaddingAsync(data.Length);
     }
     
-    public async Task WriteFileAsync(string name, Func<Stream, Task> writeCallback, long length, DateTime? lastModifiedUtc = null)
+    /// <inheritdoc cref="WriteFileAsync(string, byte[], DateTime?, IReadOnlyDictionary{string, string}?)"/>
+    public async Task WriteFileAsync(string name, Func<Stream, Task> writeCallback, long length, DateTime? lastModifiedUtc = null, IReadOnlyDictionary<string, string>? extendedAttributes = null)
     {
+        await WriteExtendedAttributesAsync(WithUnicodePath(name, extendedAttributes), lastModifiedUtc);
         var header = CreateTarHeader(name, length, lastModifiedUtc ?? DateTime.UtcNow);
         await _baseStream.WriteAsync(header);
-        await writeCallback(_baseStream);
+
+        // The header has already promised `length` bytes. Writing any other amount would shift
+        // every later entry off its 512-byte boundary and corrupt the rest of the archive — or,
+        // worse, produce one that parses but holds the wrong bytes — so it is an error, not a
+        // padding question.
+        var counter = new CountingWriteStream(_baseStream);
+        await writeCallback(counter);
+        if (counter.BytesWritten != length)
+        {
+            throw new InvalidDataException(
+                $"Tar entry '{name}' declared {length} bytes but {counter.BytesWritten} were written.");
+        }
+
         await WritePaddingAsync(length);
+    }
+
+    /// <summary>Forwards writes to the archive stream and counts them. Write-only.</summary>
+    private sealed class CountingWriteStream(Stream inner) : Stream
+    {
+        public long BytesWritten { get; private set; }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            inner.Write(buffer, offset, count);
+            BytesWritten += count;
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            inner.Write(buffer);
+            BytesWritten += buffer.Length;
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            BytesWritten += buffer.Length;
+        }
+
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// The ustar header stores names as ASCII, which turns every other character into '?'. When
+    /// that would happen the real name travels as the standard pax <c>path</c> attribute, which
+    /// extractors (System.Formats.Tar, bsdtar, GNU tar) apply in place of the header name.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string>? WithUnicodePath(string name, IReadOnlyDictionary<string, string>? attributes)
+    {
+        if (System.Text.Ascii.IsValid(name))
+            return attributes;
+
+        var withPath = attributes is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(attributes, StringComparer.Ordinal);
+        withPath["path"] = name.Replace('\\', '/');
+        return withPath;
+    }
+
+    /// <summary>
+    /// Writes a pax extended header (typeflag <c>x</c>) carrying <paramref name="attributes"/>;
+    /// it applies to the entry written next. Nothing is written for no attributes.
+    /// </summary>
+    private async Task WriteExtendedAttributesAsync(IReadOnlyDictionary<string, string>? attributes, DateTime? lastModifiedUtc)
+    {
+        if (attributes is null || attributes.Count == 0)
+            return;
+
+        var records = new MemoryStream();
+        foreach (var (key, value) in attributes)
+        {
+            if (key.Length == 0 || key.Contains('=') || key.Contains('\n'))
+                throw new ArgumentException($"Invalid pax attribute name '{key}'.", nameof(attributes));
+
+            // "<length> <key>=<value>\n", where <length> counts the whole record including itself.
+            var body = Encoding.UTF8.GetByteCount($" {key}={value}\n");
+            var length = body + body.ToString(System.Globalization.CultureInfo.InvariantCulture).Length;
+            if (length.ToString(System.Globalization.CultureInfo.InvariantCulture).Length != (length - body))
+                length++;
+
+            var record = Encoding.UTF8.GetBytes($"{length.ToString(System.Globalization.CultureInfo.InvariantCulture)} {key}={value}\n");
+            records.Write(record);
+        }
+
+        var data = records.ToArray();
+        var header = CreateTarHeader("PaxHeader", data.Length, lastModifiedUtc ?? DateTime.UtcNow, typeFlag: (byte)'x');
+        await _baseStream.WriteAsync(header);
+        await _baseStream.WriteAsync(data);
+        await WritePaddingAsync(data.Length);
     }
 
     private async Task WritePaddingAsync(long length)
@@ -53,7 +164,7 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
             await _baseStream.WriteAsync(ZeroBlock512.AsMemory(0, (int)padding));
     }
 
-    private static byte[] CreateTarHeader(string fullName, long size, DateTime lastModifiedUtc)
+    private static byte[] CreateTarHeader(string fullName, long size, DateTime lastModifiedUtc, byte typeFlag = (byte)'0')
     {
         var buffer = new byte[512];
 
@@ -103,7 +214,7 @@ public sealed class TarWriter : IDisposable, IAsyncDisposable
         WriteOctal((long)(lastModifiedUtc - new DateTime(1970, 1, 1)).TotalSeconds, 136, 12);
 
         for (int i = 148; i < 156; i++) buffer[i] = (byte)' ';
-        buffer[156] = (byte)'0'; // typeflag = normal file
+        buffer[156] = typeFlag; // '0' = normal file, 'x' = pax extended header
 
         WriteString("ustar", 257, 6); // magic
         WriteString("00", 263, 2);    // version

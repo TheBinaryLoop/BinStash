@@ -26,6 +26,7 @@ using BinStash.Grpc;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Auth;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
 using Grpc.Core;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -115,7 +116,15 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             var msg = requestStream.Current;
             var batchPayload = msg.Payload.Memory.ToArray();
 
-            var batch = await DecodeFileDefinitionsBatchAsync(batchPayload, context.CancellationToken);
+            Dictionary<Hash32, (List<Hash32> Chunks, long Length)> batch;
+            try
+            {
+                batch = await DecodeFileDefinitionsBatchAsync(batchPayload, context.CancellationToken);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or ZstdException)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument, $"Malformed file definition batch: {ex.Message}"));
+            }
 
             filesSeenTotal += batch.Count;
 
@@ -128,11 +137,12 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
             var existingSet = existingFiles.ToHashSet();
 
+            // Validated before any definition of the batch is stored: the store keeps the first
+            // definition written for a file hash forever, so a wrong one must never get there.
+            var toStore = new List<(Hash32 FileHash, long Length, List<Hash32> Chunks)>();
             foreach (var fileDefinition in batch)
             {
                 var fileHash = fileDefinition.Key;
-                var fileLength = fileDefinition.Value.Length;
-                var chunkList = fileDefinition.Value.Chunks;
 
                 if (!seenInRequest.Add(fileHash))
                     continue;
@@ -142,6 +152,16 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 if (existingSet.Contains(fileHash))
                     continue;
 
+                var error = await IngestContentValidator.ValidateFileDefinitionAsync(
+                    _chunkStoreService, store, fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks, context.CancellationToken);
+                if (error is not null)
+                    throw new RpcException(new Status(StatusCode.InvalidArgument, error));
+
+                toStore.Add((fileHash, fileDefinition.Value.Length, fileDefinition.Value.Chunks));
+            }
+
+            foreach (var (fileHash, fileLength, chunkList) in toStore)
+            {
                 var record = new FileDefinitionRecord
                 {
                     FileHash    = fileHash,
@@ -157,6 +177,23 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
 
                 if (!storeResult.Success)
                     throw new RpcException(new Status(StatusCode.Internal, $"Failed to store file definition ({fileHash.ToHexString()}) in chunk store."));
+
+                if (!storeResult.WasNew)
+                {
+                    // The address was taken, so the store kept what it had. That blob predates
+                    // this check or came from a crashed request; adopt it only if it is valid too.
+                    var storedError = await IngestContentValidator.ValidateStoredFileDefinitionAsync(
+                        _chunkStoreService, store, fileHash, blob, context.CancellationToken);
+                    if (storedError is not null)
+                    {
+                        _logger.LogError(
+                            "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): the stored file definition {FileHash} is invalid " +
+                            "and cannot be replaced by a re-upload: {Reason}",
+                            store.Name, store.Id, fileHash.ToHexString(), storedError);
+                        throw new RpcException(new Status(StatusCode.Internal,
+                            $"The chunk store already holds an invalid file definition for {fileHash.ToHexString()}; it cannot be replaced by an upload."));
+                    }
+                }
 
                 if (storeResult.WasNew)
                 {
@@ -297,11 +334,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 if (alreadyKnownSet.Contains(hash))
                     continue;
 
-                var actualHash = new Hash32(Blake3.Hasher.Hash(data).AsSpan());
-                if (actualHash != hash)
-                    throw new RpcException(new Status(StatusCode.InvalidArgument, "Checksum mismatch for chunk."));
-
-                var (success, wasNew, bytesWritten) = await _chunkStoreService.StoreChunkAsync(store, actualHash.ToHexString(), data);
+                // The bytes were verified against `hash` when the message arrived.
+                var (success, wasNew, bytesWritten) = await _chunkStoreService.StoreChunkAsync(store, hash.ToHexString(), data);
                 if (!success)
                     throw new RpcException(new Status(StatusCode.Internal, "Failed to store chunk."));
 
@@ -341,7 +375,23 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             // meter on purpose — this one buffers in memory and is never read to bill anyone.
             _trafficRecorder.RecordIngress(repo.TenantId, msg.Data.Length);
 
+            if (msg.Checksum.Length != Hash32.Size)
+                throw new RpcException(new Status(StatusCode.InvalidArgument, $"Chunk checksum must be {Hash32.Size} bytes."));
+
+            if (msg.Data.IsEmpty)
+                throw new RpcException(new Status(StatusCode.InvalidArgument, "Chunk data cannot be empty."));
+
             var hash = new Hash32(msg.Checksum.Span);
+
+            // Every message is verified, duplicates and already-stored chunks included, and before
+            // anything of its batch is stored: bytes that do not hash to their claimed checksum
+            // are a client error regardless of what the store already holds.
+            var actualHash = IngestContentValidator.HashChunk(msg.Data.Span);
+            if (actualHash != hash)
+            {
+                throw new RpcException(new Status(StatusCode.InvalidArgument,
+                    $"Checksum mismatch for chunk: claimed {hash.ToHexString()}, actual {actualHash.ToHexString()}."));
+            }
 
             if (!seenInRequest.Add(hash))
                 continue;
@@ -422,7 +472,11 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
             var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
             var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
 
-            var chunks = new List<Hash32>(chunkCount);
+            if (chunkCount < 0)
+                throw new InvalidOperationException("Invalid chunk count in batch payload.");
+
+            // Capacity is capped: the count is client-supplied and only bounded by the payload.
+            var chunks = new List<Hash32>(Math.Min(chunkCount, 4096));
 
             for (var j = 0; j < chunkCount; j++)
             {

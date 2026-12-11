@@ -417,11 +417,36 @@ public class ObjectStore : IDisposable, IAsyncDisposable
         return await lease.Handler.WriteIndexedDataAsync(hash, chunkData).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Reads a chunk and verifies that its bytes hash to <paramref name="hash"/>.
+    /// </summary>
+    /// <remarks>
+    /// The pack entry's own checksum only proves the entry is intact, not that it is the entry
+    /// that was asked for: an index entry pointing at another chunk's (intact) entry would
+    /// otherwise serve that chunk's bytes without any error. Hashing the decompressed bytes
+    /// closes that gap end to end. It is done after the lease is released, so the bucket
+    /// handler is not held while hashing.
+    /// </remarks>
+    /// <exception cref="ContentIntegrityException">The stored bytes do not hash to <paramref name="hash"/>.</exception>
     public async Task<byte[]> ReadChunkAsync(string hash)
     {
+        var expected = Hash32.FromHexString(hash);
         var prefix = hash[..3];
-        using var lease = await AcquireChunkHandlerAsync(prefix).ConfigureAwait(false);
-        return await lease.Handler.ReadIndexedDataAsync(Hash32.FromHexString(hash)).ConfigureAwait(false);
+
+        byte[] data;
+        using (var lease = await AcquireChunkHandlerAsync(prefix).ConfigureAwait(false))
+            data = await lease.Handler.ReadIndexedDataAsync(expected).ConfigureAwait(false);
+
+        var actual = ComputeHash(data);
+        if (actual != expected)
+        {
+            throw new ContentIntegrityException(ContentObjectKind.Chunk, expected, actual,
+                $"Chunk {expected.ToHexString()} failed content verification: the stored bytes " +
+                $"({data.Length} bytes) hash to {actual.ToHexString()}. The index entry points at the wrong " +
+                $"data or the stored entry is corrupt (store '{_basePath}').");
+        }
+
+        return data;
     }
 
     /// <summary>
@@ -451,11 +476,30 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     /// Retrieves the raw <c>FileDefinitionRecord</c> blob by its file-content hash
     /// (BLAKE3 of the original file bytes).
     /// </summary>
+    /// <remarks>
+    /// The record carries the file hash it describes, which is also its index key; a record whose
+    /// embedded hash differs from the one requested is another file's definition (a misdirected
+    /// index entry) and is rejected rather than returned. This cannot prove the chunk list itself
+    /// is right — that is checked when the file is reassembled and hashed.
+    /// </remarks>
+    /// <exception cref="ContentIntegrityException">The stored record describes a different file.</exception>
     public async Task<byte[]> ReadFileDefinitionBlobAsync(Hash32 fileHash)
     {
         var prefix = fileHash.ToHexString()[..3];
-        using var lease = await AcquireFileDefHandlerAsync(prefix).ConfigureAwait(false);
-        return await lease.Handler.ReadIndexedDataAsync(fileHash).ConfigureAwait(false);
+
+        byte[] blob;
+        using (var lease = await AcquireFileDefHandlerAsync(prefix).ConfigureAwait(false))
+            blob = await lease.Handler.ReadIndexedDataAsync(fileHash).ConfigureAwait(false);
+
+        var embedded = FileDefinitionRecord.Deserialize(blob).FileHash;
+        if (embedded != fileHash)
+        {
+            throw new ContentIntegrityException(ContentObjectKind.FileDefinition, fileHash, embedded,
+                $"File definition {fileHash.ToHexString()} failed content verification: the stored record " +
+                $"describes file {embedded.ToHexString()} instead (store '{_basePath}').");
+        }
+
+        return blob;
     }
 
     // Keep the string-key overload for convenience (used by LocalFolderChunkStoreStorage).

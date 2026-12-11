@@ -1,0 +1,309 @@
+// Copyright (C) 2025-2026  Lukas Eßmann
+//
+//     This program is free software: you can redistribute it and/or modify
+//     it under the terms of the GNU Affero General Public License as published
+//     by the Free Software Foundation, either version 3 of the License, or
+//     (at your option) any later version.
+//
+//     This program is distributed in the hope that it will be useful,
+//     but WITHOUT ANY WARRANTY; without even the implied warranty of
+//     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+//     GNU Affero General Public License for more details.
+//
+//     You should have received a copy of the GNU Affero General Public License
+//     along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+using System.Formats.Tar;
+using TarWriter = BinStash.Core.Compression.TarWriter;
+using BinStash.Contracts.Hashing;
+using BinStash.Core.Compression;
+using BinStash.Core.Storage;
+using FluentAssertions;
+using ZstdNet;
+
+namespace BinStash.Core.Tests.Compression;
+
+/// <summary>
+/// The client-side check of a downloaded release archive against the content hashes the server
+/// ships in it, and the tar writer's refusal to frame an entry with the wrong number of bytes.
+/// </summary>
+public sealed class ReleaseArchiveVerificationTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "binstash-archive-verification", Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_root, recursive: true); }
+        catch { /* temp dir */ }
+    }
+
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private static Hash32 HashOf(byte[] data) => new(Blake3.Hasher.Hash(data).AsSpan());
+
+    private static byte[] RandomBytes(int length)
+    {
+        var bytes = new byte[length];
+        Random.Shared.NextBytes(bytes);
+        return bytes;
+    }
+
+    /// <summary>An archive in the legacy layout older servers write: each file followed by a <c>.hash</c> entry.</summary>
+    private static async Task<byte[]> ArchiveAsync(params (string Name, byte[] Content, Hash32? DeclaredHash)[] files)
+    {
+        using var ms = new MemoryStream();
+        await using (var compressor = new CompressionStream(ms))
+        await using (var tar = new TarWriter(compressor))
+        {
+            foreach (var (name, content, declared) in files)
+            {
+                await tar.WriteFileAsync(name, content);
+                if (declared is { } hash)
+                    await tar.WriteFileAsync($"{name}.hash", hash.GetBytes());
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    /// <summary>An archive in the current format: pax hash attributes, plus marked legacy sidecars where they fit.</summary>
+    private static async Task<byte[]> PaxArchiveAsync(params (string Name, byte[] Content, Hash32 DeclaredHash)[] files)
+    {
+        var paths = ReleaseArchiveFormat.NewPathSet(files.Select(f => f.Name));
+        using var ms = new MemoryStream();
+        await using (var compressor = new CompressionStream(ms))
+        await using (var tar = new TarWriter(compressor))
+        {
+            foreach (var (name, content, declared) in files)
+            {
+                await tar.WriteFileAsync(name, content, extendedAttributes: ReleaseArchiveFormat.FileAttributes(declared));
+                if (ReleaseArchiveFormat.CanWriteSidecar(name, paths))
+                    await tar.WriteFileAsync(name + ".hash", declared.GetBytes(), extendedAttributes: ReleaseArchiveFormat.SidecarAttributes(name));
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public async Task Pax_archive_verifies_every_file_and_skips_the_legacy_sidecars()
+    {
+        var a = RandomBytes(10_000);
+        var b = RandomBytes(0);
+        var archive = await PaxArchiveAsync(("comp/a.bin", a, HashOf(a)), ("comp/b.bin", b, HashOf(b)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        verified.Should().Equal(
+            new VerifiedArchiveFile("comp/a.bin", a.Length, HashOf(a)),
+            new VerifiedArchiveFile("comp/b.bin", 0, HashOf(b)));
+    }
+
+    [Fact]
+    public async Task Pax_archive_file_not_matching_its_attribute_is_rejected()
+    {
+        var a = RandomBytes(1000);
+        var archive = await PaxArchiveAsync(("comp/a.bin", a, HashOf(RandomBytes(1000))));
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        (await act.Should().ThrowAsync<ContentIntegrityException>()).Which.Message.Should().Contain("comp/a.bin");
+    }
+
+    /// <summary>
+    /// A release holding both <c>x</c> and <c>x.hash</c>: the server must not write a sidecar for
+    /// <c>x</c> on top of the real <c>x.hash</c>. Standard extraction (what any CLI does) must
+    /// leave the release's own <c>x.hash</c> on disk, and both files must verify.
+    /// </summary>
+    [Fact]
+    public async Task Release_file_named_like_a_sidecar_is_never_shadowed()
+    {
+        var x = RandomBytes(100);
+        var realHashFile = RandomBytes(32);
+        var archive = await PaxArchiveAsync(("comp/x", x, HashOf(x)), ("comp/x.hash", realHashFile, HashOf(realHashFile)));
+
+        var names = new List<string>();
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+        await using (var reader = new TarReader(decompressor))
+        {
+            while (await reader.GetNextEntryAsync(cancellationToken: Ct) is { } entry)
+                names.Add(entry.Name);
+        }
+
+        names.Should().Equal("comp/x", "comp/x.hash", "comp/x.hash.hash");
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+        verified.Select(v => v.Name).Should().Equal("comp/x", "comp/x.hash");
+
+        Directory.CreateDirectory(_root);
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+            await TarFile.ExtractToDirectoryAsync(decompressor, _root, true, Ct);
+
+        (await File.ReadAllBytesAsync(Path.Combine(_root, "comp", "x.hash"), Ct)).Should().Equal(realHashFile);
+        (await File.ReadAllBytesAsync(Path.Combine(_root, "comp", "x"), Ct)).Should().Equal(x);
+        await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+    }
+
+    /// <summary>
+    /// The ustar header can only hold ASCII names; anything else travels as the pax <c>path</c>
+    /// attribute, so it verifies and extracts under its real name.
+    /// </summary>
+    [Fact]
+    public async Task Non_ascii_file_name_verifies_and_extracts_under_its_real_name()
+    {
+        var a = RandomBytes(500);
+        const string name = "comp/Größe – Übersicht.bin";
+        var archive = await PaxArchiveAsync((name, a, HashOf(a)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+        verified.Should().ContainSingle().Which.Name.Should().Be(name);
+
+        Directory.CreateDirectory(_root);
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+            await TarFile.ExtractToDirectoryAsync(decompressor, _root, true, Ct);
+
+        (await File.ReadAllBytesAsync(Path.Combine(_root, "comp", "Größe – Übersicht.bin"), Ct)).Should().Equal(a);
+        (await File.ReadAllBytesAsync(Path.Combine(_root, "comp", "Größe – Übersicht.bin.hash"), Ct)).Should().Equal(HashOf(a).GetBytes());
+        await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+    }
+
+    [Fact]
+    public async Task Legacy_sidecar_disagreeing_with_the_pax_hash_is_rejected()
+    {
+        var a = RandomBytes(100);
+        using var ms = new MemoryStream();
+        await using (var compressor = new CompressionStream(ms))
+        await using (var tar = new TarWriter(compressor))
+        {
+            await tar.WriteFileAsync("a", a, extendedAttributes: ReleaseArchiveFormat.FileAttributes(HashOf(a)));
+            await tar.WriteFileAsync("a.hash", HashOf(RandomBytes(5)).GetBytes(), extendedAttributes: ReleaseArchiveFormat.SidecarAttributes("a"));
+        }
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(ms.ToArray()), Ct);
+
+        await act.Should().ThrowAsync<InvalidDataException>();
+    }
+
+    [Fact]
+    public async Task Legacy_archive_verifies_every_file()
+    {
+        var a = RandomBytes(10_000);
+        var b = RandomBytes(0);
+        var archive = await ArchiveAsync(("comp/a.bin", a, HashOf(a)), ("comp/b.bin", b, HashOf(b)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        verified.Should().Equal(
+            new VerifiedArchiveFile("comp/a.bin", a.Length, HashOf(a)),
+            new VerifiedArchiveFile("comp/b.bin", 0, HashOf(b)));
+    }
+
+    [Fact]
+    public async Task Legacy_file_that_does_not_match_its_sidecar_is_named_in_the_error()
+    {
+        var a = RandomBytes(1000);
+        var archive = await ArchiveAsync(("comp/a.bin", a, HashOf(RandomBytes(1000))));
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        (await act.Should().ThrowAsync<ContentIntegrityException>()).Which.Message.Should().Contain("comp/a.bin");
+    }
+
+    [Fact]
+    public async Task File_without_a_hash_entry_cannot_be_verified()
+    {
+        var a = RandomBytes(1000);
+        var archive = await ArchiveAsync(("comp/a.bin", a, null));
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        (await act.Should().ThrowAsync<InvalidDataException>()).Which.Message.Should().Contain("comp/a.bin");
+    }
+
+    [Fact]
+    public async Task Truncated_archive_fails()
+    {
+        var a = RandomBytes(200_000);
+        var archive = await ArchiveAsync(("comp/a.bin", a, HashOf(a)));
+
+        var act = () => ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive[..(archive.Length / 2)]), Ct);
+
+        await act.Should().ThrowAsync<Exception>();
+    }
+
+    [Fact]
+    public async Task Legacy_release_file_named_like_a_hash_entry_is_still_paired_by_order()
+    {
+        var a = RandomBytes(100);
+        var realHashFile = RandomBytes(32); // a genuine release file called "a.bin.hash", 32 bytes long
+        var archive = await ArchiveAsync(
+            ("comp/a.bin", a, HashOf(a)),
+            ("comp/a.bin.hash", realHashFile, HashOf(realHashFile)));
+
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        verified.Select(v => v.Name).Should().Equal("comp/a.bin", "comp/a.bin.hash");
+    }
+
+    [Fact]
+    public async Task Extracted_file_altered_on_disk_is_detected()
+    {
+        var a = RandomBytes(5000);
+        var archive = await ArchiveAsync(("comp/a.bin", a, HashOf(a)));
+        var verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(new MemoryStream(archive), Ct);
+
+        Directory.CreateDirectory(_root);
+        await using (var decompressor = new DecompressionStream(new MemoryStream(archive)))
+            await TarFile.ExtractToDirectoryAsync(decompressor, _root, true, Ct);
+
+        await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+
+        var path = Path.Combine(_root, "comp", "a.bin");
+        await using (var fs = new FileStream(path, FileMode.Append))
+            fs.WriteByte(0);
+
+        var act = () => ReleaseArchiveVerifier.VerifyExtractedFilesAsync(_root, verified, Ct);
+        (await act.Should().ThrowAsync<ContentIntegrityException>()).Which.Message.Should().Contain("a.bin");
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public async Task Tar_entry_written_with_a_different_length_than_declared_is_an_error(int delta)
+    {
+        await using var tar = new TarWriter(new MemoryStream());
+
+        // The header promises `declared` bytes; the callback writes one byte fewer or one more.
+        const int declared = 1000;
+        var payload = RandomBytes(declared + delta);
+        var act = () => tar.WriteFileAsync("x", async s => await s.WriteAsync(payload), declared);
+
+        (await act.Should().ThrowAsync<InvalidDataException>()).Which.Message.Should().Contain($"declared {declared}");
+    }
+
+    [Fact]
+    public void File_content_verifier_rejects_wrong_length_and_wrong_content()
+    {
+        var data = RandomBytes(100);
+
+        using (var ok = new FileContentVerifier(HashOf(data), data.Length))
+        {
+            ok.Append(data.AsSpan(0, 40));
+            ok.Append(data.AsSpan(40));
+            ok.Verify();
+        }
+
+        using (var shortRead = new FileContentVerifier(HashOf(data), data.Length))
+        {
+            shortRead.Append(data.AsSpan(0, 99));
+            shortRead.Invoking(v => v.Verify()).Should().Throw<ContentIntegrityException>();
+        }
+
+        using (var reordered = new FileContentVerifier(HashOf(data), data.Length, "x.bin"))
+        {
+            reordered.Append(data.AsSpan(50));
+            reordered.Append(data.AsSpan(0, 50));
+            reordered.Invoking(v => v.Verify()).Should().Throw<ContentIntegrityException>().Which.Message.Should().Contain("x.bin");
+        }
+    }
+}

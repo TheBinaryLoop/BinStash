@@ -25,11 +25,13 @@ using BinStash.Core.Billing;
 using BinStash.Core.Compression;
 using BinStash.Core.Entities;
 using BinStash.Core.Serialization;
+using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage.FileDefinition;
 using BinStash.Server.Extensions;
 using BinStash.Server.Helpers;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
 using BinStash.Core.Traffic;
 using BinStash.Server.Services.Usage;
 using BinStash.Server.Configuration;
@@ -132,6 +134,7 @@ public static class ReleaseEndpoints
                                       $"Unsupported artifacts: {string.Join(", ", unsupportedArtifacts.Select(x => x.Artifact.Path))}");
         }
 
+        var logger = loggerFactory.CreateLogger("BinStash.Server.Endpoints.ReleaseEndpoints");
         var sw = Stopwatch.StartNew();
 
         var opaqueArtifacts = artifacts
@@ -148,14 +151,17 @@ public static class ReleaseEndpoints
 
         var fileChunkMap = new ConcurrentDictionary<Hash32, List<(Hash32 Hash, int Length)>>();
         var storageKeyToFileHash = new ConcurrentDictionary<Hash32, Hash32>();
+        var fileLengthByKey = new ConcurrentDictionary<Hash32, long>();
 
-        using (var throttler = new SemaphoreSlim(32))
+        try
         {
+            using var throttler = new SemaphoreSlim(32);
             await Task.WhenAll(contentHashes.Select(async contentKey =>
             {
                 await throttler.WaitAsync();
                 try
                 {
+                    // Verified by the store: a record that describes another file is rejected.
                     var fileDefinitionBlob = await chunkStoreService.RetrieveFileDefinitionAsync(
                         repo.ChunkStore,
                         contentKey.ToHexString());
@@ -165,6 +171,7 @@ public static class ReleaseEndpoints
 
                     var record = FileDefinitionRecord.Deserialize(fileDefinitionBlob);
                     storageKeyToFileHash[contentKey] = record.FileHash;
+                    fileLengthByKey[contentKey] = record.FileLength;
 
                     var chunkList = record.ChunkHashes
                         .Select(static x => (x, -1))
@@ -177,6 +184,31 @@ public static class ReleaseEndpoints
                     throttler.Release();
                 }
             }));
+
+            // The release definition and the file definition were written independently; if they
+            // disagree on a file's length, one of them is wrong and the archive cannot be framed.
+            // Caught here, before a single byte is sent, rather than half-way through the stream.
+            // A recorded length of 0 on a definition that lists chunks means "unknown": that is how
+            // BinStash.StoreMigration converts legacy definitions whose catalogue row was missing.
+            // Those are still verified in full while streaming (length and content hash).
+            foreach (var entry in opaqueArtifacts)
+            {
+                if (entry.Backing.ContentHash is not { } key || entry.Backing.Length is not { } declared)
+                    continue;
+
+                if (fileLengthByKey.TryGetValue(key, out var recorded) && recorded != declared
+                    && !IngestContentValidator.IsLegacyUnknownLength(recorded, fileChunkMap[key].Count))
+                {
+                    throw new ContentIntegrityException(ContentObjectKind.FileDefinition, key, null,
+                        $"File definition {key.ToHexString()} records {recorded} bytes but the release " +
+                        $"definition declares {declared} bytes for '{entry.Artifact.Path}'.");
+                }
+            }
+        }
+        catch (ContentIntegrityException ex)
+        {
+            LogIntegrityFailure(logger, ex, repo, release, target: null);
+            return IntegrityProblem(ex);
         }
 
         var uniqueChunks = fileChunkMap.Values
@@ -223,16 +255,127 @@ public static class ReleaseEndpoints
         // for minutes; if the process dies, the client disconnects, or the stream throws partway
         // through, everything served so far used to be billed as nothing. Now at most one
         // checkpoint's worth is lost.
-        var logger = loggerFactory.CreateLogger("BinStash.Server.Endpoints.ReleaseEndpoints");
         var countingBody = new MeteredResponseStream(response.Body, billingOptions.Value.EgressMeterCheckpointBytes, delta => RecordEgressSafely(meteringService, trafficRecorder, logger, tenantId, delta));
 
+        // Between the archive writers and the response. On failure it is switched off before the
+        // writers are disposed, so their disposal cannot complete the archive (see the type).
+        var gate = new DiscardableWriteStream(countingBody);
+
         var servedToCompletion = false;
+        string? currentEntry = null;
+        IResult? earlyResult = null;
+        Exception? streamFailure = null;
         try
         {
-        await using (var compressor = new CompressionStream(countingBody))
+        await using (var compressor = new CompressionStream(gate))
         await using (var tarWriter = new TarWriter(compressor))
         {
+            try
+            {
+                earlyResult = await WriteArchiveAsync(tarWriter);
+            }
+            catch (Exception ex)
+            {
+                streamFailure = ex;
+            }
 
+            // Either way, nothing more may reach the client: not the tar trailer, not the zstd
+            // epilogue — and for an early result, not the bytes that would start the response
+            // before the result gets to set its status code.
+            if (streamFailure is not null || earlyResult is not null)
+                gate.Discard();
+        } // end await using tarWriter + compressor — flushes compressed bytes to countingBody
+
+        if (earlyResult is not null && countingBody.BytesWritten == 0 && !response.HasStarted)
+            return earlyResult;
+
+        if (earlyResult is not null)
+            streamFailure = new InvalidOperationException("The download could not be completed after streaming had started.");
+
+        if (streamFailure is not null)
+            return HandleStreamFailure(streamFailure);
+
+        servedToCompletion = true;
+        }
+        finally
+        {
+            // Whatever has not yet been checkpointed. Runs on the abort path too — a download the
+            // client walked away from still consumed the bandwidth it consumed.
+            var unmetered = countingBody.TakeUnmeteredBytes();
+            if (unmetered > 0)
+                RecordEgressSafely(meteringService, trafficRecorder, logger, tenantId, unmetered);
+
+            // Egress is the other half of the artifact store's audit trail: who pulled what.
+            // Written next to the meter so it reports the bytes actually served rather than the
+            // bytes requested — a cancelled or partial download is recorded as such, and as
+            // Failed rather than Success.
+            //
+            // Nothing was served and nothing completed means the request failed one of the
+            // lookups above and never became a download; there is no egress event to record.
+            if (servedToCompletion || countingBody.BytesWritten > 0)
+            {
+                await audit.WriteAsync(new AuditEntryDraft
+                {
+                    Action = AuditActions.ReleaseDownloaded,
+                    TenantId = tenantId,
+                    Outcome = servedToCompletion ? AuditOutcome.Success : AuditOutcome.Failed,
+                    TargetType = nameof(Release),
+                    TargetId = release.Id.ToString(),
+                    TargetName = $"{repo.Name} {release.Version}",
+                    Metadata = new Dictionary<string, object?>
+                    {
+                        ["repositoryId"] = repo.Id,
+                        ["version"] = release.Version,
+                        ["bytesServed"] = countingBody.BytesWritten,
+                        ["completed"] = servedToCompletion,
+                        ["component"] = component,
+                        ["file"] = file,
+                        ["diffFromReleaseId"] = diffReleaseId
+                    }
+                });
+            }
+        }
+
+        return Results.Empty;
+
+        // Decides how a failure surfaces. Before anything reached the client the status code can
+        // still say so; after that it cannot, and the only honest signal left is to abort the
+        // connection — a client then sees a failed transfer instead of a short file that ended
+        // "successfully".
+        IResult HandleStreamFailure(Exception ex)
+        {
+            var nothingSent = countingBody.BytesWritten == 0 && !response.HasStarted;
+
+            if (ex is ContentIntegrityException integrity)
+            {
+                LogIntegrityFailure(logger, integrity, repo, release, currentEntry);
+                if (nothingSent)
+                    return IntegrityProblem(integrity);
+            }
+            else if (ex is OperationCanceledException && ct.IsCancellationRequested)
+            {
+                logger.LogInformation("Download of release {ReleaseId} ({Repository} {Version}) was cancelled by the client after {Bytes} bytes.",
+                    release.Id, repo.Name, release.Version, countingBody.BytesWritten);
+            }
+            else
+            {
+                if (nothingSent)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+
+                logger.LogError(ex,
+                    "Download of release {ReleaseId} ({Repository} {Version}) from chunk store {ChunkStoreName} ({ChunkStoreId}) failed " +
+                    "while serving '{Entry}' after {Bytes} bytes; aborting the response.",
+                    release.Id, repo.Name, release.Version, repo.ChunkStore.Name, repo.ChunkStoreId, currentEntry, countingBody.BytesWritten);
+            }
+
+            response.HttpContext.Abort();
+            return Results.Empty;
+        }
+
+        // The archive body. Returns a result only for a request that turns out to be invalid
+        // before anything has been written; failures part-way through are thrown.
+        async Task<IResult?> WriteArchiveAsync(TarWriter tarWriter)
+        {
         if (diffRelease is not null)
         {
             // Always the same target on both sides. A linux-to-windows delta is very nearly the
@@ -352,44 +495,65 @@ public static class ReleaseEndpoints
             };
 
             var deltaManifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(deltaManifest));
+            currentEntry = "delta-manifest.json";
             await tarWriter.WriteFileAsync("delta-manifest.json", deltaManifestBytes);
 
             foreach (var newChunks in newChunkChecksums)
             {
-                var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, newChunks.ToHexString());
-                if (chunkData == null)
-                    return Results.NotFound($"Chunk {newChunks} not found in the chunk store.");
+                currentEntry = $"chunks/{newChunks.ToHexString()}";
 
-                await tarWriter.WriteFileAsync($"chunks/{newChunks.ToHexString()}", chunkData);
+                // Verified by the store against its hash; this is past the first write, so a
+                // missing chunk is a failed download, not a 404.
+                var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, newChunks.ToHexString())
+                                ?? throw new FileNotFoundException($"Chunk {newChunks} not found in the chunk store.");
+
+                await tarWriter.WriteFileAsync(currentEntry, chunkData);
             }
 
             foreach (var newFileChecksum in newFileChecksums)
             {
                 var fileDefinition = fileChunkMap[newFileChecksum];
-                await tarWriter.WriteFileAsync($"files/{newFileChecksum.ToHexString()}", async outputStream =>
+                var fileLength = fileDefinition.Sum(x => (long)x.Length);
+                currentEntry = $"files/{newFileChecksum.ToHexString()}";
+
+                await tarWriter.WriteFileAsync(currentEntry, async outputStream =>
                 {
+                    using var verifier = new FileContentVerifier(newFileChecksum, fileLength, currentEntry);
+
                     for (var i = 0; i < fileDefinition.Count; i++)
                     {
                         var chunkData = await chunkStoreService.RetrieveChunkAsync(repo.ChunkStore, fileDefinition[i].Hash.ToHexString());
-                        
+
                         if (chunkData == null)
                             throw new FileNotFoundException($"Chunk {fileDefinition[i].Hash} not found in the chunk store.");
 
-                        await outputStream.WriteAsync(chunkData, 0, fileDefinition[i].Length);
+                        var slice = chunkData.AsMemory(0, fileDefinition[i].Length);
+                        verifier.Append(slice.Span);
+                        await outputStream.WriteAsync(slice);
                     }
-                }, fileDefinition.Sum(x => x.Length));
+
+                    verifier.Verify();
+                }, fileLength);
             }
         }
         else
         {
+            // Every path the archive will hold, so a legacy .hash sidecar is never written on top
+            // of a release file of the same name (see ReleaseArchiveFormat).
+            var archivePaths = ReleaseArchiveFormat.NewPathSet(
+                opaqueArtifacts.Select(a => ArchivePathFor(a.ComponentName, a.RelativePath, component)));
+
             foreach (var artifactEntry in opaqueArtifacts)
             {
                 var contentHash = artifactEntry.Backing.ContentHash
                                   ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no storage key.");
 
-                var relativePath = ToArchivePath(artifactEntry.ComponentName, artifactEntry.RelativePath, component);
+                var relativePath = ArchivePathFor(artifactEntry.ComponentName, artifactEntry.RelativePath, component);
                 var totalSize = artifactEntry.Backing.Length
                                 ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no length.");
+
+                var fileHash = storageKeyToFileHash[contentHash];
+                currentEntry = relativePath;
 
                 await tarWriter.WriteFileAsync(relativePath, async outputStream =>
                 {
@@ -401,64 +565,60 @@ public static class ReleaseEndpoints
 
                     var chunkRefs = BuildSequentialChunkRefs(currentFileChunkMap);
 
+                    // Each chunk is verified by the store; this proves they add up to the file —
+                    // the right chunks, in the right order, all of them. Checked before the
+                    // .hash entry below is written, so a bad file never gets a sidecar.
+                    using var verifier = new FileContentVerifier(fileHash, totalSize, relativePath);
+
                     await WriteChunksWindowedAsync(
                         outputStream,
                         chunkRefs,
                         chunksByIndex,
                         chunkStoreService,
                         repo.ChunkStore,
+                        verifier,
                         windowSize: 32);
-                }, totalSize, release.CreatedAt.UtcDateTime);
 
-                var fileHash = storageKeyToFileHash[contentHash];
-                await tarWriter.WriteFileAsync($"{relativePath}.hash", fileHash.GetBytes());
-            }
-        }
-        } // end await using tarWriter + compressor — flushes compressed bytes to countingBody
+                    verifier.Verify();
+                }, totalSize, release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.FileAttributes(fileHash));
 
-        servedToCompletion = true;
-        }
-        finally
-        {
-            // Whatever has not yet been checkpointed. Runs on the abort path too — a download the
-            // client walked away from still consumed the bandwidth it consumed.
-            var unmetered = countingBody.TakeUnmeteredBytes();
-            if (unmetered > 0)
-                RecordEgressSafely(meteringService, trafficRecorder, logger, tenantId, unmetered);
-
-            // Egress is the other half of the artifact store's audit trail: who pulled what.
-            // Written next to the meter so it reports the bytes actually served rather than the
-            // bytes requested — a cancelled or partial download is recorded as such, and as
-            // Failed rather than Success.
-            //
-            // Nothing was served and nothing completed means the request failed one of the
-            // lookups above and never became a download; there is no egress event to record.
-            if (servedToCompletion || countingBody.BytesWritten > 0)
-            {
-                await audit.WriteAsync(new AuditEntryDraft
+                // For clients that predate the pax hash attribute; skipped where it would collide.
+                if (ReleaseArchiveFormat.CanWriteSidecar(relativePath, archivePaths))
                 {
-                    Action = AuditActions.ReleaseDownloaded,
-                    TenantId = tenantId,
-                    Outcome = servedToCompletion ? AuditOutcome.Success : AuditOutcome.Failed,
-                    TargetType = nameof(Release),
-                    TargetId = release.Id.ToString(),
-                    TargetName = $"{repo.Name} {release.Version}",
-                    Metadata = new Dictionary<string, object?>
-                    {
-                        ["repositoryId"] = repo.Id,
-                        ["version"] = release.Version,
-                        ["bytesServed"] = countingBody.BytesWritten,
-                        ["completed"] = servedToCompletion,
-                        ["component"] = component,
-                        ["file"] = file,
-                        ["diffFromReleaseId"] = diffReleaseId
-                    }
-                });
+                    await tarWriter.WriteFileAsync(relativePath + ReleaseArchiveFormat.SidecarSuffix, fileHash.GetBytes(),
+                        release.CreatedAt.UtcDateTime, ReleaseArchiveFormat.SidecarAttributes(relativePath));
+                }
             }
         }
 
-        return Results.Empty;
+        return null;
+        }
     }
+
+    /// <summary>The path a file is written under in the download archive.</summary>
+    /// <remarks>
+    /// The single place the archive path is computed: the sidecar-collision set and the entry name
+    /// both come from here, so they cannot drift. The rules live in <see cref="ToArchivePath"/>.
+    /// </remarks>
+    private static string ArchivePathFor(string componentName, string relativePath, string? component)
+        => ToArchivePath(componentName, relativePath, component);
+
+    private static void LogIntegrityFailure(ILogger logger, ContentIntegrityException ex, Repository repo, Release release, string? target)
+    {
+        logger.LogError(ex,
+            "INTEGRITY FAILURE serving release {ReleaseId} ({Repository} {Version}) from chunk store {ChunkStoreName} ({ChunkStoreId}): " +
+            "{Kind} {ExpectedHash} does not match its content (actual {ActualHash}) while serving '{Entry}'. The download was refused " +
+            "or aborted; the stored data needs repair.",
+            release.Id, repo.Name, release.Version, repo.ChunkStore.Name, repo.ChunkStoreId,
+            ex.Kind, ex.Expected.ToHexString(), ex.Actual?.ToHexString() ?? "n/a", target ?? "(before streaming)");
+    }
+
+    private static IResult IntegrityProblem(ContentIntegrityException ex)
+        => Results.Problem(
+            title: "Stored content failed integrity verification",
+            detail: $"{ex.Kind} {ex.Expected.ToHexString()} does not match its content hash. The download was refused " +
+                    "instead of serving wrong bytes; the server log has the details.",
+            statusCode: StatusCodes.Status500InternalServerError);
 
     /// <summary>
     /// Reports egress without letting a meter failure break the download. A dropped meter event
@@ -580,7 +740,7 @@ public static class ReleaseEndpoints
         }
     }*/
     
-    private static async Task WriteChunksWindowedAsync(Stream outputStream, IReadOnlyList<ChunkRef> chunkRefs, IReadOnlyDictionary<int, Hash32> chunksByIndex, IChunkStoreService chunkStoreService, ChunkStore store, int windowSize = 32, CancellationToken cancellationToken = default)
+    private static async Task WriteChunksWindowedAsync(Stream outputStream, IReadOnlyList<ChunkRef> chunkRefs, IReadOnlyDictionary<int, Hash32> chunksByIndex, IChunkStoreService chunkStoreService, ChunkStore store, FileContentVerifier verifier, int windowSize = 32, CancellationToken cancellationToken = default)
     {
         if (windowSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(windowSize), "Window size must be greater than 0.");
@@ -610,6 +770,7 @@ public static class ReleaseEndpoints
             var chunkData = await inFlight[nextToWrite].ConfigureAwait(false);
             inFlight.Remove(nextToWrite);
 
+            verifier.Append(chunkData);
             await outputStream.WriteAsync(chunkData, cancellationToken).ConfigureAwait(false);
 
             var nextToSchedule = nextToWrite + windowSize;

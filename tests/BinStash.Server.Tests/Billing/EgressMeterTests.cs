@@ -288,8 +288,9 @@ public class EgressMeterTests : IDisposable
     /// </summary>
     private sealed class StubChunkStoreService : IChunkStoreService
     {
-        // Fake content hash — all zeros
-        private static readonly Hash32 FakeHash = default;
+        // The content hash of the empty file. It used to be all zeros, which the download now
+        // rightly refuses: it verifies every file it serves against its content hash.
+        private static readonly Hash32 FakeHash = new(Blake3.Hasher.Hash([]).AsSpan());
 
         public Task<(bool Success, bool WasNew, int BytesWritten)> StoreChunkAsync(ChunkStore store, string chunkId, ReadOnlyMemory<byte> chunkData)
             => Task.FromResult((true, true, chunkData.Length));

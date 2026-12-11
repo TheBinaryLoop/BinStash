@@ -16,6 +16,8 @@
 using System.Formats.Tar;
 using BinStash.Cli.Clients;
 using BinStash.Contracts.Release;
+using BinStash.Core.Compression;
+using BinStash.Core.Storage;
 using CliFx;
 using CliFx.Binding;
 using CliFx.Infrastructure;
@@ -151,12 +153,9 @@ public partial class ReleaseDownloadCommand : TenantCommandBase
         
         var downloadPath = Path.Combine(TargetFolder, $"{release.Version}.tar.zst");
 
-        if (!await client.DownloadReleaseAsync(GetTenantId(), repository.Id, release.Id, downloadPath, Component))
-        {
-            throw new CommandException($"Failed to download release '{release.Version}' (ID: {release.Id}).");
-        }
-        
-        await console.Output.WriteLineAsync($"Successfully downloaded release package to '{TargetFolder}'...");
+        var verified = await ReleaseDownload.DownloadVerifiedAsync(client, GetTenantId(), repository.Id, release, downloadPath, Component);
+
+        await console.Output.WriteLineAsync($"Successfully downloaded release package to '{TargetFolder}' ({verified.Count} file(s) verified)...");
     }
 }
 
@@ -225,19 +224,30 @@ public partial class ReleaseInstallCommand : TenantCommandBase
         
         var downloadPath = Path.Combine(TargetFolder, $"{release.Version}.tar.zst");
 
-        if (!await client.DownloadReleaseAsync(GetTenantId(), repository.Id, release.Id, downloadPath, Component))
-        {
-            throw new CommandException($"Failed to download release '{release.Version}' (ID: {release.Id}).");
-        }
-        
-        await File.WriteAllTextAsync(Path.Combine(TargetFolder, "release-id.txt"), release.Id.ToString());
-        
+        // The archive is verified against the server's content hashes before anything is
+        // extracted, so a bad download never puts a single file into the target folder.
+        var verified = await ReleaseDownload.DownloadVerifiedAsync(client, GetTenantId(), repository.Id, release, downloadPath, Component);
+
         // Extract the downloaded release package
         await console.Output.WriteLineAsync($"Extracting release package to '{TargetFolder}'...");
         await using (var fsIn = File.OpenRead(downloadPath))
         await using (var decompressor = new DecompressionStream(fsIn))
             await TarFile.ExtractToDirectoryAsync(decompressor, TargetFolder, true);
-        
+
+        // And what landed on disk is checked again, file by file.
+        try
+        {
+            await ReleaseArchiveVerifier.VerifyExtractedFilesAsync(TargetFolder, verified);
+        }
+        catch (ContentIntegrityException ex)
+        {
+            throw new CommandException($"INTEGRITY ERROR: {ex.Message} The installation in '{TargetFolder}' is not usable.", ReleaseDownload.IntegrityExitCode);
+        }
+
+        await console.Output.WriteLineAsync($"Verified {verified.Count} installed file(s) against their content hashes.");
+
+        await File.WriteAllTextAsync(Path.Combine(TargetFolder, "release-id.txt"), release.Id.ToString());
+
         try
         {
             File.Delete(downloadPath);
@@ -248,5 +258,57 @@ public partial class ReleaseInstallCommand : TenantCommandBase
             await console.Output.WriteLineAsync($"Failed to delete temporary file '{downloadPath}': {ex.Message}");
         }
         await console.Output.WriteLineAsync($"Release '{release.Version}' (ID: {release.Id}) installed successfully to '{TargetFolder}'.");
+    }
+}
+
+/// <summary>Shared download step of <c>release download</c> and <c>release install</c>.</summary>
+internal static class ReleaseDownload
+{
+    /// <summary>
+    /// Exit code for content that failed verification, distinct from the generic failure code so
+    /// scripts can tell "the bytes are wrong" from "the request failed".
+    /// </summary>
+    public const int IntegrityExitCode = 3;
+
+    /// <summary>
+    /// Downloads the release archive to <paramref name="downloadPath"/> and verifies every file in
+    /// it against the content hash the server sent along. Anything short of a complete, verified
+    /// archive is a <see cref="CommandException"/> (non-zero exit), and nothing is left at
+    /// <paramref name="downloadPath"/>.
+    /// </summary>
+    public static async Task<IReadOnlyList<VerifiedArchiveFile>> DownloadVerifiedAsync(BinStashApiClient client, Guid tenantId, Guid repositoryId, ReleaseSummaryDto release, string downloadPath, string? component)
+    {
+        IReadOnlyList<VerifiedArchiveFile>? verified;
+        try
+        {
+            verified = await client.DownloadReleaseAsync(tenantId, repositoryId, release.Id, downloadPath, component);
+        }
+        catch (ContentIntegrityException ex)
+        {
+            throw new CommandException(
+                $"INTEGRITY ERROR downloading release '{release.Version}' (ID: {release.Id}): {ex.Message} " +
+                "The download was discarded.", IntegrityExitCode);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new CommandException(
+                $"Downloaded release '{release.Version}' (ID: {release.Id}) could not be verified: {ex.Message} " +
+                "The download was discarded.", IntegrityExitCode);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
+        {
+            // An aborted response lands here: the server stops a download it cannot serve
+            // correctly by cutting the connection, so a short transfer is a failure, never a file.
+            throw new CommandException(
+                $"Failed to download release '{release.Version}' (ID: {release.Id}): {ex.Message} " +
+                "The transfer did not complete and was discarded. If the connection was cut by the server, " +
+                "it found data it could not serve correctly (for example stored content failing verification); " +
+                "the server log names the affected file and chunk.");
+        }
+
+        if (verified is null)
+            throw new CommandException($"Failed to download release '{release.Version}' (ID: {release.Id}).");
+
+        return verified;
     }
 }

@@ -31,6 +31,7 @@ using BinStash.Server.Context;
 using BinStash.Server.Extensions;
 using BinStash.Server.Services.Billing;
 using BinStash.Server.Services.ChunkStores;
+using BinStash.Server.Services.Ingest;
 using BinStash.Core.Traffic;
 using BinStash.Server.Services.Usage;
 using Microsoft.AspNetCore.RateLimiting;
@@ -222,7 +223,26 @@ public static class IngestSessionEndpoints
         }
     }
     
-    private static async Task<IResult> UploadFileDefinitionsBatchAsync(Guid repoId, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, HttpRequest request)
+    /// <summary>
+    /// The store already holds a definition for this file and it is not valid. There is no way yet
+    /// to replace a stored entry (see docs/data-integrity-assessment.md, F14), so the upload cannot
+    /// heal it; refusing it at least keeps a new release from being committed on top of it.
+    /// </summary>
+    private static IResult StoredFileDefinitionCorrupt(ILogger logger, ChunkStore store, Hash32 fileHash, string reason)
+    {
+        logger.LogError(
+            "INTEGRITY FAILURE in chunk store {ChunkStoreName} ({ChunkStoreId}): the stored file definition {FileHash} is invalid " +
+            "and cannot be replaced by a re-upload: {Reason}",
+            store.Name, store.Id, fileHash.ToHexString(), reason);
+
+        return Results.Problem(
+            title: "Stored file definition failed validation",
+            detail: $"The chunk store already holds a file definition for {fileHash.ToHexString()} and it is invalid. " +
+                    "It cannot be replaced by an upload; an administrator must repair the store.",
+            statusCode: StatusCodes.Status500InternalServerError);
+    }
+
+    private static async Task<IResult> UploadFileDefinitionsBatchAsync(Guid repoId, BinStashDbContext db, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine, ILoggerFactory loggerFactory, HttpRequest request)
     {
         // Check for the ingest id header X-Ingest-Session-Id
         if (!request.Headers.TryGetValue("X-Ingest-Session-Id", out var ingestIdHeaders) || !Guid.TryParse(ingestIdHeaders.First(), out var ingestId))
@@ -243,26 +263,41 @@ public static class IngestSessionEndpoints
         await using var decompressionStream = new ZstdNet.DecompressionStream(request.Body);
         await decompressionStream.CopyToAsync(ms);
         ms.Position = 0;*/
-        await using var decompressionStream = new DecompressionStream(request.Body);
-        using var reader = new BinaryReader(decompressionStream);
-        var chunkChecksums = await ChecksumCompressor.TransposeDecompressHashesAsync(decompressionStream);
-        var batchCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-        for (var i = 0; i < batchCount; i++)
+        try
         {
-            var fileChecksum = new Hash32(reader.ReadBytes(32));
-            var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
-            var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-            var chunks = new List<Hash32>(chunkCount);
-            for (var j = 0; j < chunkCount; j++)
+            await using var decompressionStream = new DecompressionStream(request.Body);
+            using var reader = new BinaryReader(decompressionStream);
+            var chunkChecksums = await ChecksumCompressor.TransposeDecompressHashesAsync(decompressionStream);
+            var batchCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
+            for (var i = 0; i < batchCount; i++)
             {
-                var chunkIndex = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
-                if (chunkIndex < 0 || chunkIndex >= chunkChecksums.Count)
-                    return Results.BadRequest("Invalid chunk index in batch.");
-                chunks.Add(chunkChecksums[chunkIndex]);
+                var fileChecksumBytes = reader.ReadBytes(32);
+                if (fileChecksumBytes.Length != 32)
+                    return Results.BadRequest("Truncated file checksum in batch.");
+
+                var fileChecksum = new Hash32(fileChecksumBytes);
+                var fileLength = await VarIntUtils.ReadVarIntAsync<long>(decompressionStream);
+                var chunkCount = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
+                if (chunkCount < 0)
+                    return Results.BadRequest("Invalid chunk count in batch.");
+
+                // Capacity is capped: the count is client-supplied and only bounded by the payload.
+                var chunks = new List<Hash32>(Math.Min(chunkCount, 4096));
+                for (var j = 0; j < chunkCount; j++)
+                {
+                    var chunkIndex = await VarIntUtils.ReadVarIntAsync<int>(decompressionStream);
+                    if (chunkIndex < 0 || chunkIndex >= chunkChecksums.Count)
+                        return Results.BadRequest("Invalid chunk index in batch.");
+                    chunks.Add(chunkChecksums[chunkIndex]);
+                }
+                fileDefinitions[fileChecksum] = (chunks, fileLength);
             }
-            fileDefinitions[fileChecksum] = (chunks, fileLength);
         }
-        
+        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or FormatException or OverflowException or ZstdException)
+        {
+            return Results.BadRequest($"Malformed file definition batch: {ex.Message}");
+        }
+
         ingestSession.FilesSeenTotal += fileDefinitions.Count;
         
         var repo = await db.Repositories.FindAsync(repoId);
@@ -276,8 +311,18 @@ public static class IngestSessionEndpoints
         var fileHashes = fileDefinitions.Keys.ToList();
         var existingFiles = db.FileDefinitions.Where(x => x.ChunkStoreId == storeMeta.Id && fileHashes.Contains(x.Checksum)).Select(x => x.Checksum).ToList();
         var addedFileDefinitions = new List<Hash32>();
-        
-        foreach (var fileDefinition in fileDefinitions.Where(x => !existingFiles.Contains(x.Key)))
+        var newFileDefinitions = fileDefinitions.Where(x => !existingFiles.Contains(x.Key)).ToList();
+
+        // Every definition in the batch is checked before any is stored: the store keeps the first
+        // definition written for a file hash forever, so a wrong one must never get that far.
+        foreach (var (fileHash, (chunks, length)) in newFileDefinitions)
+        {
+            var error = await IngestContentValidator.ValidateFileDefinitionAsync(chunkStoreService, storeMeta, fileHash, length, chunks, request.HttpContext.RequestAborted);
+            if (error is not null)
+                return Results.BadRequest(error);
+        }
+
+        foreach (var fileDefinition in newFileDefinitions)
         {
             var record = new FileDefinitionRecord
             {
@@ -289,10 +334,17 @@ public static class IngestSessionEndpoints
             var blob = record.Serialize();
 
             var storeFileDefinitionResult = await chunkStoreService.StoreFileDefinitionAsync(storeMeta, blob);
-            
+
             if (!storeFileDefinitionResult.Success)
                 return Results.Problem($"Failed to store file definition ({fileDefinition.Key.ToHexString()}) in chunk store.");
-            
+
+            if (!storeFileDefinitionResult.WasNew)
+            {
+                var storedError = await IngestContentValidator.ValidateStoredFileDefinitionAsync(chunkStoreService, storeMeta, fileDefinition.Key, blob, request.HttpContext.RequestAborted);
+                if (storedError is not null)
+                    return StoredFileDefinitionCorrupt(loggerFactory.CreateLogger(typeof(IngestSessionEndpoints).FullName!), storeMeta, fileDefinition.Key, storedError);
+            }
+
             ingestSession.FilesSeenUnique++;
 
             if (storeFileDefinitionResult.WasNew)
@@ -367,23 +419,44 @@ public static class IngestSessionEndpoints
 
     private static async Task<IResult> UploadChunkAsync(Guid repoId, Guid sessionId, string chunkChecksum, BinStashDbContext db, Stream chunkStream, IChunkStoreService chunkStoreService, IGcQuarantineService quarantine)
     {
-        var checksum = Hash32.FromHexString(chunkChecksum);
-        
+        Hash32 checksum;
+        try
+        {
+            // Not Hash32.FromHexString: it ignores the parse status, so non-hex input silently
+            // becomes a partly zeroed hash instead of an error.
+            checksum = new Hash32(Convert.FromHexString(chunkChecksum));
+        }
+        catch (Exception ex) when (ex is FormatException or ArgumentException)
+        {
+            return Results.BadRequest("The chunk checksum must be 64 hexadecimal characters.");
+        }
+
         var ingestSession = await db.IngestSessions.FindAsync(sessionId);
         var repo = await db.Repositories.FindAsync(repoId);
         if (repo == null || ingestSession == null)
             return Results.NotFound();
-            
+
         var store = await db.ChunkStores.FindAsync(repo.ChunkStoreId);
         if (store == null)
             return Results.NotFound();
-        
+
         using var ms = new MemoryStream();
         await chunkStream.CopyToAsync(ms);
         ms.Position = 0;
 
+        if (ms.Length == 0)
+            return Results.BadRequest("Chunk data cannot be empty.");
+
+        // Checked before the "already have it" shortcut too: a request that names the wrong hash
+        // for its bytes is wrong whether or not the hash happens to be stored, and the client
+        // should hear so instead of being told its upload succeeded.
+        var chunkData = ms.ToArray();
+        var actual = IngestContentValidator.HashChunk(chunkData);
+        if (actual != checksum)
+            return Results.BadRequest($"Chunk data does not match its checksum: claimed {checksum.ToHexString()}, actual {actual.ToHexString()}.");
+
         if (await db.Chunks.AnyAsync(c => c.ChunkStoreId == store.Id && c.Checksum == checksum)) return Results.Ok();
-        var (success, _, bytesWritten) = await chunkStoreService.StoreChunkAsync(store, chunkChecksum, ms.ToArray());
+        var (success, _, bytesWritten) = await chunkStoreService.StoreChunkAsync(store, checksum.ToHexString(), chunkData);
         if (!success) return Results.Problem();
 
         // The catalogue said the chunk was missing, so the row is owed even when the bytes were
@@ -439,6 +512,30 @@ public static class IngestSessionEndpoints
         if (chunks.Count == 0)
             return Results.BadRequest("No chunks provided.");
 
+        // The whole batch is verified before any of it is stored, and before the "already have
+        // it" filter below: a chunk whose bytes do not hash to its claimed checksum is a client
+        // error whether or not that checksum is known, and nothing from a batch that contains one
+        // is recorded.
+        foreach (var chunk in chunks)
+        {
+            if (chunk.Data is null || chunk.Data.Length == 0)
+                return Results.BadRequest($"Chunk {chunk.Checksum} has no data.");
+
+            Hash32 claimed;
+            try
+            {
+                claimed = new Hash32(Convert.FromHexString(chunk.Checksum ?? string.Empty));
+            }
+            catch (Exception ex) when (ex is FormatException or ArgumentException)
+            {
+                return Results.BadRequest($"Invalid chunk checksum '{chunk.Checksum}': must be 64 hexadecimal characters.");
+            }
+
+            var actual = IngestContentValidator.HashChunk(chunk.Data);
+            if (actual != claimed)
+                return Results.BadRequest($"Chunk data does not match its checksum: claimed {claimed.ToHexString()}, actual {actual.ToHexString()}.");
+        }
+
         var uniqueChunks = chunks
             .GroupBy(c => c.Checksum, StringComparer.OrdinalIgnoreCase)
             .Select(g => new
@@ -474,10 +571,7 @@ public static class IngestSessionEndpoints
 
         var results = await Task.WhenAll(candidateChunks.Select(async chunk =>
         {
-            var actualHash = new Hash32(Blake3.Hasher.Hash(chunk.Data).AsSpan());
-            if (actualHash != chunk.Hash)
-                return false;
-
+            // Every chunk's bytes were verified against its checksum above.
             var (success, wasNew, bytesWritten) = await chunkStoreService.StoreChunkAsync(store, chunk.Hex, chunk.Data);
             if (!success)
                 return false;
@@ -495,7 +589,7 @@ public static class IngestSessionEndpoints
         }));
 
         if (results.Any(r => !r))
-            return Results.Problem("Some chunks failed checksum or storage.");
+            return Results.Problem("Some chunks failed to be stored.");
 
         var chunksToAdd = candidateChunks
             .Where(chunk => storedCompressedBytes.ContainsKey(chunk.Hash))
@@ -594,7 +688,17 @@ public static class IngestSessionEndpoints
 
         if (ingestSession.IntendedRelease != null && !string.Equals(ingestSession.IntendedRelease, releasePackage.Version, StringComparison.OrdinalIgnoreCase))
             return Results.BadRequest($"Release version '{releasePackage.Version}' does not match the intended version '{ingestSession.IntendedRelease}' for this ingest session.");
-        
+
+        var unservable = FindUnservableArtifacts(releasePackage);
+        if (unservable.Count > 0)
+        {
+            return Results.BadRequest(
+                $"This release contains {unservable.Count} file(s) the server cannot serve back, so it was not committed " +
+                $"(for example {unservable[0]}). Every file must be stored as an opaque blob with a content hash and a " +
+                "length; releases built by older CLI versions that expand archives into their members are refused. " +
+                "Update the CLI and publish again.");
+        }
+
         if (!ReleaseTarget.TryCanonicalize(ingestSession.TargetKey, out var targetKey, out var targetError))
             return Results.BadRequest(targetError);
 
@@ -859,6 +963,19 @@ public static class IngestSessionEndpoints
 
         return missing;
     }
+
+    /// <summary>
+    /// The file artifacts of a release that the download endpoint could not serve: anything not
+    /// backed by a single opaque blob with a known hash and length. Committing such a release would
+    /// accept an upload that can never be downloaded — older CLIs expanded ZIP files into members
+    /// (<see cref="ReconstructedContainerBacking"/>), which the download refuses.
+    /// </summary>
+    internal static List<string> FindUnservableArtifacts(ReleasePackage releasePackage)
+        => releasePackage.OutputArtifacts
+            .Where(a => a.Kind == OutputArtifactKind.File
+                        && a.Backing is not OpaqueBlobBacking { ContentHash: not null, Length: not null })
+            .Select(a => $"'{a.Path}' ({a.Backing.GetType().Name})")
+            .ToList();
 
     private static List<Hash32> CollectReferencedFileHashes(IEnumerable<OutputArtifact> outputArtifacts)
     {

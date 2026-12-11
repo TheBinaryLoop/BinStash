@@ -193,7 +193,7 @@ public class BinStashApiClient
     }
 
     
-    public async Task<bool> DownloadReleaseAsync(Guid tenantId, Guid repoId, Guid releaseId, string downloadPath, string? component = null)
+    public async Task<IReadOnlyList<VerifiedArchiveFile>?> DownloadReleaseAsync(Guid tenantId, Guid repoId, Guid releaseId, string downloadPath, string? component = null)
     {
         var downloadUri = new Uri(_httpClient.BaseAddress!, $"tenants/{tenantId}/repositories/{repoId}/releases/{releaseId}/download");
         var uriBuilder = new UriBuilder(downloadUri);
@@ -211,16 +211,51 @@ public class BinStashApiClient
         if (response.StatusCode == HttpStatusCode.BadRequest)
         {
             _console?.WriteLine($"Bad request: {await response.Content.ReadAsStringAsync()}");
-            return false;
+            return null;
         }
         
-        response.EnsureSuccessStatusCode();
-        
-        await using var fsOut = File.OpenWrite(downloadPath);
-        await response.Content.CopyToAsync(fsOut);
-        await fsOut.FlushAsync();
-        
-        return true;
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            throw new HttpRequestException(
+                $"Download failed with {(int)response.StatusCode} {response.StatusCode}: {body}", null, response.StatusCode);
+        }
+
+        // Written to a side file and moved into place only once complete and verified, so that
+        // neither an interrupted transfer nor a failed verification leaves something at
+        // downloadPath that looks like a release. FileMode.Create truncates: File.OpenWrite did
+        // not, and re-downloading over a longer file kept the old file's tail.
+        var partialPath = downloadPath + ".partial";
+        IReadOnlyList<VerifiedArchiveFile> verified;
+        try
+        {
+            await using (var fsOut = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                // Throws if the server aborts the response, which is how it reports a failure
+                // that happens after streaming has started.
+                await response.Content.CopyToAsync(fsOut);
+                await fsOut.FlushAsync();
+            }
+
+            await using (var fsIn = new FileStream(partialPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(fsIn);
+
+            File.Move(partialPath, downloadPath, overwrite: true);
+        }
+        catch
+        {
+            TryDelete(partialPath);
+            throw;
+        }
+
+        return verified;
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { /* best effort: the failure being reported matters more */ }
+        catch (UnauthorizedAccessException) { /* ditto */ }
     }
     
     #endregion
