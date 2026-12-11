@@ -202,6 +202,10 @@ public class BinStashApiClient
         if (!string.IsNullOrWhiteSpace(component))
             query["component"] = component;
 
+        // Without this the component filter was built but never sent, so "-c" downloaded the
+        // whole release.
+        uriBuilder.Query = query.ToString();
+
         var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.ToString());
         var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
         if (response.StatusCode == HttpStatusCode.BadRequest)

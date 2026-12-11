@@ -24,8 +24,11 @@ public class ZipReconstructionPlannerSpecs
 {
     // ---- factory helpers ----------------------------------------------------
 
-    private static ZipReconstructionPlanner DefaultPlanner()
-        => new(new ZipMemberSelectionPolicy());
+    // The pre-existing specs below describe the semantic path, which is opt-in since F26.
+    private static readonly ZipIngestionOptions SemanticEnabled = new() { EnableSemanticExtraction = true };
+
+    private static ZipReconstructionPlanner SemanticPlanner()
+        => new(new ZipMemberSelectionPolicy(), SemanticEnabled);
 
     private static InputItem MakeInput(string absolutePath)
         => new(
@@ -53,28 +56,28 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Apk_file_forces_opaque_storage()
     {
-        var result = DefaultPlanner().Plan(MakeInput("release.apk"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("release.apk"), SomeEntries());
         result.StoreOpaque.Should().BeTrue();
     }
 
     [Fact]
     public void Apk_file_sets_RequiresBytePerfect_to_true()
     {
-        var result = DefaultPlanner().Plan(MakeInput("app.apk"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("app.apk"), SomeEntries());
         result.RequiresBytePerfect.Should().BeTrue();
     }
 
     [Fact]
     public void Apk_file_sets_reconstruction_kind_to_None()
     {
-        var result = DefaultPlanner().Plan(MakeInput("app.apk"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("app.apk"), SomeEntries());
         result.ReconstructionKind.Should().Be(ReconstructionKind.None);
     }
 
     [Fact]
     public void Apk_file_selected_entries_list_is_empty()
     {
-        var result = DefaultPlanner().Plan(MakeInput("app.apk"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("app.apk"), SomeEntries());
         result.SelectedEntries.Should().BeEmpty();
     }
 
@@ -83,21 +86,21 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Jar_file_forces_opaque_storage()
     {
-        var result = DefaultPlanner().Plan(MakeInput("library.jar"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("library.jar"), SomeEntries());
         result.StoreOpaque.Should().BeTrue();
     }
 
     [Fact]
     public void Jar_file_sets_RequiresBytePerfect_to_true()
     {
-        var result = DefaultPlanner().Plan(MakeInput("library.jar"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("library.jar"), SomeEntries());
         result.RequiresBytePerfect.Should().BeTrue();
     }
 
     [Fact]
     public void Jar_file_sets_reconstruction_kind_to_None()
     {
-        var result = DefaultPlanner().Plan(MakeInput("library.jar"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("library.jar"), SomeEntries());
         result.ReconstructionKind.Should().Be(ReconstructionKind.None);
     }
 
@@ -106,21 +109,21 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Nupkg_file_forces_opaque_storage()
     {
-        var result = DefaultPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
         result.StoreOpaque.Should().BeTrue();
     }
 
     [Fact]
     public void Nupkg_file_sets_RequiresBytePerfect_to_true()
     {
-        var result = DefaultPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
         result.RequiresBytePerfect.Should().BeTrue();
     }
 
     [Fact]
     public void Nupkg_file_sets_reconstruction_kind_to_None()
     {
-        var result = DefaultPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("package.nupkg"), SomeEntries());
         result.ReconstructionKind.Should().Be(ReconstructionKind.None);
     }
 
@@ -135,7 +138,7 @@ public class ZipReconstructionPlannerSpecs
     [InlineData("Package.Nupkg")]
     public void Byte_perfect_format_detection_is_case_insensitive(string filename)
     {
-        var result = DefaultPlanner().Plan(MakeInput(filename), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput(filename), SomeEntries());
         result.StoreOpaque.Should().BeTrue();
         result.RequiresBytePerfect.Should().BeTrue();
     }
@@ -147,7 +150,7 @@ public class ZipReconstructionPlannerSpecs
     {
         // Use a policy that rejects everything (zero max size = everything > 0 is rejected)
         var restrictivePolicy = new ZipMemberSelectionPolicy { MaxEntrySizeBytes = 0 };
-        var planner = new ZipReconstructionPlanner(restrictivePolicy);
+        var planner = new ZipReconstructionPlanner(restrictivePolicy, SemanticEnabled);
         var entries = new[] { MakeEntry("file.dll", 1) };
 
         var result = planner.Plan(MakeInput("archive.zip"), entries);
@@ -159,7 +162,7 @@ public class ZipReconstructionPlannerSpecs
     public void All_entries_filtered_sets_RequiresBytePerfect_to_false()
     {
         var restrictivePolicy = new ZipMemberSelectionPolicy { MaxEntrySizeBytes = 0 };
-        var planner = new ZipReconstructionPlanner(restrictivePolicy);
+        var planner = new ZipReconstructionPlanner(restrictivePolicy, SemanticEnabled);
 
         var result = planner.Plan(MakeInput("archive.zip"), [MakeEntry("file.dll", 1)]);
 
@@ -170,7 +173,7 @@ public class ZipReconstructionPlannerSpecs
     public void All_entries_filtered_sets_reconstruction_kind_to_None()
     {
         var restrictivePolicy = new ZipMemberSelectionPolicy { MaxEntrySizeBytes = 0 };
-        var planner = new ZipReconstructionPlanner(restrictivePolicy);
+        var planner = new ZipReconstructionPlanner(restrictivePolicy, SemanticEnabled);
 
         var result = planner.Plan(MakeInput("archive.zip"), [MakeEntry("file.dll", 1)]);
 
@@ -180,7 +183,7 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Empty_entries_list_produces_opaque_storage()
     {
-        var result = DefaultPlanner().Plan(MakeInput("archive.zip"), []);
+        var result = SemanticPlanner().Plan(MakeInput("archive.zip"), []);
         result.StoreOpaque.Should().BeTrue();
         result.ReconstructionKind.Should().Be(ReconstructionKind.None);
     }
@@ -194,7 +197,7 @@ public class ZipReconstructionPlannerSpecs
             MakeEntry("nested/dir/", 0, isDirectory: true)
         };
 
-        var result = DefaultPlanner().Plan(MakeInput("archive.zip"), entries);
+        var result = SemanticPlanner().Plan(MakeInput("archive.zip"), entries);
 
         result.StoreOpaque.Should().BeTrue();
         result.ReconstructionKind.Should().Be(ReconstructionKind.None);
@@ -205,21 +208,21 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Normal_zip_with_selected_entries_uses_semantic_reconstruction()
     {
-        var result = DefaultPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
         result.ReconstructionKind.Should().Be(ReconstructionKind.Semantic);
     }
 
     [Fact]
     public void Normal_zip_with_selected_entries_does_not_store_opaque()
     {
-        var result = DefaultPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
         result.StoreOpaque.Should().BeFalse();
     }
 
     [Fact]
     public void Normal_zip_sets_RequiresBytePerfect_to_false()
     {
-        var result = DefaultPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
         result.RequiresBytePerfect.Should().BeFalse();
     }
 
@@ -234,7 +237,7 @@ public class ZipReconstructionPlannerSpecs
             MakeEntry("src/bar.cs", 256),                // file — accepted
         };
 
-        var result = DefaultPlanner().Plan(MakeInput("archive.zip"), entries);
+        var result = SemanticPlanner().Plan(MakeInput("archive.zip"), entries);
 
         result.SelectedEntries.Should().HaveCount(2);
         result.SelectedEntries.Select(e => e.FullName).Should().Contain("src/foo.cs");
@@ -245,7 +248,7 @@ public class ZipReconstructionPlannerSpecs
     public void Selected_entries_exclude_entries_over_max_size()
     {
         var policy = new ZipMemberSelectionPolicy { MaxEntrySizeBytes = 100 };
-        var planner = new ZipReconstructionPlanner(policy);
+        var planner = new ZipReconstructionPlanner(policy, SemanticEnabled);
         var entries = new[]
         {
             MakeEntry("small.bin", 50),   // under limit — accepted
@@ -262,7 +265,7 @@ public class ZipReconstructionPlannerSpecs
     public void Single_selected_entry_produces_semantic_result()
     {
         var entries = new[] { MakeEntry("single.txt", 100) };
-        var result = DefaultPlanner().Plan(MakeInput("archive.zip"), entries);
+        var result = SemanticPlanner().Plan(MakeInput("archive.zip"), entries);
 
         result.ReconstructionKind.Should().Be(ReconstructionKind.Semantic);
         result.StoreOpaque.Should().BeFalse();
@@ -274,7 +277,7 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Byte_perfect_result_has_non_empty_reason()
     {
-        var result = DefaultPlanner().Plan(MakeInput("app.apk"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("app.apk"), SomeEntries());
         result.Reason.Should().NotBeNullOrWhiteSpace();
     }
 
@@ -282,7 +285,7 @@ public class ZipReconstructionPlannerSpecs
     public void Opaque_no_entries_result_has_non_empty_reason()
     {
         var policy = new ZipMemberSelectionPolicy { MaxEntrySizeBytes = 0 };
-        var planner = new ZipReconstructionPlanner(policy);
+        var planner = new ZipReconstructionPlanner(policy, SemanticEnabled);
         var result = planner.Plan(MakeInput("archive.zip"), [MakeEntry("file.bin", 1)]);
         result.Reason.Should().NotBeNullOrWhiteSpace();
     }
@@ -290,7 +293,7 @@ public class ZipReconstructionPlannerSpecs
     [Fact]
     public void Semantic_result_has_non_empty_reason()
     {
-        var result = DefaultPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput("bundle.zip"), SomeEntries());
         result.Reason.Should().NotBeNullOrWhiteSpace();
     }
 
@@ -304,8 +307,44 @@ public class ZipReconstructionPlannerSpecs
     [InlineData("app.exe")]
     public void Non_byte_perfect_extension_with_entries_uses_semantic_reconstruction(string filename)
     {
-        var result = DefaultPlanner().Plan(MakeInput(filename), SomeEntries());
+        var result = SemanticPlanner().Plan(MakeInput(filename), SomeEntries());
         result.StoreOpaque.Should().BeFalse();
         result.ReconstructionKind.Should().Be(ReconstructionKind.Semantic);
+    }
+
+    // ---- Default: every archive is stored byte for byte (F26) ---------------
+
+    private static ZipReconstructionPlanner DefaultPlanner()
+        => new(new ZipMemberSelectionPolicy(), new ZipIngestionOptions());
+
+    [Fact]
+    public void Semantic_extraction_is_off_by_default()
+    {
+        new ZipIngestionOptions().EnableSemanticExtraction.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("archive.zip")]
+    [InlineData("ARCHIVE.ZIP")]
+    [InlineData("library.jar")]
+    [InlineData("package.nupkg")]
+    public void Default_planner_stores_every_archive_opaque_and_byte_perfect(string filename)
+    {
+        var planner = DefaultPlanner();
+        var entries = new[]
+        {
+            MakeEntry("dir/", 0, isDirectory: true),
+            MakeEntry("empty.txt", 0),
+            MakeEntry("big.bin", 17L * 1024 * 1024),
+            MakeEntry("small.txt", 10)
+        };
+
+        planner.MustStoreOpaque(MakeInput(filename)).Should().BeTrue();
+
+        var result = planner.Plan(MakeInput(filename), entries);
+        result.StoreOpaque.Should().BeTrue();
+        result.RequiresBytePerfect.Should().BeTrue();
+        result.ReconstructionKind.Should().Be(ReconstructionKind.None);
+        result.SelectedEntries.Should().BeEmpty();
     }
 }

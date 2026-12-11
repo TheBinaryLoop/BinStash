@@ -88,6 +88,7 @@ public sealed class SvnImportEngine
         var toImport = await _state.GetTagsToImportAsync(sourceId, limit, resume);
         _progress.Info($"Found {toImport.Count} tag(s) to process.");
 
+        var failedTags = new List<string>();
         foreach (var tag in toImport)
         {
             try
@@ -98,7 +99,17 @@ public sealed class SvnImportEngine
             {
                 await _state.SetTagFailedAsync(tag.Id, ex.ToString());
                 _progress.Error($"FAILED {tag.TagName}: {ex.Message}");
+                failedTags.Add(tag.TagName);
             }
+        }
+
+        // The remaining tags are still attempted (and failed ones can be resumed), but the run as a
+        // whole must not look successful to a script or CI job when a tag was not imported.
+        if (failedTags.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"{failedTags.Count} of {toImport.Count} tag(s) failed to import: {string.Join(", ", failedTags.Take(10))}" +
+                (failedTags.Count > 10 ? $" and {failedTags.Count - 10} more" : "") + ".");
         }
     }
 
@@ -153,6 +164,7 @@ public sealed class SvnImportEngine
         var componentsByName = new ConcurrentDictionary<string, Component>(StringComparer.OrdinalIgnoreCase);
         var inputItems = new List<InputItem>();
         var inputItemsLock = new object();
+        var unresolvedFiles = new ConcurrentBag<string>();
 
         var cacheHits = 0;
         var cacheMisses = 0;
@@ -288,7 +300,10 @@ public sealed class SvnImportEngine
                             }
                             catch (SvnPathNotFoundException ex)
                             {
-                                _progress.Error($"Skipping missing SVN file: {file.RelativePath}");
+                                // Not skipped: a release without a file the tag lists would be
+                                // published as if it were complete. The tag fails below instead.
+                                unresolvedFiles.Add(file.RelativePath);
+                                _progress.Error($"SVN file listed in the tag could not be fetched: {file.RelativePath}");
                                 _progress.Info(ex.Message);
                             }
                             finally
@@ -331,9 +346,20 @@ public sealed class SvnImportEngine
 
         _progress.Info($"{tagName}: resolved {inputItems.Count} input files, cache hits={cacheHits}, misses={cacheMisses}");
 
+        if (!unresolvedFiles.IsEmpty || inputItems.Count != tagFiles.Count)
+        {
+            var listed = string.Join(", ", unresolvedFiles.Order(StringComparer.Ordinal).Take(10).Select(x => $"'{x}'"));
+            throw new InvalidOperationException(
+                $"{tagName}: only {inputItems.Count} of {tagFiles.Count} files could be resolved" +
+                (listed.Length > 0 ? $" (not fetched: {listed})" : "") +
+                ". The tag was not imported, so no incomplete release was published.");
+        }
+
         var componentMap = componentsByName.ToDictionary(x => x.Key, x => x.Value, StringComparer.OrdinalIgnoreCase);
 
         var ingestionResult = await _releaseIngestionEngine.IngestAsync(inputItems, componentMap, CancellationToken.None);
+
+        IngestionResultValidator.EnsureEveryInputIsStoredByteExact(inputItems, ingestionResult);
 
         _progress.Info($"{tagName}: ingestion produced {ingestionResult.OutputArtifacts.Count} output artifacts");
         _progress.Info($"{tagName}: ingestion produced {ingestionResult.StorageWorkItems.Count} storage work items");
@@ -364,6 +390,8 @@ public sealed class SvnImportEngine
             var workItem = hashingResult.WorkItems.First(x => string.Equals(x.Identity, item.WorkItemIdentity, StringComparison.OrdinalIgnoreCase));
             bindContext.BindStoredContent(workItem, item.Hash, item.Length);
         }
+
+        IngestionResultValidator.EnsureContentBound(inputItems, ingestionResult);
 
         _progress.Info($"{tagName}: computed {hashingResult.ContentHashes.Count} unique stored content hashes");
 

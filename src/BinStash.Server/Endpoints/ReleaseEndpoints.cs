@@ -387,9 +387,7 @@ public static class ReleaseEndpoints
                 var contentHash = artifactEntry.Backing.ContentHash
                                   ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no storage key.");
 
-                var relativePath = artifactEntry.RelativePath.Replace('\\', '/');
-                if (string.IsNullOrEmpty(component))
-                    relativePath = $"{artifactEntry.ComponentName}/{relativePath}";
+                var relativePath = ToArchivePath(artifactEntry.ComponentName, artifactEntry.RelativePath, component);
                 var totalSize = artifactEntry.Backing.Length
                                 ?? throw new InvalidOperationException($"Opaque artifact '{artifactEntry.Artifact.Path}' has no length.");
 
@@ -674,7 +672,21 @@ public static class ReleaseEndpoints
             $"Available: {string.Join(", ", variants.Select(v => v.TargetKey))}."));
     }
 
-    private static List<(string ComponentName, string RelativePath, OutputArtifact Artifact)> ResolveDownloadArtifacts(ReleasePackage releasePackage, string? component, string? file)
+    /// <summary>
+    /// The path a file gets inside the downloaded tar. A whole-release download prefixes the
+    /// component; the default component's relative path is already the full root-relative path
+    /// (see <see cref="GetRelativePathWithinComponent"/>), so prefixing it would add a folder level.
+    /// </summary>
+    internal static string ToArchivePath(string componentName, string relativePath, string? requestedComponent)
+    {
+        var path = relativePath.Replace('\\', '/');
+        if (string.IsNullOrEmpty(requestedComponent) && !ReleaseComponents.IsDefault(componentName))
+            path = $"{componentName}/{path}";
+
+        return path;
+    }
+
+    internal static List<(string ComponentName, string RelativePath, OutputArtifact Artifact)> ResolveDownloadArtifacts(ReleasePackage releasePackage, string? component, string? file)
     {
         var artifacts = releasePackage.OutputArtifacts
             .Where(x => x.Kind == OutputArtifactKind.File)

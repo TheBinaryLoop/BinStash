@@ -38,6 +38,14 @@ public sealed class ZipFormatHandler : IInputFormatHandler
 
     public Task HandleAsync(InputItem input, DetectedFormat detectedFormat, IngestionPlan plan, IngestionExecutionContext context, CancellationToken ct = default)
     {
+        // Decided before the archive is opened: an archive that is stored byte for byte needs no
+        // parse, and a damaged or misnamed .zip must not fail the release over one.
+        if (_reconstructionPlanner.MustStoreOpaque(input))
+        {
+            context.RegisterOpaqueOutputArtifact(input, detectedFormat.FormatId, requiresBytePerfectReconstruction: true);
+            return Task.CompletedTask;
+        }
+
         var entries = _inspector.Inspect(input.AbsolutePath);
 
         foreach (var entry in entries)

@@ -32,8 +32,12 @@ BinStash.Cli auth login --url https://binstash.example.com
 BinStash.Cli repo add --name my-repo --storage-class standard \
   --tenant my-tenant --url https://binstash.example.com
 
-# Add a release. Each top-level folder in ./build_output becomes a component;
-# files placed directly in ./build_output are not uploaded.
+# Add a release. Each top-level folder in ./build_output becomes a component; files placed
+# directly in ./build_output go to the component named "default" and are restored at the root.
+# A top-level folder that is itself named "default" shares that component (each file keeps its
+# own path). With --component-map only the mapped folders are uploaded.
+# Every file, archives included, is stored byte for byte; if any file could not be, the upload
+# stops with an error and nothing is published.
 BinStash.Cli release add -v 1.0.0 -r my-repo -f ./build_output \
   --tenant my-tenant --url https://binstash.example.com
 

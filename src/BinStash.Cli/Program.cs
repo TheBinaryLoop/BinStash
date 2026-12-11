@@ -69,6 +69,9 @@ public static class Program
 
                 services.AddSingleton<ZipArchiveInspector>();
                 services.AddSingleton<ZipEntryStreamFactory>();
+                // Every ZIP is stored byte for byte. Semantic extraction stays off: it is lossy and
+                // nothing can reconstruct or download its output.
+                services.AddSingleton(new ZipIngestionOptions { EnableSemanticExtraction = false });
                 services.AddSingleton<ZipMemberSelectionPolicy>();
                 services.AddSingleton<ZipReconstructionPlanner>();
                 services.AddSingleton<ZipRecipeBuilder>();
