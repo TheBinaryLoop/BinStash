@@ -15,6 +15,7 @@
 
 using BinStash.Core.Storage;
 using BinStash.Infrastructure.Storage;
+using BinStash.Infrastructure.Storage.Durability;
 using FluentAssertions;
 
 namespace BinStash.Server.Tests.Storage;
@@ -124,7 +125,9 @@ public sealed class ChunkStoreVerifyTests : IDisposable
 
     private Dictionary<string, (long, DateTime)> Snapshot()
         => Directory.GetFiles(_fx.Root, "*", SearchOption.AllDirectories)
-            .Where(static f => Path.GetFileName(f) != ".binstash.lock") // the store lock file (opened per instance)
+            // The store lock and its informational owner file are rewritten each time a store is
+            // opened; they are not store content.
+            .Where(static f => Path.GetFileName(f) is not (StoreLock.FileName or StoreLock.OwnerFileName))
             .ToDictionary(static f => f, static f => (new FileInfo(f).Length, File.GetLastWriteTimeUtc(f)));
 
     private static async Task<long> ThirdEntryStartAsync(string pack)
