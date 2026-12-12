@@ -50,6 +50,7 @@ public sealed class TokenRenewalTests : IAsyncDisposable
 
     public TokenRenewalTests()
     {
+        CredentialProtection.UseWhatTheAccountSupports();
         Environment.SetEnvironmentVariable(CredentialStore.DirectoryOverrideVariable, _credentialsDir);
 
         _server.Json("/api/tenants", $$"""[{"tenantId":"{{TenantId}}","name":"Acme","slug":"{{Slug}}","joinedAt":"2026-01-01T00:00:00Z","role":"Owner"}]""");

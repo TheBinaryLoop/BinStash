@@ -20,6 +20,7 @@ using FluentAssertions;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.Logging;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Identity;
@@ -60,6 +61,9 @@ public sealed class OidcSchemeConfigurationSpecs : IAsyncDisposable
     private async Task<HttpClient> StartAsync(OidcSettings settings, bool isDevelopment = false, string? publicBaseUrl = null)
     {
         var builder = WebApplication.CreateBuilder();
+        // The default providers include the Windows event log, which a CI account may not be
+        // allowed to write to; a failing provider makes the logging call itself throw.
+        builder.Logging.ClearProviders();
         builder.Services.Configure<DomainSettings>(d => d.BaseUrl = publicBaseUrl);
         builder.WebHost.UseTestServer();
         builder.Services.AddAuthentication()

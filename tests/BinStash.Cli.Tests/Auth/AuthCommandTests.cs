@@ -45,6 +45,7 @@ public sealed class AuthCommandTests : IAsyncDisposable
 
     public AuthCommandTests()
     {
+        CredentialProtection.UseWhatTheAccountSupports();
         Environment.SetEnvironmentVariable(CredentialStore.DirectoryOverrideVariable, _credentialsDir);
         Environment.SetEnvironmentVariable(AuthLoginCommand.PasswordVariable, null);
         _server.Json(LoginPath, """{"accessToken":"eyJhbGciOiJIUzI1NiJ9.access-token-body.signature","refreshToken":"refresh-token-0123456789abcdef","expiresIn":900}""");
@@ -108,6 +109,27 @@ public sealed class AuthCommandTests : IAsyncDisposable
 
         exitCode.Should().Be(0, error);
         SentCredentials().Should().Be((Email, Password));
+    }
+
+    [Fact]
+    public async Task Login_under_an_account_without_DPAPI_explains_the_failure_and_points_to_api_keys()
+    {
+        // Only meaningful where DPAPI is refused, e.g. a CI service account without a loaded
+        // user profile: there it checks what such a user is told instead of "Access is denied".
+        Assert.SkipWhen(!OperatingSystem.IsWindows() || CredentialProtection.DpapiUsable,
+            "DPAPI works for this account");
+        CredentialStore.UsePortableEncryption = false;
+        try
+        {
+            var (exitCode, _, error) = await LoginAsync(Password, "--username", Email, "--password-stdin");
+
+            exitCode.Should().Be(CliExitCodes.Failure);
+            error.Should().Contain("could not be stored").And.Contain("--api-key");
+        }
+        finally
+        {
+            CredentialProtection.UseWhatTheAccountSupports();
+        }
     }
 
     [Fact]
