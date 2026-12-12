@@ -216,7 +216,7 @@ has to opt in rather than inherit it from an upgrade.
 | Setting | Meaning |
 |---------|---------|
 | Collect every | How long since the last run before a store is collected again. |
-| Keep recoverable for | Quarantine retention. Must comfortably outlast your longest upload. |
+| Keep recoverable for | Quarantine retention: how long collected content stays recoverable. At least `ChunkStoreGc:MinimumRetentionWindow` (24 h by default; may be lowered to 1 h, never further). Manual runs refuse a shorter per-run override too. |
 | Only start during set hours | Optional UTC window for *starting* a run. A run in progress is never interrupted. |
 | Report only / Quarantine only | Apply the non-destructive modes above to scheduled runs. |
 

@@ -111,6 +111,26 @@ public interface IChunkStoreGarbageCollector
     /// </param>
     Task<GcReclaimResult> ReclaimAsync(GcBucketId bucket, IReadOnlyCollection<GcObjectRef> doomed, GarbageCollectionOptions options, GcCompactionBudget budget, CancellationToken ct = default);
 
+    /// <summary>
+    /// Condemns the current index entries of <paramref name="hashes"/> for reclaim, and returns a
+    /// reservation that holds them condemned until it is disposed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// From the moment this returns, the store treats a condemned entry as absent for everything
+    /// that decides "already stored": a write of the same object stores a fresh copy instead of
+    /// deduplicating against bytes that are about to go, and the index-only "is it stored?" check
+    /// reports it missing. Reads still serve it. This is what keeps a re-upload racing the
+    /// compaction from ending as a catalogue row without bytes (audit F09).
+    /// </para>
+    /// <para>
+    /// The locations are resolved from the live index, not taken from the caller: a tombstone's
+    /// recorded location can be stale after an earlier compaction moved the object and the old
+    /// pack number was reused for other content.
+    /// </para>
+    /// </remarks>
+    Task<IGcReclaimReservation> ReserveForReclaimAsync(GcBucketId bucket, IReadOnlyCollection<Hash32> hashes, CancellationToken ct = default);
+
     /// <summary>Total and available bytes of the volume the store sits on.</summary>
     (long TotalBytes, long FreeBytes) GetVolumeSpace();
 
@@ -138,4 +158,30 @@ public interface IChunkStoreGarbageCollector
 
     /// <summary>Deletes one release-definition package. Returns false if it was already gone.</summary>
     Task<bool> DeleteReleasePackageAsync(string hashHex, CancellationToken ct = default);
+}
+
+/// <summary>
+/// Index entries condemned for reclaim (<see cref="IChunkStoreGarbageCollector.ReserveForReclaimAsync"/>).
+/// Disposing it lifts the condemnation of whatever was not reclaimed.
+/// </summary>
+public interface IGcReclaimReservation : IAsyncDisposable
+{
+    /// <summary>The bucket the reservation is in.</summary>
+    GcBucketId Bucket { get; }
+
+    /// <summary>The condemned entries, at their current locations.</summary>
+    IReadOnlyCollection<GcObjectRef> Doomed { get; }
+
+    /// <summary>
+    /// Requested hashes the bucket's index no longer resolves at all: their bytes are already gone
+    /// (a run that died between compaction and clearing its tombstones). Empty when the index is
+    /// known to be incomplete, because a miss there proves nothing.
+    /// </summary>
+    IReadOnlyCollection<Hash32> NotIndexed { get; }
+
+    /// <summary>Takes <paramref name="hashes"/> out of the reservation: they are not reclaimed and no longer condemned.</summary>
+    void Release(IEnumerable<Hash32> hashes);
+
+    /// <summary>Reclaims what is still condemned, exactly like <see cref="IChunkStoreGarbageCollector.ReclaimAsync"/>.</summary>
+    Task<GcReclaimResult> ReclaimAsync(GarbageCollectionOptions options, GcCompactionBudget budget, CancellationToken ct = default);
 }

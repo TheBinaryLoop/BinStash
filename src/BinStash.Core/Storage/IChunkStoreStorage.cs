@@ -119,6 +119,14 @@ public interface IChunkStoreStorage
         => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
 
     /// <summary>
+    /// The file definitions among <paramref name="hashes"/> the store cannot serve, decided the same
+    /// way as <see cref="FindChunksNotStoredAsync"/>. An entry a garbage-collection reclaim has
+    /// condemned counts as not stored.
+    /// </summary>
+    Task<IReadOnlyList<Hash32>> FindFileDefinitionsNotStoredAsync(IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken)
+        => throw new NotSupportedException("This chunk-store backend does not support index lookups.");
+
+    /// <summary>
     /// Replaces the stored file definition for the file <paramref name="recordBlob"/> describes,
     /// although the stored one is intact as bytes. Only for a caller that has proven the stored
     /// definition does not reassemble to its file and that <paramref name="recordBlob"/> does.

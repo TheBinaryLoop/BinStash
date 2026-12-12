@@ -339,6 +339,10 @@ public static class IngestSessionEndpoints
                 extensions: new Dictionary<string, object?> { [LostChunks.TrailerKey] = lost.ListedHex() });
         }
 
+        // From the first store write to the row commit, so no garbage-collection decision can fall
+        // between an object being found stored and its row being written (audit F09).
+        await using var ingestWrite = await quarantine.EnterIngestWriteAsync(storeMeta.Id, request.HttpContext.RequestAborted);
+
         foreach (var fileDefinition in newFileDefinitions)
         {
             var record = new FileDefinitionRecord
@@ -490,6 +494,9 @@ public static class IngestSessionEndpoints
             return Results.BadRequest($"Chunk data does not match its checksum: claimed {checksum.ToHexString()}, actual {actual.ToHexString()}.");
 
         if (await db.Chunks.AnyAsync(c => c.ChunkStoreId == store.Id && c.Checksum == checksum)) return Results.Ok();
+
+        // Store write to row commit as one step against garbage collection (audit F09).
+        await using var ingestWrite = await quarantine.EnterIngestWriteAsync(store.Id);
         var (success, _, bytesWritten) = await chunkStoreService.StoreChunkAsync(store, checksum.ToHexString(), chunkData);
         if (!success) return Results.Problem();
 
@@ -590,6 +597,9 @@ public static class IngestSessionEndpoints
         var newlyWrittenCompressedBytes = new ConcurrentDictionary<Hash32, int>();
         var newlyWrittenLogicalBytes = new ConcurrentDictionary<Hash32, int>();
         var storedCompressedBytes = new ConcurrentDictionary<Hash32, int>();
+
+        // Store writes to row commit as one step against garbage collection (audit F09).
+        await using var ingestWrite = await quarantine.EnterIngestWriteAsync(store.Id, request.HttpContext.RequestAborted);
 
         var results = await Task.WhenAll(candidateChunks.Select(async chunk =>
         {
@@ -753,6 +763,14 @@ public static class IngestSessionEndpoints
             SerializerVersion = ReleasePackageSerializer.Version
         };
 
+        // Everything this release names is registered with any garbage-collection run on the store
+        // before any of it is resurrected or relied on, and stays registered until the release is
+        // committed. A run that read the release list before this release existed would otherwise
+        // quarantine its objects after the resurrection below, and reclaim them later (audit F07).
+        await using var gcRoots = quarantine.BeginFinalize(store.Id);
+        await gcRoots.AddReleasePackageAsync(releasePackageHash.ToHexString());
+        await gcRoots.AddRootsAsync(GcObjectCategory.FileDefinition, CollectReferencedFileHashes(releasePackage.OutputArtifacts));
+
         await chunkStoreService.StoreReleasePackageAsync(store, releasePackageData);
 
         ingestSession.MetadataSize += releasePackageData.Length;
@@ -788,6 +806,21 @@ public static class IngestSessionEndpoints
                 "Start a new ingest session and re-upload; the missing content will be accepted as new.");
         }
 
+        // Index only, like the chunk check below: a row says the definition was stored, not that it
+        // still is. It also sees a definition a garbage-collection reclaim has condemned — one this
+        // finalize just resurrected from its tombstone after the reclaim had decided to drop it —
+        // which the reads below would still serve until the compaction finishes (audit F09). Its row
+        // is dropped so the next publish uploads it again.
+        var fileDefinitionsNotStored = await chunkStoreService.FindFileDefinitionsNotStoredAsync(store, distinctFileHashes, request.HttpContext.RequestAborted);
+        if (fileDefinitionsNotStored.Count > 0)
+        {
+            await CatalogueRows.ForgetFileDefinitionsAsync(db, store.Id, fileDefinitionsNotStored.ToList(), request.HttpContext.RequestAborted);
+            return Results.Conflict(
+                $"{fileDefinitionsNotStored.Count} file definition(s) referenced by this release are not in the chunk store " +
+                $"(for example {fileDefinitionsNotStored[0].ToHexString()}). Publish the release again; they are now reported " +
+                "missing and will be uploaded again.");
+        }
+
         ulong totalLogicalBytes = 0;
         foreach (var artifact in outputArtifacts)
         {
@@ -820,6 +853,7 @@ public static class IngestSessionEndpoints
         // Same gate one level down: the file definitions resolved, but each one is only useful
         // if every chunk it names is still live.
         var referencedChunks = releaseUniqueChunks.ToList();
+        await gcRoots.AddRootsAsync(GcObjectCategory.Chunk, referencedChunks);
         await quarantine.ResurrectAsync(store.Id, GcObjectCategory.Chunk, referencedChunks);
         await db.SaveChangesAsync();
 

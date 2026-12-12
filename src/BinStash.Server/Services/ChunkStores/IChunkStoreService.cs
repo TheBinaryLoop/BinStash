@@ -61,6 +61,10 @@ public interface IChunkStoreService
     Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
         => Task.FromResult<IReadOnlyList<Hash32>>([]);
 
+    /// <summary>The file-definition counterpart of <see cref="FindChunksNotStoredAsync"/>.</summary>
+    Task<IReadOnlyList<Hash32>> FindFileDefinitionsNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<Hash32>>([]);
+
     /// <summary>
     /// Replaces a stored file definition that is intact as bytes but proven wrong. See
     /// <see cref="BinStash.Core.Storage.IChunkStoreStorage.ReplaceFileDefinitionAsync"/>.

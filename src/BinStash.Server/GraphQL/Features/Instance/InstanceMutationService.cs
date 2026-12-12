@@ -15,6 +15,7 @@
 
 using System.Globalization;
 using BinStash.Core.Auth.Instance;
+using BinStash.Core.Storage.Gc;
 using BinStash.Server.Email;
 using BinStash.Server.Email.Providers;
 using BinStash.Server.GraphQL.Auth;
@@ -225,12 +226,15 @@ public sealed class InstanceMutationService
 
         if (input.RetentionHours is { } retention)
         {
-            // Retention is the whole safety margin: it is how long an ingest that was told "you
-            // already have this" has to finalise before the object it relied on can be destroyed.
-            // Zero is a legitimate operator choice for draining a store, but it is not one to
-            // arrive at by leaving a field blank, so it is rejected here rather than defaulted.
-            if (retention <= 0)
-                errors.Add("Quarantine retention must be greater than zero hours. Collect with an explicit per-run override to reclaim immediately.");
+            // Retention is how long everything a run quarantines stays recoverable. It has a floor
+            // (ChunkStoreGc:MinimumRetentionWindow, 24 hours unless lowered, never below one hour):
+            // a run that destroys in the same pass what it just decided was garbage leaves no
+            // chance to notice a wrong decision (audit F21). Runs refuse a lower value too.
+            var configured = _configuration.GetSection(GarbageCollectionOptions.SectionName).Get<GarbageCollectionOptions>() ?? new GarbageCollectionOptions();
+            if (double.IsNaN(retention) || retention <= 0)
+                errors.Add("Quarantine retention must be greater than zero hours.");
+            else if (retention <= 24 * 365 && configured.RetentionProblem(TimeSpan.FromHours(retention)) is { } problem)
+                errors.Add(problem);
             else if (retention > 24 * 365)
                 errors.Add("Quarantine retention must be at most a year.");
             else

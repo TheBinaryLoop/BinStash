@@ -620,6 +620,10 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
         // Eight rounds of the real cycle — write, collect, purge — each of which allocates at
         // least one output pack. Highest-plus-one numbering would leave the names climbing past
         // the number of files the bucket actually holds; drawing from the free set must not.
+        // Sealing is off: a seal deliberately numbers the new append pack above every live pack,
+        // because a reopened bucket adopts the highest live pack as its append target and would
+        // otherwise hand the sealed pack straight back (see A_seal_survives_the_bucket_being_reopened_and_purged).
+        var options = new GarbageCollectionOptions { SealAppendPackForCompaction = false };
         for (var cycle = 0; cycle < 8; cycle++)
         {
             for (var i = 0; i < 8 && next < payloads.Count; i++, next++)
@@ -631,7 +635,7 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
             var stored = await StoredObjectsAsync(store, bucket);
             var doomed = stored.Where(x => !reclaimed.Contains(x.Hash)).Take(4).ToList();
 
-            var result = await collector.ReclaimAsync(bucket, doomed, new GarbageCollectionOptions(), GcCompactionBudget.Unlimited, Ct);
+            var result = await collector.ReclaimAsync(bucket, doomed, options, GcCompactionBudget.Unlimited, Ct);
             foreach (var hash in result.ReclaimedHashes)
                 reclaimed.Add(hash);
 
@@ -708,6 +712,253 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
         budget.TryReserve(10).Should().BeTrue();
         budget.TryReserve(10).Should().BeFalse();
         budget.IsExhausted.Should().BeTrue();
+    }
+
+    // -----------------------------------------------------------------------
+    // F08: the watermark against lowest-free pack numbering (audit experiments E10, E10b)
+
+    private string BucketDir(string prefix) => Path.Combine(_root, "Chunks", prefix[..2]);
+    private string[] Packs(string prefix) => !Directory.Exists(BucketDir(prefix)) ? [] : Directory.GetFiles(BucketDir(prefix), $"chunks{prefix}-*.pack");
+    private string PackPath(string prefix, int no) => Path.Combine(BucketDir(prefix), $"chunks{prefix}-{no}.pack");
+
+    private static async Task<List<Hash32>> CandidatesAsync(IChunkStoreGarbageCollector collector, GcBucketId bucket, GcBucketWatermark watermark)
+    {
+        var candidates = new List<Hash32>();
+        await foreach (var e in collector.EnumerateBucketAsync(bucket, watermark, Ct))
+            candidates.Add(e.Hash);
+        return candidates;
+    }
+
+    /// <summary>
+    /// E10: pack 0 is compacted away and purged, the append pack rolls over onto the freed number
+    /// 0, and a run starts. A write during the run landed in pack 0 — below the old "highest pack"
+    /// watermark — and was a sweep candidate.
+    /// </summary>
+    [Fact]
+    public async Task E10_a_write_after_the_watermark_is_no_candidate_after_a_low_pack_number_was_reused()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(60);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        await using var store = NewStore(TinyPackSize);
+        var collector = store.GarbageCollector;
+
+        var next = 0;
+        while (Packs(prefix).Length < 3)
+            await store.WriteChunkAsync(payloads[next++]);
+
+        var wm0 = await collector.SnapshotWatermarkAsync(bucket, Ct);
+        var inPack0 = new List<GcObjectRef>();
+        await foreach (var e in collector.EnumerateBucketAsync(bucket, wm0, Ct))
+            if (e.FileNo == 0) inPack0.Add(e);
+        await collector.ReclaimAsync(bucket, inPack0,
+            new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 }, GcCompactionBudget.Unlimited, Ct);
+        await collector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
+
+        while (!File.Exists(PackPath(prefix, 0)) && next < payloads.Count - 1)
+            await store.WriteChunkAsync(payloads[next++]);
+        File.Exists(PackPath(prefix, 0)).Should().BeTrue("the append pack rolled over onto the freed number 0");
+
+        var watermark = await collector.SnapshotWatermarkAsync(bucket, Ct);
+        var late = payloads[next];
+        await store.WriteChunkAsync(late);
+
+        var candidates = await CandidatesAsync(collector, bucket, watermark);
+        candidates.Should().NotContain(HashOf(late), "it was written after the run started");
+        candidates.Should().NotBeEmpty("everything written before the snapshot is still a candidate");
+    }
+
+    /// <summary>
+    /// E10b: one seal and one compaction leave packs 0 (retired), 1 (append) and 2 (compaction
+    /// output). The old watermark was pack 2, so a write to pack 1 during a run was a candidate.
+    /// </summary>
+    [Fact]
+    public async Task E10b_a_write_after_the_watermark_is_no_candidate_after_one_seal_and_one_compaction()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(12);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        await using var store = NewStore(OnePackSize);
+        var collector = store.GarbageCollector;
+        var options = new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 };
+
+        for (var i = 0; i < 8; i++) await store.WriteChunkAsync(payloads[i]);
+
+        async Task<List<GcObjectRef>> DoomHalfOfPack0()
+        {
+            var wm = await collector.SnapshotWatermarkAsync(bucket, Ct);
+            var all = new List<GcObjectRef>();
+            await foreach (var e in collector.EnumerateBucketAsync(bucket, wm, Ct))
+                if (e.FileNo == 0) all.Add(e);
+            return all.Take(4).ToList();
+        }
+
+        await collector.ReclaimAsync(bucket, await DoomHalfOfPack0(), options, GcCompactionBudget.Unlimited, Ct);
+        await store.WriteChunkAsync(payloads[8]);
+        await collector.ReclaimAsync(bucket, await DoomHalfOfPack0(), options, GcCompactionBudget.Unlimited, Ct);
+        Packs(prefix).Select(Path.GetFileName).Should().BeEquivalentTo([$"chunks{prefix}-0.pack", $"chunks{prefix}-1.pack", $"chunks{prefix}-2.pack"],
+            "the shape E10b needs: the append pack (1) numbered below the compaction output (2)");
+
+        var watermark = await collector.SnapshotWatermarkAsync(bucket, Ct);
+        await store.WriteChunkAsync(payloads[9]);
+
+        var candidates = await CandidatesAsync(collector, bucket, watermark);
+        candidates.Should().NotContain(HashOf(payloads[9]));
+        candidates.Should().Contain(HashOf(payloads[8]), "written to the append pack before the snapshot");
+    }
+
+    [Fact]
+    public async Task A_pack_created_after_the_watermark_contributes_no_candidates()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(30);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        await using var store = NewStore(TinyPackSize);
+        var collector = store.GarbageCollector;
+
+        await store.WriteChunkAsync(payloads[0]);
+        var watermark = await collector.SnapshotWatermarkAsync(bucket, Ct);
+        var packsAtSnapshot = Packs(prefix).Length;
+
+        var next = 1;
+        while (Packs(prefix).Length < packsAtSnapshot + 2)
+            await store.WriteChunkAsync(payloads[next++]);
+
+        (await CandidatesAsync(collector, bucket, watermark)).Should().BeEquivalentTo([HashOf(payloads[0])]);
+    }
+
+    /// <summary>
+    /// With sealing on (the default), only seals may move the numbers up: each takes the number
+    /// above the live packs, so the highest number stays within the pack count plus the seals made.
+    /// </summary>
+    [Fact]
+    public async Task With_sealing_on_pack_numbers_climb_by_at_most_one_per_seal()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(64);
+        await using var store = NewStore();
+        var collector = store.GarbageCollector;
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        var reclaimed = new HashSet<Hash32>();
+        var seals = 0;
+        var next = 0;
+
+        for (var cycle = 0; cycle < 8; cycle++)
+        {
+            for (var i = 0; i < 8 && next < payloads.Count; i++, next++)
+                await store.WriteChunkAsync(payloads[next]);
+
+            var doomed = (await StoredObjectsAsync(store, bucket)).Where(x => !reclaimed.Contains(x.Hash)).Take(4).ToList();
+            var result = await collector.ReclaimAsync(bucket, doomed, new GarbageCollectionOptions(), GcCompactionBudget.Unlimited, Ct);
+            seals += result.PacksSealed;
+            foreach (var hash in result.ReclaimedHashes)
+                reclaimed.Add(hash);
+
+            await collector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
+        }
+
+        HighestPackNumber().Should().BeLessThan(CountPackFiles() + 4 + seals);
+    }
+
+    /// <summary>
+    /// A seal must survive the bucket being reopened (an LRU eviction is enough) and a purge in
+    /// between. It did not: the successor was numbered lowest-free, below the sealed pack, so a
+    /// reopened bucket adopted the sealed pack as its append target again and purge deleted the
+    /// empty successor as unreferenced. The garbage was then deferred, and the pack re-sealed, on
+    /// every run.
+    /// </summary>
+    [Fact]
+    public async Task A_seal_survives_the_bucket_being_reopened_and_purged()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(40);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        var options = new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 };
+        List<GcObjectRef> doomed;
+
+        await using (var store = NewStore(TinyPackSize))
+        {
+            // Several packs, then compact the oldest away so a low number is free again.
+            var next = 0;
+            while (Packs(prefix).Length < 3)
+                await store.WriteChunkAsync(payloads[next++]);
+            var all = await StoredObjectsAsync(store, bucket);
+            await store.GarbageCollector.ReclaimAsync(bucket, all.Where(static o => o.FileNo == 0).ToList(), options, GcCompactionBudget.Unlimited, Ct);
+            await store.GarbageCollector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
+
+            // Garbage in the append pack: this pass seals it.
+            var last = payloads[next++];
+            await store.WriteChunkAsync(last);
+            var stored = await StoredObjectsAsync(store, bucket);
+            var appendPack = stored.Single(o => o.Hash == HashOf(last)).FileNo;
+            doomed = stored.Where(o => o.FileNo == appendPack).ToList();
+            doomed.Should().NotBeEmpty();
+            (await store.GarbageCollector.ReclaimAsync(bucket, doomed, options, GcCompactionBudget.Unlimited, Ct)).PacksSealed.Should().Be(1);
+        }
+
+        await using (var reopened = NewStore(TinyPackSize))
+        {
+            await reopened.GarbageCollector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
+            var result = await reopened.GarbageCollector.ReclaimAsync(bucket, doomed, options, GcCompactionBudget.Unlimited, Ct);
+
+            result.PacksSealed.Should().Be(0, "the sealed pack is no longer the append target");
+            result.ReclaimedHashes.Should().BeEquivalentTo(doomed.Select(static d => d.Hash));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // F09: condemned entries are absent for every "already stored?" decision
+
+    [Fact]
+    public async Task A_condemned_entry_is_not_deduplicated_against_and_its_fresh_copy_survives_the_reclaim()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(6);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        await using var store = NewStore(OnePackSize);
+        var collector = store.GarbageCollector;
+        foreach (var p in payloads) await store.WriteChunkAsync(p);
+
+        var doomedHash = HashOf(payloads[0]);
+        await using var reservation = await collector.ReserveForReclaimAsync(bucket, [doomedHash, HashOf(payloads[1])], Ct);
+        reservation.Doomed.Should().HaveCount(2);
+        reservation.NotIndexed.Should().BeEmpty();
+
+        (await store.ContainsChunkAsync(doomedHash.ToHexString())).Should().BeFalse("a condemned entry is not 'stored'");
+        (await store.FindChunksNotStoredAsync([doomedHash, HashOf(payloads[2])], Ct)).Should().Equal(doomedHash);
+        (await store.ReadChunkAsync(doomedHash.ToHexString())).Should().Equal(payloads[0], "reads still serve it");
+
+        var (wasNew, _) = await store.WriteChunkAsync(payloads[0]);
+        wasNew.Should().BeTrue("a write of a condemned object stores a fresh copy instead of deduplicating");
+        (await store.ContainsChunkAsync(doomedHash.ToHexString())).Should().BeTrue("the fresh copy is an ordinary entry");
+
+        // The append pack is sealed by the first pass and compacted by the second.
+        var options = new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 };
+        await reservation.ReclaimAsync(options, GcCompactionBudget.Unlimited, Ct);
+        var result = await reservation.ReclaimAsync(options, GcCompactionBudget.Unlimited, Ct);
+
+        result.ReclaimedHashes.Should().Equal([HashOf(payloads[1])], "the re-uploaded object is not reclaimed, its old copy is just dropped");
+        (await store.ReadChunkAsync(doomedHash.ToHexString())).Should().Equal(payloads[0]);
+        (await store.ContainsChunkAsync(HashOf(payloads[1]).ToHexString())).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task A_reservation_resolves_locations_from_the_live_index_and_lifts_what_it_releases()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(3);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        await using var store = NewStore(OnePackSize);
+        var collector = store.GarbageCollector;
+        await store.WriteChunkAsync(payloads[0]);
+        var never = HashOf(payloads[2]);
+
+        await using (var reservation = await collector.ReserveForReclaimAsync(bucket, [HashOf(payloads[0]), never], Ct))
+        {
+            reservation.NotIndexed.Should().Equal(never);
+            reservation.Release([HashOf(payloads[0])]);
+            reservation.Doomed.Should().BeEmpty();
+            (await store.ContainsChunkAsync(HashOf(payloads[0]).ToHexString())).Should().BeTrue("released entries are ordinary again");
+        }
+
+        await using (await collector.ReserveForReclaimAsync(bucket, [HashOf(payloads[0])], Ct))
+            (await store.ContainsChunkAsync(HashOf(payloads[0]).ToHexString())).Should().BeFalse();
+
+        (await store.ContainsChunkAsync(HashOf(payloads[0]).ToHexString())).Should().BeTrue("disposing lifts the condemnation");
+        (await store.WriteChunkAsync(payloads[0])).WasNew.Should().BeFalse();
     }
 
     private int CountPackFiles()

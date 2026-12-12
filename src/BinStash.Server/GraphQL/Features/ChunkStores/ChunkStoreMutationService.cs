@@ -19,6 +19,7 @@ using BinStash.Core.Auth.Instance;
 using BinStash.Core.Entities;
 using BinStash.Core.Serialization;
 using BinStash.Core.Storage;
+using BinStash.Core.Storage.Gc;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
 using BinStash.Server.GraphQL.Auth;
@@ -46,6 +47,7 @@ public sealed class ChunkStoreMutationService
     private readonly IAuditLogWriter _audit;
     private readonly IChunkStoreStorageFactory _storageFactory;
     private readonly ChunkStoreJobGate _jobGate;
+    private readonly IOptionsMonitor<GarbageCollectionOptions> _gcOptions;
 
     public ChunkStoreMutationService(
         BinStashDbContext db,
@@ -58,7 +60,8 @@ public sealed class ChunkStoreMutationService
         IAuditLogWriter audit,
         IChunkStoreStorageFactory storageFactory,
         VerifyJobChannel verifyJobChannel,
-        ChunkStoreJobGate jobGate)
+        ChunkStoreJobGate jobGate,
+        IOptionsMonitor<GarbageCollectionOptions> gcOptions)
     {
         _db = db;
         _httpContextAccessor = httpContextAccessor;
@@ -71,6 +74,7 @@ public sealed class ChunkStoreMutationService
         _storageFactory = storageFactory;
         _verifyJobChannel = verifyJobChannel;
         _jobGate = jobGate;
+        _gcOptions = gcOptions;
     }
 
     public async Task<ChunkStoreGql> CreateChunkStoreAsync(CreateChunkStoreInput input, CancellationToken ct)
@@ -340,8 +344,16 @@ public sealed class ChunkStoreMutationService
         if (store is null)
             throw new GraphQLException($"Chunk store '{chunkStoreId}' not found.");
 
-        if (retentionHours is < 0)
-            throw new GraphQLException("Retention hours cannot be negative.");
+        // Checked here so the operator hears it at once, and again by the run itself (Validate),
+        // which is what covers configuration and the schedule too (audit F21).
+        if (retentionHours is { } hours)
+        {
+            if (double.IsNaN(hours) || double.IsInfinity(hours) || hours > 24 * 365 * 10)
+                throw new GraphQLException("Retention hours must be a finite number of at most ten years.");
+
+            if (_gcOptions.CurrentValue.RetentionProblem(TimeSpan.FromHours(hours)) is { } problem)
+                throw new GraphQLException(problem);
+        }
 
         var jobData = new ChunkStoreGcJobData
         {

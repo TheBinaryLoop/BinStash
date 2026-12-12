@@ -93,7 +93,7 @@ run at any time, and:
 3. **Files are deleted underneath the copy.** GC copy-forward compaction retires and later
    unlinks pack files (`PurgeObsoletePacksAsync`, `.retired` markers). LSM compaction deletes
    merged segments (`CompactLevelAsync`). GC deletes unreferenced `.rdef` files
-   (`ChunkStoreGcService` ~L656), and release upgrade deletes the old `.rdef`
+   (`ChunkStoreGcService.SweepReleasePackagesAsync`), and release upgrade deletes the old `.rdef`
    (`ReleaseUpgradeService` ~L289). If the dump was taken before one of these deletions and the
    folder copy after it, the restored database references files that the backup does not have.
 4. **Segment indexes are memory-mapped** (`SortedIndexSegment`, `MemoryMappedFile.CreateFromFile`)
@@ -300,6 +300,17 @@ Suggested starting point for a pilot:
   off-machine.
 - An extra manual backup **before every upgrade** that carries an EF migration, because migrations
   run automatically on start and have no down-path.
+- **Garbage collection** (safe to schedule since 2026-12-12; see data-integrity-assessment.md):
+  - Set its start window (`ChunkStoreGc:Schedule:WindowStartHourUtc`/`WindowEndHourUtc`) so a run
+    does not overlap the backup window. The backup stops the server; a stopped run restarts from
+    scratch on the next start, which is safe but wastes the work.
+  - Keep `ChunkStoreGc:RetentionWindow` (24 h by default) well inside the backup retention. That
+    way, everything a run quarantines can still be brought back from the database while it is
+    also in a backup. Runs refuse a retention below `ChunkStoreGc:MinimumRetentionWindow` (24 h
+    by default, never below 1 h).
+  - After a restore, keep GC off until the Verify job has completed (section 5).
+  - On upgrade: a stored retention below the floor makes every run fail with a message saying
+    so. Raise it, or lower `ChunkStoreGc:MinimumRetentionWindow` (never below 1 h).
 - Alert when the newest complete backup is older than 26 h. `.partial` folders that are left
   behind mean a run failed: investigate and then delete them.
 

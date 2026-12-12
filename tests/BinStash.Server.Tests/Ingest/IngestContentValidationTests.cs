@@ -728,7 +728,7 @@ public sealed class IngestContentValidationTests : IDisposable
     // gRPC chunk calls larger than one flush batch (64)
 
     [Fact]
-    public async Task Grpc_bad_chunk_after_the_first_flush_leaves_bytes_without_rows_and_a_retry_heals_them()
+    public async Task Grpc_bad_chunk_after_the_first_flush_keeps_the_flushed_batch_with_its_rows_and_a_retry_completes_the_rest()
     {
         await SeedAsync();
         var chunks = Enumerable.Range(0, 150).Select(_ => RandomBytes(64)).ToList();
@@ -745,12 +745,14 @@ public sealed class IngestContentValidationTests : IDisposable
 
         (await act.Should().ThrowAsync<RpcException>()).Which.StatusCode.Should().Be(StatusCode.InvalidArgument);
 
-        // The first 64 were flushed to the store before message 100 arrived; none got a row.
+        // The first 64 were flushed before message 100 arrived. Each batch commits its rows with its
+        // store writes, as one step against garbage collection (audit F09), so those 64 have rows;
+        // nothing after them was stored or catalogued.
         _store.ChunkWrites.Should().HaveCount(64);
-        (await _db.Chunks.CountAsync(Ct)).Should().Be(0, "a catalogue row is only ever saved once the whole call succeeded");
+        (await _db.Chunks.CountAsync(Ct)).Should().Be(64, "a flushed batch commits its rows with its store writes");
 
-        // The corrected retry (what a client does after chunks/missing reports all 150) writes a
-        // row for every chunk, including the 64 whose bytes were already stored.
+        // The corrected retry writes a row for every remaining chunk; the 64 already catalogued are
+        // skipped.
         await NewGrpcService().UploadChunks(new ListStreamReader<UploadChunkRequest>(chunks.Select(c => Request(c)).ToList()), new FakeServerCallContext(_sessionId, _repoId));
 
         (await _db.Chunks.CountAsync(Ct)).Should().Be(150);

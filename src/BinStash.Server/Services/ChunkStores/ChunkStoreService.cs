@@ -142,6 +142,23 @@ public sealed class ChunkStoreService : IChunkStoreService
         }
     }
 
+    public async Task<IReadOnlyList<Hash32>> FindFileDefinitionsNotStoredAsync(ChunkStore store, IReadOnlyCollection<Hash32> hashes, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        if (hashes.Count == 0)
+            return [];
+
+        var storage = _storageFactory.Create(store);
+        try
+        {
+            return await storage.FindFileDefinitionsNotStoredAsync(hashes, cancellationToken);
+        }
+        catch (NotSupportedException)
+        {
+            return [];
+        }
+    }
+
     public Task<bool> ReplaceFileDefinitionAsync(ChunkStore store, ReadOnlyMemory<byte> recordBlob, string reason)
     {
         if (recordBlob.IsEmpty)

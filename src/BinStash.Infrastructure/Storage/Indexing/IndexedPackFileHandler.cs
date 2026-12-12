@@ -265,6 +265,26 @@ internal sealed class IndexedPackFileHandler : IDisposable
     private bool _disposed;
 
     // -----------------------------------------------------------------------
+    // Garbage collection
+
+    /// <summary>
+    /// Index entries of this bucket a garbage-collection reclaim has condemned. Owned by the store
+    /// so it outlives this handler instance; null for a handler opened outside a store.
+    /// </summary>
+    internal Gc.GcDoomedEntries? DoomedEntries { get; init; }
+
+    /// <summary>
+    /// True when <paramref name="entry"/> is the location a reclaim is about to drop. Such an
+    /// entry is absent for every "is it already stored?" decision (audit F09): deduplicating
+    /// against it would leave the caller believing in bytes that are about to go.
+    /// </summary>
+    private bool IsDoomed(Hash32 hash, IndexEntry entry)
+        => DoomedEntries is { } doomed && doomed.IsDoomed(hash, entry.FileNo, entry.Offset);
+
+    /// <summary>Why a doomed entry is replaced by a write; never reported as a repair.</summary>
+    private const string BeingReclaimedProblem = "it is being reclaimed by garbage collection";
+
+    // -----------------------------------------------------------------------
     // Constructor
 
     public IndexedPackFileHandler(string directoryPath, string dataFileName, string prefix, long maxPackFileSize, Func<ReadOnlySpan<byte>, Hash32> computeHash)
@@ -1268,18 +1288,23 @@ internal sealed class IndexedPackFileHandler : IDisposable
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
 
         // Fast path: lock-free duplicate check, trusted only once the stored copy checks out.
-        if (TryFindInIndex(hash, out var existing) && await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null)
+        if (TryFindInIndex(hash, out var existing) && !IsDoomed(hash, existing) && await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null)
             return (false, existing.Length);
 
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {
             // Double-check under the write lock: another writer may have stored or repaired it.
+            // An entry a reclaim has condemned is not a duplicate to adopt: its bytes are about to
+            // be dropped, so a fresh copy is stored and the index repointed, and the reclaim keeps
+            // the new entry (it only removes an index entry still pointing at the doomed bytes).
             string? problem = null;
             var supersedes = TryFindInIndex(hash, out existing);
             if (supersedes)
             {
-                problem = await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false);
+                problem = IsDoomed(hash, existing)
+                    ? BeingReclaimedProblem
+                    : await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false);
                 if (problem is null)
                     return (false, existing.Length);
             }
@@ -1319,7 +1344,8 @@ internal sealed class IndexedPackFileHandler : IDisposable
             if (TryFindInIndex(hash, out var existing))
             {
                 superseded = existing;
-                if (await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null &&
+                if (!IsDoomed(hash, existing) &&
+                    await ExistingEntryProblemAsync(hash, existing).ConfigureAwait(false) is null &&
                     (await ReadEntryAsync(existing).ConfigureAwait(false)).AsSpan().SequenceEqual(data.Span))
                 {
                     return false;
@@ -1382,7 +1408,14 @@ internal sealed class IndexedPackFileHandler : IDisposable
             _logEntryCount++;
         }
 
-        if (superseded is { } old)
+        if (superseded is { } reclaimed && ReferenceEquals(problem, BeingReclaimedProblem))
+        {
+            Logger.LogInformation(
+                "Bucket {Bucket}: {Hash} was written while garbage collection is reclaiming its old entry {Old}; stored a fresh copy at {New}",
+                _bucketName, hash.ToHexString(), $"{Path.GetFileName(PackFilePath(reclaimed.FileNo))}@{reclaimed.Offset}",
+                $"{Path.GetFileName(PackFilePath(fileNo))}@{offset}+{length}");
+        }
+        else if (superseded is { } old)
         {
             var description = $"re-indexed {hash.ToHexString()} to a fresh copy at {Path.GetFileName(PackFilePath(fileNo))}@{offset}+{length}; " +
                               $"the previous entry {Path.GetFileName(PackFilePath(old.FileNo))}@{old.Offset}+{old.Length} was unusable ({problem})";
@@ -1782,8 +1815,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// Captures the bucket's current append position.
     ///
     /// <para>
-    /// Everything at or beyond the returned position is written after this call, so it
-    /// cannot have been part of the object graph a mark phase starting now will observe.
+    /// Everything beyond the returned per-pack lengths, and everything in a pack created later,
+    /// is written after this call, so it cannot have been part of the object graph a mark phase
+    /// starting now will observe.
     /// Treating those entries as implicitly live is what lets the collector run against
     /// live ingest traffic without coordinating with writers.
     /// </para>
@@ -1800,15 +1834,78 @@ internal sealed class IndexedPackFileHandler : IDisposable
             if (numbers.Length == 0)
                 return GcBucketWatermark.Empty;
 
-            var highest = numbers.Max();
+            // Every pack and its length, not just the highest-numbered one: numbers are allocated
+            // lowest-free, so the pack appended to next can carry any number (audit F08).
+            var lengths = new Dictionary<int, long>(numbers.Length);
+            var appendTarget = _currentFileNumber != int.MinValue ? _currentFileNumber : numbers.Max();
 
-            // The append stream's own length is authoritative while it is open; the file
-            // length can lag behind buffered writes.
-            var length = _currentFileNumber == highest && _currentStream is not null
-                ? _currentStreamLength
-                : new FileInfo(PackFilePath(highest)).Length;
+            foreach (var number in numbers)
+            {
+                // The append stream's own length is authoritative while it is open; the file
+                // length can lag behind buffered writes.
+                var length = _currentFileNumber == number && _currentStream is not null
+                    ? _currentStreamLength
+                    : new FileInfo(PackFilePath(number)).Length;
 
-            return new GcBucketWatermark(highest, length);
+                // A torn tail found at load is cut before the next append, and that append then
+                // lands below the length measured here. Measure up to the cut instead, so the
+                // append still counts as after the snapshot. When the append pack could not even
+                // be read at load, where the cut will fall is unknown: none of it is a candidate
+                // this run, which only defers collection.
+                if (_pending.PackFileNo == number)
+                    length = Math.Min(length, _pending.PackTruncateTo);
+                else if (_pending.TailValidationOutstanding && number == appendTarget)
+                    length = 0;
+
+                lengths[number] = length;
+            }
+
+            return new GcBucketWatermark(lengths);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="hashes"/> against the live index and condemns the entries found
+    /// (<see cref="DoomedEntries"/>), atomically with respect to writes of this bucket.
+    /// </summary>
+    /// <returns>
+    /// The condemned entries, and the hashes the index does not resolve — or <see langword="null"/>
+    /// for the latter when the index is known to be incomplete, where a miss proves nothing.
+    /// </returns>
+    internal async Task<(List<GcObjectRef> Doomed, List<Hash32>? NotIndexed)> CondemnForReclaimAsync(
+        IReadOnlyCollection<Hash32> hashes, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        if (DoomedEntries is null)
+            throw new InvalidOperationException("This handler is not attached to a store and cannot take part in a reclaim.");
+
+        await EnsureIndexLoadedAsync().ConfigureAwait(false);
+
+        var doomed = new List<GcObjectRef>(hashes.Count);
+        var notIndexed = new List<Hash32>();
+
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            foreach (var hash in hashes)
+            {
+                if (TryFindInIndex(hash, out var entry))
+                {
+                    DoomedEntries.Add(hash, entry.FileNo, entry.Offset);
+                    doomed.Add(new GcObjectRef(hash, entry.FileNo, entry.Offset, entry.Length));
+                }
+                else
+                {
+                    notIndexed.Add(hash);
+                }
+            }
+
+            var complete = !IsDegraded && _unloadedSegments.IsEmpty;
+            return (doomed, complete ? notIndexed : null);
         }
         finally
         {
@@ -2109,7 +2206,11 @@ internal sealed class IndexedPackFileHandler : IDisposable
             _currentStream?.Dispose();
             _currentStream = null;
 
-            _currentFileNumber = AllocatePackFileNumberUnderLock();
+            // Above every existing pack, not lowest-free: a reopened handler adopts the highest
+            // non-retired pack as its append target, so a successor numbered below the sealed pack
+            // would hand the sealed pack straight back on the next open (an LRU eviction is enough)
+            // and its garbage would be deferred, and the pack re-sealed, on every run.
+            _currentFileNumber = AllocatePackFileNumberAboveHighestUnderLock();
             await OpenSpecificWritableFileAsync(_currentFileNumber).ConfigureAwait(false);
             return true;
         }
@@ -2557,7 +2658,13 @@ internal sealed class IndexedPackFileHandler : IDisposable
             var index = await SnapshotIndexAsync(ct).ConfigureAwait(false);
             var referencedPacks = index.Values.Select(static e => e.FileNo).ToHashSet();
 
-            var appendFileNo = _currentFileNumber;
+            // A handler that has not appended yet has no append target of its own; the pack it
+            // would adopt is the highest live one. Purging that pack because nothing references it
+            // yet — typically the empty successor a seal created — hands the sealed pack back as
+            // the append target, and the seal is undone (its garbage deferred on every run).
+            var appendFileNo = _currentFileNumber != int.MinValue
+                ? _currentFileNumber
+                : EnumeratePackFileNumbers(includeRetired: false).DefaultIfEmpty(int.MinValue).Max();
             var cutoff = DateTime.UtcNow - drainWindow;
             var packNumbers = EnumeratePackFileNumbers(includeRetired: true).ToArray();
 
@@ -2630,7 +2737,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
     {
         ThrowIfDisposed();
         await EnsureIndexLoadedAsync().ConfigureAwait(false);
-        return TryFindInIndex(hash, out _);
+        return TryFindInIndex(hash, out var entry) && !IsDoomed(hash, entry);
     }
 
     /// <summary>
@@ -2665,6 +2772,14 @@ internal sealed class IndexedPackFileHandler : IDisposable
                 // nothing but a sharing violation. The read path still checks it in full.
                 if (_unloadedSegments.IsEmpty)
                     notStored.Add(hash);
+                continue;
+            }
+
+            // Condemned by a reclaim in progress: the bytes are about to go, so the object must be
+            // uploaded again (which stores a fresh copy) rather than relied on.
+            if (IsDoomed(hash, entry))
+            {
+                notStored.Add(hash);
                 continue;
             }
 
@@ -2957,7 +3072,9 @@ internal sealed class IndexedPackFileHandler : IDisposable
         // Lowest free rather than highest-plus-one, so the numbers a merge frees are handed out
         // again and a bucket's file names stay in a range the size of its pack count however
         // many times it is consolidated. Monotonic numbering would climb for the life of the
-        // store, which is a lot of digits to describe two files.
+        // store, which is a lot of digits to describe two files. The one exception is a seal's new
+        // append pack (AllocatePackFileNumberAboveHighestUnderLock), which must stay above every
+        // live pack, so a bucket that is sealed repeatedly drifts up by one number per seal.
         //
         // A number counts as free only once its pack, its retirement marker and any half-written
         // compaction output have all gone. For a retired pack that is after the drain window has
@@ -2974,6 +3091,41 @@ internal sealed class IndexedPackFileHandler : IDisposable
 
         var candidate = 0;
         while (taken.Contains(candidate) || _reservedFileNumbers.Contains(candidate) || candidate == _currentFileNumber)
+            candidate++;
+
+        _reservedFileNumbers.Add(candidate);
+        return candidate;
+    }
+
+    /// <summary>
+    /// Reserves the lowest free pack number above every live (non-retired) pack of this bucket.
+    /// For the append target only, which must stay the highest-numbered live pack (see
+    /// <see cref="OpenCurrentWritableFileAsync"/>). Retired packs do not count: they are purged once
+    /// drained and never adopted, so numbers stay near the live pack count. Must be called under
+    /// <see cref="_writeLock"/>.
+    /// </summary>
+    private int AllocatePackFileNumberAboveHighestUnderLock()
+    {
+        var highestLive = EnumeratePackFileNumbers(includeRetired: false)
+            .Append(_currentFileNumber)
+            .DefaultIfEmpty(-1)
+            .Max();
+
+        var taken = new HashSet<int>(EnumeratePackFileNumbers(includeRetired: true));
+        foreach (var temp in Directory.EnumerateFiles(_directory, $"{Path.GetFileName(_dataFilePrefix)}-*{CompactionTempSuffix}"))
+        {
+            var number = ParsePackFileNumber(temp);
+            if (number >= 0)
+                taken.Add(number);
+        }
+
+        // A reserved number is a compaction output still being written: once published it is a
+        // live pack, so the append target must be above it too.
+        foreach (var reserved in _reservedFileNumbers)
+            highestLive = Math.Max(highestLive, reserved);
+
+        var candidate = Math.Max(highestLive, -1) + 1;
+        while (taken.Contains(candidate) || _reservedFileNumbers.Contains(candidate))
             candidate++;
 
         _reservedFileNumbers.Add(candidate);

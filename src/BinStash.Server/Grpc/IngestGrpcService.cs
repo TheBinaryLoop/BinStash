@@ -114,7 +114,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         var metadataBytesWritten = 0;
 
         var seenInRequest = new HashSet<Hash32>();
-        var fileDefinitionsToAdd = new List<FileDefinition>();
 
         while (await requestStream.MoveNext(context.CancellationToken))
         {
@@ -188,6 +187,12 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                     new Metadata { { LostChunks.TrailerKey, lost.ListedHex() } });
             }
 
+            // This message's store writes and the commit of its rows are one step against garbage
+            // collection (audit F09), committed per message rather than at the end of the stream so
+            // the step stays short.
+            await using var ingestWrite = await _quarantine.EnterIngestWriteAsync(store.Id, context.CancellationToken);
+            var fileDefinitionsToAdd = new List<FileDefinition>();
+
             foreach (var (fileHash, fileLength, chunkList) in toStore)
             {
                 var record = new FileDefinitionRecord
@@ -239,6 +244,20 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                     Length       = fileLength,
                 });
             }
+
+            // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
+            // behind would let a later reclaim pass delete bytes this session now depends on.
+            if (fileDefinitionsToAdd.Count > 0)
+            {
+                await _quarantine.ResurrectAsync(
+                    store.Id, GcObjectCategory.FileDefinition,
+                    fileDefinitionsToAdd.Select(static f => f.Checksum).ToList(),
+                    context.CancellationToken);
+
+                // A concurrent session that catalogued the same definition first is not an error,
+                // and must not cost this call its other rows (see CatalogueRows).
+                await CatalogueRows.SaveWithFileDefinitionRowsAsync(_db, fileDefinitionsToAdd, context.CancellationToken);
+            }
         }
 
         ingestSession.FilesSeenTotal += filesSeenTotal;
@@ -248,19 +267,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         ingestSession.LastUpdatedAt = DateTimeOffset.UtcNow;
         ingestSession.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
 
-        // Re-establishing the catalogue row un-quarantines the object; leaving the tombstone
-        // behind would let a later reclaim pass delete bytes this session now depends on.
-        if (fileDefinitionsToAdd.Count > 0)
-        {
-            await _quarantine.ResurrectAsync(
-                store.Id, GcObjectCategory.FileDefinition,
-                fileDefinitionsToAdd.Select(static f => f.Checksum).ToList(),
-                context.CancellationToken);
-        }
-
-        // A concurrent session that catalogued the same definition first is not an error, and must
-        // not cost this call its other rows (see CatalogueRows).
-        await CatalogueRows.SaveWithFileDefinitionRowsAsync(_db, fileDefinitionsToAdd, context.CancellationToken);
+        // The rows went in message by message; what is left to save is the session's counters.
+        await _db.SaveChangesAsync(context.CancellationToken);
 
         return new UploadFileDefinitionsReply
         {
@@ -325,7 +333,6 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         var seenInRequest = new HashSet<Hash32>();
         var newlyWrittenCompressedBytes = new Dictionary<Hash32, int>();
         var newlyWrittenLogicalBytes = new Dictionary<Hash32, int>();
-        var chunksToAdd = new List<Chunk>();
 
         var chunksSeenTotal = 0;
         var chunksSeenUnique = 0;
@@ -334,18 +341,17 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         // Buffer incoming chunks and process in batches to minimise per-chunk DB round trips.
         //
         // A call is not all-or-nothing, deliberately. Each full batch is written to the store as
-        // soon as it is verified, but catalogue rows are only collected and saved once, after the
-        // whole stream has been read. So when a later message fails (a checksum mismatch, a store
-        // error, a cancelled call), the earlier batches leave bytes without catalogue rows, and
-        // never the reverse: this call never saves a row for bytes it did not store. Bytes without
-        // a row are recoverable: chunks/missing still reports them missing, the client uploads
-        // them again, the store deduplicates the write (WasNew=false) and the row is written then.
-        // Bytes nothing ever references are unreachable to garbage collection like any other
-        // unreferenced object (its interplay with a concurrent re-upload is F09 in
-        // docs/data-integrity-assessment.md, not specific to this path). Holding a whole call in
-        // memory to make it atomic would buy nothing over that and cost a call's worth of chunk
-        // data in RAM. Rows are inserted conflict-tolerantly at the end (CatalogueRows), so a row
-        // another session wrote first never costs this call the rest of its rows.
+        // soon as it is verified, and its catalogue rows and quarantine lifts are committed right
+        // after, inside one ingest step against garbage collection (the store writes and the
+        // commit must not be split by a collector decision, audit F09; holding that step for the
+        // whole stream would stall collection for as long as the client streams). So when a later
+        // message fails (a checksum mismatch, a store error, a cancelled call), the earlier batches
+        // keep their rows, the failed one leaves at most bytes without rows, and never the reverse:
+        // this call never saves a row for bytes it did not store. Bytes without a row are
+        // recoverable: chunks/missing still reports them missing, the client uploads them again,
+        // the store deduplicates the write (WasNew=false) and the row is written then. Rows are
+        // inserted conflict-tolerantly (CatalogueRows), so a row another session wrote first never
+        // costs this call the rest of its rows. The session counters are saved at the end.
         const int batchSize = 64;
         var pendingBatch = new List<(Hash32 Hash, byte[] Data)>(batchSize);
 
@@ -358,6 +364,12 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 .Where(c => c.ChunkStoreId == store.Id && batchHashes.Contains(c.Checksum))
                 .Select(c => c.Checksum)
                 .ToHashSetAsync(context.CancellationToken);
+
+            // The batch's store writes and the commit of its rows are one step against garbage
+            // collection (audit F09): a collector decision never falls between a chunk being found
+            // already stored and its row being written.
+            await using var ingestWrite = await _quarantine.EnterIngestWriteAsync(store.Id, context.CancellationToken);
+            var batchRows = new List<Chunk>();
 
             foreach (var (hash, data) in pendingBatch)
             {
@@ -380,13 +392,28 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
                 // bytes were already in the pack store — see the file-definition path above for
                 // the two ways that happens. Only the byte counters key off wasNew, because only
                 // they are measuring what this ingest actually added.
-                chunksToAdd.Add(new Chunk
+                batchRows.Add(new Chunk
                 {
                     Checksum = hash,
                     ChunkStoreId = store.Id,
                     Length = data.Length,
                     CompressedLength = bytesWritten
                 });
+            }
+
+            if (batchRows.Count > 0)
+            {
+                // Re-establishing the catalogue row un-quarantines the object; leaving the
+                // tombstone behind would let a later reclaim pass delete bytes this session now
+                // depends on.
+                await _quarantine.ResurrectAsync(
+                    store.Id, GcObjectCategory.Chunk,
+                    batchRows.Select(static c => c.Checksum).ToList(),
+                    context.CancellationToken);
+
+                // Rows another session inserted first (two builds uploading the same chunks) are
+                // skipped; every other row of the batch and the quarantine lifts are kept.
+                await CatalogueRows.SaveWithChunkRowsAsync(_db, batchRows, context.CancellationToken);
             }
 
             pendingBatch.Clear();
@@ -444,19 +471,8 @@ public sealed class IngestGrpcService : IngestService.IngestServiceBase
         ingestSession.LastUpdatedAt = DateTimeOffset.UtcNow;
         ingestSession.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30);
 
-        if (chunksToAdd.Count > 0)
-        {
-            await _quarantine.ResurrectAsync(
-                store.Id, GcObjectCategory.Chunk,
-                chunksToAdd.Select(static c => c.Checksum).ToList(),
-                context.CancellationToken);
-        }
-
-        // Rows another session inserted first (two builds uploading the same chunks) are skipped;
-        // every other row of this call, the session counters and the quarantine lifts are kept.
-        // This used to drop all of them on the first unique violation, leaving this call's bytes
-        // without rows and failing finalize.
-        await CatalogueRows.SaveWithChunkRowsAsync(_db, chunksToAdd, context.CancellationToken);
+        // The rows went in batch by batch; what is left to save is the session's counters.
+        await _db.SaveChangesAsync(context.CancellationToken);
 
         return new UploadChunksReply
         {

@@ -370,6 +370,8 @@ public static class Program
         // GcQuarantineService is on the ingest hot path too — it is what lets an ingest that was
         // told "you already have this" recover an object collection has since quarantined.
         builder.Services.AddSingleton<GcJobChannel>();
+        // Orders ingest against collection per store (audit F07/F09); one instance per process.
+        builder.Services.AddSingleton<GcIngestCoordinator>();
         builder.Services.AddScoped<IChunkStoreGcService, ChunkStoreGcService>();
         builder.Services.AddScoped<IGcQuarantineService, GcQuarantineService>();
         builder.Services.AddHostedService<ChunkStoreGcBackgroundService>();

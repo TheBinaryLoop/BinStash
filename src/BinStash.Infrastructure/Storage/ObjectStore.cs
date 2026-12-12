@@ -135,13 +135,30 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     {
         return key.Category switch
         {
-            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash, Integrity),
+            "chunks" => new IndexedPackFileHandler(Path.Combine(_basePath, "Chunks", key.Prefix[..2]), "chunks", key.Prefix, _maxPackSize, ComputeHash, Integrity)
+            {
+                DoomedEntries = DoomedEntriesOf(key)
+            },
 
-            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash, Integrity),
+            "fileDefs" => new IndexedPackFileHandler(Path.Combine(_basePath, "FileDefs", key.Prefix[..2]), "fileDefs", key.Prefix, _maxPackSize, ComputeFileDefHash, Integrity)
+            {
+                DoomedEntries = DoomedEntriesOf(key)
+            },
 
             _ => throw new NotSupportedException($"Unknown handler category '{key.Category}'.")
         };
     }
+
+    /// <summary>
+    /// Index entries a garbage-collection reclaim has condemned, per bucket. Kept here rather than
+    /// in the handler so a handler the LRU cache evicts and re-creates mid-reclaim still sees them.
+    /// </summary>
+    private readonly ConcurrentDictionary<HandlerCacheKey, GcDoomedEntries> _doomedEntries = new();
+
+    private GcDoomedEntries DoomedEntriesOf(HandlerCacheKey key) => _doomedEntries.GetOrAdd(key, static _ => new GcDoomedEntries());
+
+    /// <summary>The condemned entries of a garbage-collection bucket.</summary>
+    internal GcDoomedEntries DoomedEntriesOf(GcBucketId bucket) => DoomedEntriesOf(new HandlerCacheKey(CategoryName(bucket.Category), bucket.Prefix));
     
     private ValueTask<HandlerLease> AcquireChunkHandlerAsync(string prefix, CancellationToken ct = default)
         => _handlerCache.AcquireAsync(new HandlerCacheKey("chunks", prefix), ct);
@@ -327,7 +344,15 @@ public class ObjectStore : IDisposable, IAsyncDisposable
     /// thousands of chunks touches nearly all 4096 chunk buckets, far more than the cache holds,
     /// so the opens dominate and are spread over the cores.
     /// </remarks>
-    public async Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+    public Task<IReadOnlyList<Hash32>> FindChunksNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+        => FindNotStoredAsync(hashes, AcquireChunkHandlerAsync, ct);
+
+    /// <summary>The file-definition counterpart of <see cref="FindChunksNotStoredAsync"/>.</summary>
+    public Task<IReadOnlyList<Hash32>> FindFileDefinitionsNotStoredAsync(IEnumerable<Hash32> hashes, CancellationToken ct = default)
+        => FindNotStoredAsync(hashes, AcquireFileDefHandlerAsync, ct);
+
+    private async Task<IReadOnlyList<Hash32>> FindNotStoredAsync(
+        IEnumerable<Hash32> hashes, Func<string, CancellationToken, ValueTask<HandlerLease>> acquire, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(hashes);
 
@@ -338,7 +363,7 @@ public class ObjectStore : IDisposable, IAsyncDisposable
             new ParallelOptions { MaxDegreeOfParallelism = LookupParallelism, CancellationToken = ct },
             async (bucket, token) =>
             {
-                using var lease = await AcquireChunkHandlerAsync(bucket.Key, token).ConfigureAwait(false);
+                using var lease = await acquire(bucket.Key, token).ConfigureAwait(false);
                 foreach (var hash in await lease.Handler.FindNotStoredAsync(bucket, token).ConfigureAwait(false))
                     notStored.Add(hash);
             }).ConfigureAwait(false);

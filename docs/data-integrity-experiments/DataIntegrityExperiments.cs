@@ -30,7 +30,7 @@ namespace BinStash.Server.Tests.Storage;
 /// tests/BinStash.Server.Tests/Storage/ to run it).
 /// </para>
 /// <para>
-/// Status as of 2026-12-11. The experiments whose asserted (buggy) behaviour no longer holds have
+/// Status as of 2026-12-12. The experiments whose asserted (buggy) behaviour no longer holds have
 /// been removed from this file because each is now covered by a real regression test in
 /// tests/BinStash.Server.Tests that asserts the fixed behaviour:
 /// <list type="bullet">
@@ -44,12 +44,12 @@ namespace BinStash.Server.Tests.Storage;
 ///   <item>E11 → ChunkStoreRebuildTests.E11_rebuild_skips_a_rotted_entry_keeps_its_siblings_and_lets_a_reupload_repair_it, RepairByUploadTests.E11_reupload_of_a_rotted_chunk_stores_a_fresh_copy_that_survives_restart_and_rebuild</item>
 ///   <item>E12 → ChunkStoreDegradedStateTests.E12_segment_unavailable_at_open_is_picked_up_on_a_read_miss_and_keeps_the_bucket_degraded, .Transient_sharing_violation_on_a_segment_is_reported_then_healed_by_a_read_miss</item>
 ///   <item>E13 → ChunkStoreCrashRecoveryTests.E13_torn_tail_then_append_then_lost_log_is_fully_recoverable</item>
+///   <item>E10/E10b → ObjectStoreGarbageCollectorTests.E10_a_write_after_the_watermark_is_no_candidate_after_a_low_pack_number_was_reused, .E10b_a_write_after_the_watermark_is_no_candidate_after_one_seal_and_one_compaction (F08 fixed 2026-12-12: the watermark is a per-pack snapshot)</item>
 /// </list>
 /// What remains: E1 and E2 record behaviour that is correct and still holds — damage is detected,
 /// never served (re-run 2026-12-11: E1 and four of the five E2 header flips now surface as
 /// KeyNotFoundException, because opening the bucket drops the damaged newest entry's log record;
-/// see the E1 remarks). E10 and E10b still reproduce F08 (the GC watermark), which is open; GC
-/// stays off by default.
+/// see the E1 remarks).
 /// </para>
 /// </summary>
 [Trait("Category", "DataIntegrityAudit")]
@@ -169,88 +169,4 @@ public sealed class DataIntegrityExperiments : IDisposable
         foreach (var r in results) Log("E2 " + r);
         Assert.DoesNotContain(results, r => r.EndsWith(": OK") || r.Contains("WRONG-BYTES"));
     }
-
-    // -----------------------------------------------------------------------
-    // E10 / E10b — GC watermark vs lowest-free pack numbering (F08, still open)
-
-    [Fact]
-    public async Task E10_write_after_watermark_is_a_gc_candidate_once_a_low_pack_number_was_reused()
-    {
-        var (prefix, payloads) = PayloadsInOneBucket(60);
-        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
-        await using var store = NewStore(TinyPackSize);
-        var collector = store.GarbageCollector;
-
-        var next = 0;
-        while (Packs(prefix).Length < 3)
-            await store.WriteChunkAsync(payloads[next++]);
-
-        // Collect everything in pack 0 and purge it, freeing the number 0.
-        var wm0 = await collector.SnapshotWatermarkAsync(bucket, Ct);
-        var inPack0 = new List<GcObjectRef>();
-        await foreach (var e in collector.EnumerateBucketAsync(bucket, wm0, Ct))
-            if (e.FileNo == 0) inPack0.Add(e);
-        await collector.ReclaimAsync(bucket, inPack0,
-            new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 },
-            GcCompactionBudget.Unlimited, Ct);
-        await collector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
-        Log($"E10 packs after purge: {string.Join(",", Packs(prefix).Select(Path.GetFileName))}");
-
-        // Keep ingesting until the append pack rolls over onto the freed low number.
-        while (!File.Exists(PackPath(prefix, 0)) && next < payloads.Count - 1)
-            await store.WriteChunkAsync(payloads[next++]);
-        Log($"E10 packs after rollover: {string.Join(",", Packs(prefix).Select(Path.GetFileName))}");
-
-        // A GC run starts now...
-        var watermark = await collector.SnapshotWatermarkAsync(bucket, Ct);
-        // ...and an ingest lands during the run.
-        var late = payloads[next];
-        await store.WriteChunkAsync(late);
-
-        var candidates = new List<Hash32>();
-        await foreach (var e in collector.EnumerateBucketAsync(bucket, watermark, Ct))
-            candidates.Add(e.Hash);
-
-        var exposed = candidates.Contains(HashOf(late));
-        Log($"E10 watermark={watermark}; chunk written AFTER the watermark is a sweep candidate: {exposed}");
-        Assert.True(exposed);
-    }
-
-    [Fact]
-    public async Task E10b_one_seal_then_one_compaction_is_enough_to_break_the_watermark()
-    {
-        var (prefix, payloads) = PayloadsInOneBucket(12);
-        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
-        await using var store = NewStore(OnePackSize);
-        var collector = store.GarbageCollector;
-        var options = new GarbageCollectionOptions { MinimumPackGarbageRatio = 0, MergePacksBelowBytes = 0 };
-
-        for (var i = 0; i < 8; i++) await store.WriteChunkAsync(payloads[i]);
-
-        async Task<List<GcObjectRef>> DoomHalfOfPack0()
-        {
-            var wm = await collector.SnapshotWatermarkAsync(bucket, Ct);
-            var all = new List<GcObjectRef>();
-            await foreach (var e in collector.EnumerateBucketAsync(bucket, wm, Ct))
-                if (e.FileNo == 0) all.Add(e);
-            return all.Take(4).ToList();
-        }
-
-        // GC run 1: pack 0 is the append target -> it gets sealed, appends move to a new pack.
-        await collector.ReclaimAsync(bucket, await DoomHalfOfPack0(), options, GcCompactionBudget.Unlimited, Ct);
-        await store.WriteChunkAsync(payloads[8]);
-        // GC run 2: pack 0 is now sealed -> compacted into a freshly allocated (higher) number.
-        await collector.ReclaimAsync(bucket, await DoomHalfOfPack0(), options, GcCompactionBudget.Unlimited, Ct);
-        Log($"E10b packs: {string.Join(",", Packs(prefix).Select(Path.GetFileName))}; retired markers: {Directory.GetFiles(BucketDir(prefix), "*.retired").Length}");
-
-        var watermark = await collector.SnapshotWatermarkAsync(bucket, Ct);
-        await store.WriteChunkAsync(payloads[9]);
-        var exposed = false;
-        await foreach (var e in collector.EnumerateBucketAsync(bucket, watermark, Ct))
-            exposed |= e.Hash == HashOf(payloads[9]);
-
-        Log($"E10b watermark={watermark}; write after watermark is a candidate: {exposed}");
-        Assert.True(exposed);
-    }
-
 }

@@ -28,29 +28,56 @@ public readonly record struct GcBucketId(GcObjectCategory Category, string Prefi
 }
 
 /// <summary>
-/// The append position of a bucket at the instant a garbage-collection run started.
+/// What a bucket held at the instant a garbage-collection run started: every pack file that
+/// existed then, with its length.
 ///
 /// <para>
-/// Pack entries are only ever appended, so position is a total order on write time:
-/// anything stored at or beyond this watermark was written <em>after</em> the run began
-/// and therefore cannot have been reachable from the roots the run enumerated. Excluding
-/// it costs nothing (the next run will consider it) and removes an entire class of race
-/// without needing a clock, a lock, or a per-object timestamp.
+/// An entry was stored before the run started exactly when its pack is in this snapshot and it
+/// lies below the length the pack had then. Packs are append-only, so bytes below that length
+/// are the bytes that were there; anything appended later lies at or beyond it, and a pack
+/// created later is not in the snapshot at all. Excluding those costs nothing (the next run
+/// considers them) and needs no clock, lock or per-object timestamp.
+/// </para>
+/// <para>
+/// This used to be a single position — the highest pack number and its length — on the
+/// assumption that pack numbers grow with time. They do not: numbers are allocated lowest-free,
+/// so after one seal and one compaction the bucket appends to a pack numbered below the highest
+/// one, and every write made during the run compared as "before the watermark" (audit F08,
+/// experiments E10/E10b). A per-pack snapshot does not depend on how numbers are handed out.
+/// Pack numbers present in the snapshot cannot be reused while the run sweeps: a number is only
+/// freed by a purge, which only a collection performs, after its sweep, and collections never
+/// overlap on a store.
 /// </para>
 /// </summary>
-/// <param name="FileNo">Pack file the bucket was appending to.</param>
-/// <param name="Offset">Length of that pack file at snapshot time.</param>
-public readonly record struct GcBucketWatermark(int FileNo, long Offset)
+public readonly record struct GcBucketWatermark
 {
+    private readonly IReadOnlyDictionary<int, long>? _packLengths;
+
+    /// <param name="packLengths">Every non-retired pack of the bucket and its length at snapshot time.</param>
+    public GcBucketWatermark(IReadOnlyDictionary<int, long> packLengths)
+    {
+        ArgumentNullException.ThrowIfNull(packLengths);
+        _packLengths = packLengths;
+    }
+
     /// <summary>An empty bucket: nothing can precede it, so nothing is ever a candidate.</summary>
-    public static readonly GcBucketWatermark Empty = new(int.MinValue, 0);
+    public static readonly GcBucketWatermark Empty = new(new Dictionary<int, long>());
+
+    /// <summary>The packs captured and their lengths at snapshot time.</summary>
+    public IReadOnlyDictionary<int, long> PackLengths => _packLengths ?? Empty._packLengths!;
+
+    /// <summary>True when the bucket held no pack at all when the snapshot was taken.</summary>
+    public bool IsEmpty => PackLengths.Count == 0;
 
     /// <summary>
     /// True when an entry at <paramref name="fileNo"/>/<paramref name="offset"/> was already
     /// stored when the run started, and so may be considered for collection.
     /// </summary>
     public bool Precedes(int fileNo, long offset)
-        => fileNo < FileNo || (fileNo == FileNo && offset < Offset);
+        => PackLengths.TryGetValue(fileNo, out var length) && offset >= 0 && offset < length;
+
+    public override string ToString()
+        => IsEmpty ? "(empty)" : string.Join(", ", PackLengths.OrderBy(static p => p.Key).Select(static p => $"pack {p.Key} < {p.Value}"));
 }
 
 /// <summary>

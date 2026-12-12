@@ -1,5 +1,242 @@
 # BinStash data-integrity assessment
 
+## Status update — 2026-12-12 (garbage collection)
+
+This section records the change that closes the garbage-collection findings F07, F08, F09 and
+F21, on top of `9758637` (`feature/pilot-readiness`, PR #73). It is uncommitted at the time of
+writing. The 2026-12-11 status below is kept; its rows for these four findings are updated.
+
+### Summary
+
+| State | Count | Findings |
+|---|---|---|
+| Fixed | 20 | F01, F02, F03, F04, F06, F07, F08, F09, F10, F11, F12, F13, F14, F15, F16, F17, F21, F22, F26, F27 |
+| Partly fixed | 4 | F05, F18, F19, F23 |
+| Open | 2 | F20, F24 |
+| Not a defect | 1 | F25 (no delete API; unchanged) |
+
+### The invariant
+
+An object is quarantined or reclaimed only if, at the moment of that decision:
+- it is not marked from a release the run read, **and**
+- it is not named by a release finalized since the run started, or being finalized, **and**
+- no ingest step that stored it is still to commit its catalogue row.
+
+Liveness is decided by the release graph (mark set plus late roots), never by the catalogue row.
+A referenced object without a row is therefore never quarantined or reclaimed. None of this
+depends on timing; retention and the ingest barrier only decide whether a publish must retry,
+never whether data survives.
+
+### How it is enforced
+
+**Per-store ingest/GC gate** (`GcIngestCoordinator`, new). One server process per store is
+enforced by the store lock, so an in-process reader–writer gate is enough.
+- Shared: every ingest step from the store write to the commit of its rows and quarantine lifts.
+  - REST chunk upload: `IngestSessionEndpoints.cs:499`. Chunk batch: `:602`. File-definition
+    batch: `:344`.
+  - gRPC: per 64-chunk batch (`IngestGrpcService.cs:371`) and per file-definition message
+    (`:193`). Rows are now committed per batch instead of once at the end of the stream, so the
+    gate is held for one batch, not for the whole stream.
+- Exclusive: only the collector's per-bucket decisions. That is quarantining one bucket's
+  candidates (`ChunkStoreGcService.cs:644`) and condemning one bucket's expired tombstones
+  (`:866`). Buckets without candidates take no lock.
+- Writer-preferring, so continuous ingest cannot starve a decision. Ingest waits at most for one
+  bucket's decision, a few database statements. The compaction itself runs outside the gate.
+
+**F07: late roots.**
+- A run registers with the coordinator before the mark phase reads the release list
+  (`ChunkStoreGcService.cs:228`).
+- Finalize registers every object its release names before it lifts any quarantine: the release
+  definition and file definitions at `IngestSessionEndpoints.cs:770-772`, the chunks at `:856`.
+  The registration is held until the release is committed.
+- Registrations of finalizes already in flight when a run starts are copied into it. A finalize
+  that completed earlier has committed its release, which the mark phase then reads.
+- The sweep excludes registered objects inside its exclusive section. Two orders are possible,
+  and both are safe:
+  - the finalize registered first, so its objects are never quarantined;
+  - the sweep quarantined first, so the finalize's resurrection, which follows its
+    registration, lifts the quarantine.
+- Reclaim lifts, instead of acting on, any tombstone whose object is marked by the current run or
+  registered (`ChunkStoreGcService.cs:884`). It restores the row the way a finalize does. This also
+  repairs tombstones the old F07 race may have left on referenced objects.
+
+**F08: the watermark is a per-pack snapshot** (`GcTypes.cs:43-76`,
+`IndexedPackFileHandler.SnapshotWatermarkAsync`).
+- It records every live pack and its length. An entry is a candidate only if its pack is in the
+  snapshot and the entry lies below that length.
+- Pack numbering (lowest-free) and the on-disk format are unchanged. Pack numbers in the snapshot
+  cannot be reused while the run sweeps: only a purge frees a number, purge runs after the sweep,
+  and runs never overlap on a store.
+- A pending torn-tail cut is taken into account, so an append after the cut never counts as
+  before the snapshot.
+- E10 and E10b are now regression tests and pass.
+
+**F09: reclaim reservations** (`IChunkStoreGarbageCollector.ReserveForReclaimAsync`,
+`IndexedPackFileHandler.CondemnForReclaimAsync`, `GcDoomedEntries`).
+- Inside the exclusive section, reclaim resolves the expired tombstones against the **live index**
+  and condemns those entries. The tombstone's recorded location can be stale after an earlier
+  compaction plus pack-number reuse, so it is no longer used.
+- From then until the compaction ends, a condemned entry is absent for every "already stored?"
+  decision:
+  - a write stores a fresh copy instead of deduplicating (`IndexedPackFileHandler.WriteIndexedDataAsync`);
+  - the index-only check reports the object missing (`IndexedPackFileHandler.cs:2780`);
+  - finalize refuses, so the client uploads the object again. For chunks this was already the
+    finalize index pass. For file definitions, finalize now runs the same index-only check after
+    resurrecting them (`IngestSessionEndpoints.cs:814`, `IChunkStoreService.FindFileDefinitionsNotStoredAsync`). Without it, a
+    finalize that never asked `files/missing` could resurrect the row of a condemned definition
+    from its tombstone, commit, and lose the definition to the compaction. This is found by
+    `GcIngestRaceTests.F09_a_finalize_relying_on_a_file_definition_condemned_…`.
+  Reads still serve it.
+- Compaction already removes only an index entry that still points at the doomed bytes, so a fresh
+  copy survives.
+- An upload that deduplicated before the reservation has committed its row by then, because of
+  the gate, and the decision sees the row as live.
+
+**F21: settings.**
+- `retentionHours` below the floor is refused by the mutation (`ChunkStoreMutationService.cs:354`),
+  by instance settings (`InstanceMutationService.cs:236`) and by every run
+  (`GarbageCollectionOptions.Validate`, which also covers configuration and the schedule).
+- The floor is `ChunkStoreGc:MinimumRetentionWindow`: 24 h by default, may be lowered to 1 h and
+  no further. Since correctness no longer depends on retention, the window is the operator's undo
+  period:
+  - 24 h matches the old default and survives a working day;
+  - 1 h still exceeds twice the 30-minute idle expiry of an ingest session.
+- A run refused for its settings now fails its job instead of staying Pending. Before, a pending
+  job blocked every maintenance job on the store and was re-queued on every restart.
+- `BuildOptions` copies every configured setting (`GarbageCollectionOptions.Clone`). The compaction
+  byte budget, the free-space reserve, the merge thresholds and sealing now take effect. A test
+  fails if a setting is added and not copied.
+- `BucketConcurrency` was never used (the sweep is sequential) and has been removed.
+
+**Two sealing defects found by the end-to-end test** (not data loss; they kept garbage forever):
+- A sealed append pack came back as the append target whenever the bucket was reopened, for
+  example after an LRU eviction. The seal now numbers the successor above every live pack
+  (`IndexedPackFileHandler.cs:2213`). Before, the successor was numbered lowest-free, below the
+  sealed pack, and a reopened bucket adopts the highest live pack.
+- Purge on a freshly opened handler deleted the empty successor as unreferenced
+  (`IndexedPackFileHandler.cs:2665`).
+- In both cases the same garbage was sealed and deferred on every run.
+
+**Dry run** now also reports what the reclaim phase would drop (`reclaimedObjects` /
+`reclaimedBytes`, with `gcDryRun` set). Its quarantine count no longer counts objects an earlier
+run already quarantined. No GraphQL schema change.
+
+**Scheduler (verified, unchanged).**
+- Runs are queued through `ChunkStoreJobGate`. While another GC, rebuild, verify or upgrade job is
+  pending or running for the store, the scheduler skips that store and logs `Skipping scheduled
+  garbage collection … retrying on a later tick`.
+- A single serial worker executes GC jobs, and `GcIngestCoordinator.StartRunAsync` refuses a
+  second active run on a store.
+- Covered by `ChunkStoreJobExclusionTests`.
+
+### Tests
+
+New tests:
+- `GcIngestRaceTests`. A real store, the real ingest endpoints and the real collector, with
+  interleavings driven by phase hooks and barriers, never sleeps:
+  - F07, finalized after the release list was read, during the sweep, and in flight at run start;
+  - F07, deduplicating publish during the run;
+  - F09, re-upload during compaction;
+  - F09, the decision waits for an upload whose row is not committed yet, over REST and over gRPC;
+  - F09, a finalize relying on a condemned file definition is refused (409) and a republish works;
+  - a legacy tombstone on a referenced object is lifted;
+  - a rowless referenced object is kept;
+  - retention floor, every setting reaches the run, dry run;
+  - end to end: three releases, abandoned sessions, publishes during mark, sweep and reclaim, runs
+    until settled, every release byte-identical, orphans reclaimed, verify clean.
+- `GcIngestCoordinatorTests`: the gate, cancellation and late roots.
+- `ObjectStoreGarbageCollectorTests`: E10, E10b, a pack created after the snapshot, condemned
+  entries, reservations, and the seal surviving a reopen and a purge.
+- `ChunkStoreJobExclusionTests`: retention floor at the mutation and in validation.
+
+Each fix was checked by disabling it, and its tests then failed:
+- late roots: three F07 tests;
+- condemned entries: three tests;
+- the REST batch and gRPC batch gates: the commit-ordering test for that transport;
+- the finalize file-definition check: the condemned-definition test;
+- the seal number and purge fixes: the seal and end-to-end tests.
+
+`IngestContentValidationTests.Grpc_bad_chunk_after_the_first_flush_…` now asserts per-batch row
+commits.
+
+Results:
+- Release build `--no-incremental`: 0 warnings, 0 errors. StoreMigration builds.
+- Core: 411 passed. Serializers: 46 passed. Cli: 88 passed.
+- Server, run twice: 677 tests each, 0 failed.
+  - Run 1 skipped 4: the three PostgreSQL tests and the opt-in measurement.
+  - Run 2 ran against PostgreSQL 17 (`BINSTASH_TEST_POSTGRES`) and skipped only the measurement.
+    The PostgreSQL row-conflict tests, gRPC included, pass with per-batch commits.
+
+### Live run (2026-12-12)
+
+Release server in Production over HTTPS (`:5531`), PostgreSQL 17 in Docker, the Release CLI.
+
+The container ran on port 55631, because 55500–55599 is a Windows-excluded port range on this
+machine.
+
+For the test, these settings were used:
+- `MinimumRetentionWindow` and `RetentionWindow` 1 h (the smallest the product allows);
+- drain window 0;
+- garbage ratio 0;
+- free-space reserve 2 %, because the disk was 92 % full.
+
+Steps:
+1. Published 1.0.0–1.0.2 (four shared files, two unique, one carried over). Abandoned two ingest
+   sessions holding 40 chunks.
+2. **Dry run:** would quarantine 40 objects. **Run 1:** quarantined exactly the 40 orphans.
+   - 1.0.3 was finalized and 1.0.4 published entirely **inside** the run (job
+     17:21:53.12–17:21:58.33; 1.0.3 finalized 17:21:53.74; 1.0.4 ran 17:21:53.62–17:21:54.91).
+   - The run read three releases, so both were protected only by their late-root registration.
+3. `retentionHours: 0` and `0.5` were refused: "Quarantine retention must be at least 1 hour …".
+4. **Test-only:** the 1 h retention could not elapse in the test, so the tombstones were backdated
+   in the disposable database and the abandoned sessions expired.
+5. **Run 2,** with 1.0.5 published inside it, sealed the 40 orphan packs (each orphan was alone in
+   its bucket's append pack). **Run 3** reclaimed 40 objects, compacted 40 packs, deleted 45 pack
+   files (2.9 MB) and left no tombstones.
+6. All six releases installed with `binstash release install`, SHA-256 identical, file for file.
+   1.0.0 and 1.0.5 again after a server restart.
+7. The verify job completed with 0 findings: 298 entries, 6 releases. No orphan has a row left.
+   The log has no `INTEGRITY FAILURE` and no error other than the expected missing migration
+   history at first start.
+
+### Residual risks
+
+- **Stalls.** Ingest steps wait for a collector decision and vice versa. Each decision is a few
+  database statements per bucket that has candidates. Not measured on a large store.
+- **Resurrection without reading.** A tombstone lifted because its object is reachable (or by
+  finalize) restores the row without reading the bytes, as before. A damaged object regains its
+  row until a verify or a failed download removes it again.
+- **Misleading log line.** A finalize that relied on an object condemned in the same instant gets
+  409 and must publish again. The index-only check logs this as `INTEGRITY FAILURE` (lost by the
+  store), although the object was reclaimable garbage being re-referenced. Rare: the session must
+  have learned of the object more than a retention window earlier.
+- **One process per store.** The single-process assumption (store lock) is what makes an
+  in-process gate correct. The design must change before two servers share a store.
+- **Unchanged.** F20 (upgrade gating) and F24 (NAS). F18 for new packs.
+- **Pack numbers.** This partly reverses `a4bd618` ("bound a bucket's pack count and its pack
+  numbers").
+  - A seal now numbers the new append pack above every live pack, because a reopened bucket adopts
+    the highest live pack as its append target. In a bucket that is sealed repeatedly, the numbers
+    can drift up by one per seal. Merges still reuse freed numbers.
+  - `Pack_numbers_are_reused_so_they_do_not_climb_with_every_cycle` now runs with sealing off.
+  - `With_sealing_on_pack_numbers_climb_by_at_most_one_per_seal` pins the new bound.
+  - The alternative that keeps numbers bounded is a persisted "sealed" marker, a new on-disk
+    artifact. It was not chosen, to avoid a store-format change; it is a decision to take.
+- **Upgrade.** An instance that stored a retention below 24 h, or a configuration that sets one,
+  makes every run fail with a clear message until the retention is raised or
+  `MinimumRetentionWindow` is lowered (never below 1 h). The scheduler does not loop on this: it
+  waits for its interval.
+
+### Pilot advice on GC
+
+- GC may now be enabled, on a schedule, after the pilot's verify job has run clean once.
+- Start with the schedule in **Report only** (dry run) for a week. Then switch to normal runs with
+  the default 24 h retention (or more).
+- Keep the free-space reserve unless the volume is known to be tight, as it is on the test
+  machine.
+- Keep running the weekly verify job. Do not take backups while a GC job runs (backups are
+  offline anyway).
+
 ## Status update — 2026-12-11
 
 This section records where every finding stands after the fixes on branch
@@ -12,6 +249,8 @@ original audit below is kept as it was written; statements it makes that no long
 catalogue-row conflict. At the time of writing it is uncommitted, on top of `0e16221`.
 
 ### Summary
+
+**Superseded (2026-12-12):** F07, F08, F09 and F21 are fixed; see the 2026-12-12 summary above.
 
 | State | Count | Findings |
 |---|---|---|
@@ -51,9 +290,9 @@ Commit subjects are from `feature/pilot-readiness`:
 | F04 | Fixed | `edc5d3c` | The append-pack tail is validated at open. A torn tail is truncated before the next append. Rebuild skips damaged ranges and resyncs instead of failing the bucket. |
 | F05 | Partly fixed | `edc5d3c`, this change | A segment that fails to load is retried and marks the bucket degraded, and a read miss reloads it. A damaged bloom no longer takes its segment down. With this change, a miss while a segment is unloaded raises `IncompleteIndexException`. Downloads do not remove rows on it, the index-only checks do not report the object, and the GC mark phase aborts instead of treating the object as absent. The ingest validator still asks the client to re-send such a chunk; that stores a harmless second copy and keeps publishes unblocked. **Remaining:** segments, blooms and log records still carry no checksum. A flipped hash or offset shows up as a miss or a misdirected read, caught by content verification (F10) and by the verify job, not when the bucket loads. |
 | F06 | Fixed | `edc5d3c` | Purge, compaction, seal and pack rewrite are refused for a degraded bucket until a rebuild succeeds. The degraded state survives a restart through a `.degraded` marker. |
-| F07 | Open (GC only) | — | Unchanged: a release committed during the mark phase can have its objects quarantined and later reclaimed. This change shortens the damage: the next publish of the same content finds the lost objects (no row, or not in the index) and re-uploads them. The race itself is not closed. |
-| F08 | Open (GC only) | — | Unchanged. E10 and E10b still reproduce it (re-run 2026-12-11). |
-| F09 | Partly fixed (GC only) | this change | The race is unchanged. Its end state is no longer permanent: a catalogue row without bytes is found by the index-only check in `files/missing`, `chunks/missing` and finalize. Before this change it poisoned dedup for every later release. The row is removed and the chunk re-uploaded on the next publish; releases that reference it fail to download until then. |
+| F07 | Fixed (2026-12-12) | GC change | Finalize registers its release's objects with the running collection before lifting any quarantine; the sweep excludes them under the ingest/GC gate; reclaim lifts tombstones of marked or registered objects. See the 2026-12-12 status. |
+| F08 | Fixed (2026-12-12) | GC change | The watermark is a snapshot of every pack and its length; no format change. E10/E10b are regression tests. |
+| F09 | Fixed (2026-12-12) | GC change, this change | 2026-12-12: reclaim condemns the live index entries inside the gate; a re-upload stores a fresh copy and the index-only check reports the object missing. Before (2026-12-11): the race was unchanged. Its end state is no longer permanent: a catalogue row without bytes is found by the index-only check in `files/missing`, `chunks/missing` and finalize. Before this change it poisoned dedup for every later release. The row is removed and the chunk re-uploaded on the next publish; releases that reference it fail to download until then. |
 | F10 | Fixed | `d82262f`, `b5e2d25` | BLAKE3 is checked for every chunk read, file definition read and reassembled file. A failed download aborts instead of completing the archive. The CLI verifies archives and installed files. Diff downloads carry hashes too. |
 | F11 | Fixed (detection) | `2205635` | Every `.rdef` read is re-hashed against its content address, with no format change. A damaged definition is refused (500 naming the release). |
 | F12 | Fixed | `d82262f`, `b5e2d25`, this change | All upload paths verify chunk hashes. New file definitions are reassembled and hash-checked before anything is stored, and request hashes are parsed strictly. This change: a stored definition that is intact but proven wrong is replaced by the validated upload instead of blocking that file forever. |
@@ -65,7 +304,7 @@ Commit subjects are from `feature/pilot-readiness`:
 | F18 | Partly fixed | `2205635`, `0e16221` | Every rename and truncation goes through `DurableFile`, with a directory fsync on Linux: `.rdef`, log rewrite and truncation, segments, blooms, markers, pack rewrite. **Remaining:** creating a new pack file does not fsync its directory, so on Linux a power loss can lose a freshly created pack. That loss is now detected and repaired by republishing (F13), but it is not prevented. |
 | F19 | Partly fixed | `edc5d3c` | Torn records left by ENOSPC are repaired at open. An entry appended but not logged is re-indexed. **Remaining:** ingest still has no free-space guard. |
 | F20 | Open | — | `Program.cs:437` still runs `Migrate()` unconditionally, and jobs still auto-resume. `ChunkStoreJobGate` (`0e16221`) makes GC, rebuild, verify and release upgrade mutually exclusive per store, but nothing gates a server upgrade. |
-| F21 | Open (GC only) | — | `retentionHours: 0` is still accepted (`ChunkStoreMutationService.cs:342` rejects only negative values). `ChunkStoreGcService.BuildOptions` still ignores `MaxBytesToCompactPerRun`, `CompactionFreeSpaceReserveFraction`, `MergePacks*` and `SealAppendPackForCompaction`. |
+| F21 | Fixed (2026-12-12) | GC change | Retention below `ChunkStoreGc:MinimumRetentionWindow` (24 h, may be lowered to 1 h, no further) is refused by the mutation, instance settings and every run. `BuildOptions` copies every setting; the unused `BucketConcurrency` was removed. |
 | F22 | Fixed | `d82262f`, `89ea39f` | Downloads go to `<file>.partial` with Create semantics, are verified, then moved into place. The `-c` component filter is sent. |
 | F23 | Partly fixed | `b5e2d25` | StoreMigration takes the store lock. **Remaining:** it is still not in `BinStash.slnx`, so CI neither builds nor tests it. "A V5 package aborts GC" is still unverified. |
 | F24 | Open (operational) | — | A NAS or SMB/NFS volume is still unsupported. Mitigations: segment-load retries, the degraded state (`edc5d3c`) and the store lock (`2205635`). Antivirus exclusions are still required. |
@@ -184,7 +423,9 @@ through `ChunkStoreJobGate`):
   tombstoned object after the retention window (compaction never copies a damaged entry, and may
   defer the pack; see GC compaction above). Not exercised by a test.
 - Reclaim's "live row" check only protects tombstoned objects; a referenced object is never
-  tombstoned, so losing its row exposes it to nothing.
+  tombstoned, so losing its row exposes it to nothing. Since 2026-12-12 reclaim also lifts the
+  tombstone of any object the run marked or a finalize registered, with or without a row
+  (`GcIngestRaceTests.A_referenced_object_without_a_catalogue_row_is_never_quarantined_or_reclaimed`).
 - A damaged file definition a release references makes the mark phase abort, with or without its
   row, until a republish repairs it (unchanged).
 - Caveat: `GcQuarantineService.ResurrectAsync` restores the row of a quarantined object from its
@@ -278,7 +519,8 @@ crash-consistency harness (§4.3 #19), and F18's unsynced pack-directory entry o
 - One backup is restored on the pilot host and compared (docs/backup-and-restore.md).
 - The new-pack directory fsync (F18) is fixed.
 
-GC stays off until F07, F08, F09 and F21 are fixed.
+GC stays off until F07, F08, F09 and F21 are fixed. **Superseded (2026-12-12):** they are; see
+the pilot advice on GC in the 2026-12-12 status.
 
 ### Updated remediation plan
 
@@ -311,6 +553,9 @@ The package bump (F27) is `8d328c9`. Recommended before the pilot, though not bl
   - keep `retentionHours` at 24 or more and never use 0 (F21);
   - run the verify job before the first run;
   - treat F07–F09 as live risks.
+
+  **Superseded (2026-12-12):** F07–F09 and F21 are fixed; follow the pilot advice on GC in the
+  2026-12-12 status.
 - **Run the verify job** (instance admin, chunk-store page) weekly, and after every unclean
   shutdown or power event. A `Failed` job is an incident: stop ingest, back up, then republish the
   affected releases with the same content and run verify again. The job names the affected releases
@@ -334,10 +579,10 @@ The package bump (F27) is `8d328c9`. Recommended before the pilot, though not bl
 
 | Original item | Finding | State |
 |---|---|---|
-| #9 | F07 | Open |
-| #10 | F08 | Open |
-| #11 | F09 race | Open; its end state now self-heals |
-| #13 | F21 | Open |
+| #9 | F07 | Done (2026-12-12) |
+| #10 | F08 | Done (2026-12-12) |
+| #11 | F09 race | Done (2026-12-12) |
+| #13 | F21 | Done (2026-12-12) |
 | #15 | F05, F18 | Checksums for segments, blooms and log records: open. Directory fsync: done except for new packs. |
 | #17 | F13 reconcile | Partly done. Lost objects found on read, at publish or by the verify job lose their rows; the verify job names affected releases (the "verify findings → drop rows" step is done, B4). A job that walks **all** rows against the store (rows without bytes no release references) is still open. |
 | #18 | F20, F23 | Migration gate and StoreMigration in CI: open |
@@ -586,9 +831,11 @@ because each is covered by a real regression test in `tests/BinStash.Server.Test
 asserts the fixed behaviour.
 
 The four that remain still pass when the file is copied into the test project (re-run
-2026-12-11):
+2026-12-11). **Superseded (2026-12-12):** E10 and E10b were removed (now regression tests); E1
+and E2 remain.
 - E1 and E2, which record correct behaviour.
-- E10 and E10b, which still reproduce the open F08.
+- E10 and E10b, which still reproduced F08. **Superseded (2026-12-12):** both were removed from
+  the file and are now regression tests.
 
 | Exp | Status | Regression test (class.method) |
 |-----|--------|--------------------------------|
@@ -601,7 +848,7 @@ The four that remain still pass when the file is copied into the test project (r
 | E7 | Superseded, deleted | `ObjectStoreContentVerificationTests.E7_swapped_index_entries_are_detected_instead_of_serving_the_other_chunk`, `ChunkStoreVerifyTests.E7_misdirected_index_entries_are_reported_with_their_hashes`, `RepairByUploadTests.Reupload_repairs_an_index_entry_that_points_at_another_chunk` |
 | E8 | Superseded, deleted | `ReleaseDefinitionIntegrityTests.E8_every_single_bit_flip_in_a_stored_definition_is_refused_on_read` |
 | E9 | Superseded, deleted | `PackRewriteTests.E9_pack_rewrite_on_a_freshly_opened_bucket_completes` |
-| E10, E10b | Kept; still reproduce F08 (open) | — (`ObjectStoreGarbageCollectorTests.Watermark_excludes_objects_written_after_it_was_taken` covers only the simple case) |
+| E10, E10b | Superseded, deleted (2026-12-12) | `ObjectStoreGarbageCollectorTests.E10_a_write_after_the_watermark_is_no_candidate_after_a_low_pack_number_was_reused`, `.E10b_a_write_after_the_watermark_is_no_candidate_after_one_seal_and_one_compaction` |
 | E11 | Superseded, deleted | `ChunkStoreRebuildTests.E11_rebuild_skips_a_rotted_entry_keeps_its_siblings_and_lets_a_reupload_repair_it`, `RepairByUploadTests.E11_reupload_of_a_rotted_chunk_stores_a_fresh_copy_that_survives_restart_and_rebuild` |
 | E12 | Superseded, deleted | `ChunkStoreDegradedStateTests.E12_segment_unavailable_at_open_is_picked_up_on_a_read_miss_and_keeps_the_bucket_degraded`, `ChunkStoreDegradedStateTests.Transient_sharing_violation_on_a_segment_is_reported_then_healed_by_a_read_miss` |
 | E13 | Superseded, deleted | `ChunkStoreCrashRecoveryTests.E13_torn_tail_then_append_then_lost_log_is_fully_recoverable` |
@@ -814,7 +1061,9 @@ written separately.
   - Keep GC off until a verify walk (§4.1 #8, or a scripted download-and-compare) has passed.
     (2026-12-11: the verify job exists; run it after every restore.)
   - Tombstones restored with the DB refer to pack offsets. They must match the restored store, so
-    **restore the DB and store from the same backup set**.
+    **restore the DB and store from the same backup set**. **Superseded (2026-12-12)** in part:
+    reclaim now resolves locations from the live index and ignores the recorded offsets.
+    Restoring both from the same set is still required for the reasons above.
 - **Restore test:** periodically restore into a scratch environment and download-compare a sample
   of releases against SVN. That is currently the only end-to-end integrity check available (F10,
   F15). **Superseded (2026-12-11)** in part: downloads, installs and the verify job now check

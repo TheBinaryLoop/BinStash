@@ -195,7 +195,7 @@ public sealed class ChunkStoreJobExclusionTests : IDisposable
     // -----------------------------------------------------------------------
     // The four mutations
 
-    private ChunkStoreMutationService NewMutationService() => new(
+    private ChunkStoreMutationService NewMutationService(GarbageCollectionOptions? gc = null) => new(
         _db,
         new FixedHttpContextAccessor(),
         new AllowAllAuthorizationService(),
@@ -206,7 +206,8 @@ public sealed class ChunkStoreJobExclusionTests : IDisposable
         new NullAuditWriter(),
         storageFactory: null!, // only CreateChunkStoreAsync uses it
         _verifyChannel,
-        _gate);
+        _gate,
+        new StaticMonitor<GarbageCollectionOptions>(gc ?? new GarbageCollectionOptions()));
 
     private Task<BackgroundJobGql> TriggerAsync(ChunkStoreMutationService service, string jobType) => jobType switch
     {
@@ -301,7 +302,46 @@ public sealed class ChunkStoreJobExclusionTests : IDisposable
     }
 
     // -----------------------------------------------------------------------
+    // F21: the retention floor
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(23.9)]
+    [InlineData(-1)]
+    public async Task A_retention_override_below_the_floor_is_refused_and_queues_nothing(double hours)
+    {
+        var act = () => NewMutationService().CollectChunkStoreGarbageAsync(_store.Id, dryRun: false, skipReclaim: false, retentionHours: hours, Ct);
+
+        (await act.Should().ThrowAsync<GraphQLException>()).Which.Message.Should().Contain("at least 24 hours").And.Contain("MinimumRetentionWindow");
+        QueuedCount().Should().Be(0);
+        (await _db.BackgroundJobs.CountAsync(Ct)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_lowered_floor_admits_a_short_retention_but_never_below_an_hour()
+    {
+        var lowered = new GarbageCollectionOptions { MinimumRetentionWindow = TimeSpan.FromHours(1) };
+
+        var tooShort = () => NewMutationService(lowered).CollectChunkStoreGarbageAsync(_store.Id, false, false, retentionHours: 0.5, Ct);
+        await tooShort.Should().ThrowAsync<GraphQLException>();
+
+        var gql = await NewMutationService(lowered).CollectChunkStoreGarbageAsync(_store.Id, false, false, retentionHours: 1, Ct);
+        gql.JobType.Should().Be(BackgroundJobTypes.ChunkStoreGc);
+
+        var floorBelowAnHour = () => new GarbageCollectionOptions { MinimumRetentionWindow = TimeSpan.FromMinutes(30), RetentionWindow = TimeSpan.FromHours(1) }.Validate();
+        floorBelowAnHour.Should().Throw<ArgumentOutOfRangeException>().WithParameterName(nameof(GarbageCollectionOptions.MinimumRetentionWindow));
+    }
+
+    [Fact]
+    public void A_configured_retention_below_the_floor_fails_validation()
+    {
+        var act = () => new GarbageCollectionOptions { RetentionWindow = TimeSpan.Zero }.Validate();
+        act.Should().Throw<ArgumentOutOfRangeException>().WithParameterName(nameof(GarbageCollectionOptions.RetentionWindow));
+        new GarbageCollectionOptions().Validate();
+    }
+
+    // -----------------------------------------------------------------------
     private sealed class FixedHttpContextAccessor : IHttpContextAccessor
     {
         public HttpContext? HttpContext { get; set; } = new DefaultHttpContext
