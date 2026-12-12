@@ -21,30 +21,28 @@ namespace BinStash.Core.Ingestion.Formats.Zip;
 public sealed class ZipReconstructionPlanner
 {
     private readonly ZipMemberSelectionPolicy _selectionPolicy;
+    private readonly ZipIngestionOptions _options;
 
-    public ZipReconstructionPlanner(ZipMemberSelectionPolicy selectionPolicy)
+    public ZipReconstructionPlanner(ZipMemberSelectionPolicy selectionPolicy, ZipIngestionOptions options)
     {
         _selectionPolicy = selectionPolicy;
+        _options = options;
     }
+
+    /// <summary>
+    /// Whether <paramref name="input"/> is stored opaque, byte for byte, without looking inside
+    /// it. True for every archive unless semantic extraction was explicitly enabled.
+    /// </summary>
+    public bool MustStoreOpaque(InputItem input) => !_options.EnableSemanticExtraction || RequiresBytePerfectOutput(input);
 
     public ZipReconstructionPlanningResult Plan(InputItem input, IReadOnlyList<ZipArchiveEntryInfo> entries)
     {
-        // Conservative first version:
-        // - assume byte-perfect reconstruction is NOT available yet
-        // - semantic reconstruction IS available if we can inspect and store enough members
-        // - policy may later be externalized by repo/path/format rules
-
-        var requiresBytePerfect = RequiresBytePerfectOutput(input);
-
-        if (requiresBytePerfect)
+        // No byte-perfect reconstruction of an archive from its members exists, so the original
+        // bytes are what gets stored. Semantic extraction (members plus a names-only recipe) is
+        // lossy and only reachable by explicitly enabling it.
+        if (MustStoreOpaque(input))
         {
-            return new ZipReconstructionPlanningResult
-            {
-                StoreOpaque = true,
-                RequiresBytePerfect = true,
-                ReconstructionKind = ReconstructionKind.None,
-                Reason = "Byte-perfect format reconstruction is not implemented yet."
-            };
+            return OpaquePlan();
         }
 
         var selected = entries.Where(x => _selectionPolicy.ShouldIngest(x.FullName, x.UncompressedLength, x.IsDirectory)).ToList();
@@ -69,6 +67,14 @@ public sealed class ZipReconstructionPlanner
             SelectedEntries = selected
         };
     }
+
+    public static ZipReconstructionPlanningResult OpaquePlan() => new()
+    {
+        StoreOpaque = true,
+        RequiresBytePerfect = true,
+        ReconstructionKind = ReconstructionKind.None,
+        Reason = "The archive is stored byte for byte; it is not extracted."
+    };
 
     private static bool RequiresBytePerfectOutput(InputItem input)
     {

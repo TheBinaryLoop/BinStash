@@ -189,6 +189,8 @@ Generated_Code/
 # because we have git ;-)
 _UpgradeReport_Files/
 Backup*/
+# ...but not the backup/restore scripts (matched above on case-insensitive filesystems).
+!tooling/backup/
 UpgradeLog*.XML
 UpgradeLog*.htm
 

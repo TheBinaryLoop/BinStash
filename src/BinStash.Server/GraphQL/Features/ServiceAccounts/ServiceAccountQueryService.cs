@@ -50,7 +50,8 @@ public sealed class ServiceAccountQueryService
             {
                 Id = r.Id,
                 Name = r.Name,
-                CreatedAt = r.CreatedAt
+                CreatedAt = r.CreatedAt,
+                IsDisabled = r.Disabled
             });
     }
 

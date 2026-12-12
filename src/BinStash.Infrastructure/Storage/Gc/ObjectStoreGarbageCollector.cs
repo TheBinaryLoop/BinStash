@@ -61,7 +61,7 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
     {
         // An empty watermark means the bucket held nothing when the run started, so every
         // entry that exists now postdates it and none of them are collectable.
-        if (watermark.FileNo == GcBucketWatermark.Empty.FileNo)
+        if (watermark.IsEmpty)
             yield break;
 
         Dictionary<Hash32, Indexing.IndexEntry> index;
@@ -112,8 +112,36 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
         if (doomed.Count == 0)
             return new GcReclaimResult();
 
-        using var lease = await _store.AcquireGcHandlerAsync(bucket, ct).ConfigureAwait(false);
-        var result = await lease.Handler.ReclaimAsync(doomed, options, budget, ct).ConfigureAwait(false);
+        // The given locations are condemned for the duration, as a reservation would; callers
+        // that need them resolved from the live index use ReserveForReclaimAsync.
+        var registry = _store.DoomedEntriesOf(bucket);
+        foreach (var d in doomed)
+            registry.Add(d.Hash, d.FileNo, d.Offset);
+
+        try
+        {
+            using var lease = await _store.AcquireGcHandlerAsync(bucket, ct).ConfigureAwait(false);
+            return await ReclaimUnderLeaseAsync(lease.Handler, bucket, doomed, options, budget, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            foreach (var d in doomed)
+                registry.Remove(d.Hash, d.FileNo, d.Offset);
+        }
+    }
+
+    private static async Task<GcReclaimResult> ReclaimUnderLeaseAsync(
+        Indexing.IndexedPackFileHandler handler,
+        GcBucketId bucket,
+        IReadOnlyCollection<GcObjectRef> doomed,
+        GarbageCollectionOptions options,
+        GcCompactionBudget budget,
+        CancellationToken ct)
+    {
+        if (doomed.Count == 0)
+            return new GcReclaimResult();
+
+        var result = await handler.ReclaimAsync(doomed, options, budget, ct).ConfigureAwait(false);
 
         // Prefix the bucket so a warning is actionable on its own; the handler only knows its
         // own directory, not which category/prefix pair the caller was working on.
@@ -121,6 +149,72 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
             result.Warnings[i] = $"{bucket}: {result.Warnings[i]}";
 
         return result;
+    }
+
+    public async Task<IGcReclaimReservation> ReserveForReclaimAsync(GcBucketId bucket, IReadOnlyCollection<Hash32> hashes, CancellationToken ct = default)
+    {
+        // The lease is held for the life of the reservation: it pins the handler in the cache, so
+        // the compaction runs on the instance that resolved the locations.
+        var lease = await _store.AcquireGcHandlerAsync(bucket, ct).ConfigureAwait(false);
+        try
+        {
+            var (doomed, notIndexed) = await lease.Handler.CondemnForReclaimAsync(hashes, ct).ConfigureAwait(false);
+            return new Reservation(lease, _store.DoomedEntriesOf(bucket), bucket, doomed, notIndexed ?? []);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class Reservation : IGcReclaimReservation
+    {
+        private readonly Indexing.HandlerLease _lease;
+        private readonly GcDoomedEntries _registry;
+        private readonly Dictionary<Hash32, GcObjectRef> _doomed;
+        private int _disposed;
+
+        public Reservation(Indexing.HandlerLease lease, GcDoomedEntries registry, GcBucketId bucket, List<GcObjectRef> doomed, List<Hash32> notIndexed)
+        {
+            _lease = lease;
+            _registry = registry;
+            Bucket = bucket;
+            _doomed = doomed.ToDictionary(static d => d.Hash);
+            NotIndexed = notIndexed;
+        }
+
+        public GcBucketId Bucket { get; }
+
+        public IReadOnlyCollection<GcObjectRef> Doomed => _doomed.Values;
+
+        public IReadOnlyCollection<Hash32> NotIndexed { get; }
+
+        public void Release(IEnumerable<Hash32> hashes)
+        {
+            foreach (var hash in hashes)
+            {
+                if (_doomed.Remove(hash, out var d))
+                    _registry.Remove(d.Hash, d.FileNo, d.Offset);
+            }
+        }
+
+        public Task<GcReclaimResult> ReclaimAsync(GarbageCollectionOptions options, GcCompactionBudget budget, CancellationToken ct = default)
+            => ReclaimUnderLeaseAsync(_lease.Handler, Bucket, _doomed.Values.ToList(), options, budget, ct);
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return ValueTask.CompletedTask;
+
+            // Whatever was reclaimed no longer has an index entry at that location, so lifting its
+            // condemnation is a no-op; whatever was deferred becomes an ordinary entry again.
+            foreach (var d in _doomed.Values)
+                _registry.Remove(d.Hash, d.FileNo, d.Offset);
+
+            _lease.Dispose();
+            return ValueTask.CompletedTask;
+        }
     }
 
     /// <inheritdoc/>
@@ -150,6 +244,7 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
         var packsDeleted = 0;
         var packsDraining = 0;
         long bytesFreed = 0;
+        var refused = new List<string>();
 
         foreach (var category in new[] { GcObjectCategory.Chunk, GcObjectCategory.FileDefinition })
         {
@@ -170,9 +265,10 @@ internal sealed class ObjectStoreGarbageCollector : IChunkStoreGarbageCollector
                 packsDeleted  += result.PacksDeleted;
                 packsDraining += result.PacksStillDraining;
                 bytesFreed    += result.BytesFreed;
+                refused.AddRange(result.RefusedBuckets);
             }
         }
 
-        return new GcPurgeResult(packsDeleted, bytesFreed, packsDraining);
+        return new GcPurgeResult(packsDeleted, bytesFreed, packsDraining) { BucketsRefused = refused.Count, RefusedBuckets = refused };
     }
 }

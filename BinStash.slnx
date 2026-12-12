@@ -4,6 +4,7 @@
     <Platform Name="x64" />
   </Configurations>
   <Folder Name="/Tests/">
+    <Project Path="tests/BinStash.Cli.Tests/BinStash.Cli.Tests.csproj" />
     <Project Path="tests/BinStash.Core.Tests/BinStash.Core.Tests.csproj">
       <BuildType Solution="Release|x64" Project="?" />
       <Platform Solution="Release|x64" Project="?" />

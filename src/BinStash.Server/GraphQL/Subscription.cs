@@ -13,8 +13,12 @@
 //      You should have received a copy of the GNU Affero General Public License
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using System.Security.Claims;
+using BinStash.Core.Auth.Instance;
+using BinStash.Server.GraphQL.Auth;
 using BinStash.Server.Services.ReleaseUpgrade;
 using HotChocolate.Execution;
+using Microsoft.AspNetCore.Authorization;
 using HotChocolate.Subscriptions;
 
 namespace BinStash.Server.GraphQL;
@@ -29,9 +33,20 @@ public sealed class Subscription
     public BackgroundJobProgressDto BackgroundJobProgress(Guid jobId, [EventMessage] BackgroundJobProgressDto message)
         => message;
 
-    public ValueTask<ISourceStream<BackgroundJobProgressDto>> SubscribeToBackgroundJobProgressAsync(
+    /// <remarks>
+    /// Instance admins only, like the job queries and mutations themselves (BackgroundJobService,
+    /// ChunkStoreMutationService). The field's <c>Authorize()</c> only requires a signed-in caller,
+    /// which would let any account — or any service-account key — follow an instance-wide job by id.
+    /// </remarks>
+    public async ValueTask<ISourceStream<BackgroundJobProgressDto>> SubscribeToBackgroundJobProgressAsync(
         Guid jobId,
+        ClaimsPrincipal user,
+        [Service] IAuthorizationService authorizationService,
         [Service] ITopicEventReceiver receiver,
         CancellationToken cancellationToken)
-        => receiver.SubscribeAsync<BackgroundJobProgressDto>($"BackgroundJobProgress_{jobId}", cancellationToken);
+    {
+        await GraphQlAuth.EnsureInstancePermissionAsync(user, authorizationService, InstancePermission.Admin);
+
+        return await receiver.SubscribeAsync<BackgroundJobProgressDto>($"BackgroundJobProgress_{jobId}", cancellationToken);
+    }
 }

@@ -85,7 +85,7 @@ public partial class AnalyzeCommand : TenantCommandBase
             Out = new AnsiConsoleOutput(console.Output)
         });
 
-        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var client = new BinStashApiClient(GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         var tenantId = GetTenantId();
 
         var repository = await ResolveRepositoryAsync(client, tenantId);

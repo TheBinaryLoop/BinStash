@@ -135,17 +135,18 @@ public class TenantQueryService
             });
     }
     
-    public async Task<TenantGql?> GetTenantByIdAsync(Guid repoId, CancellationToken ct)
+    public async Task<TenantGql?> GetTenantByIdAsync(Guid tenantId, CancellationToken ct)
     {
-        var tenantContext = GraphQlAuth.EnsureTenantResolved(_httpContextAccessor);
-
         var user = _httpContextAccessor.HttpContext?.User ?? throw new GraphQLException("No user context.");
 
-        await GraphQlAuth.EnsureTenantPermissionAsync(user, _authorizationService, tenantContext.TenantId, TenantPermission.Member);
+        // Authorized against the tenant asked for, not the request's ambient tenant: membership of
+        // one tenant must not reveal another. A non-member gets the same "Forbidden" whether or not
+        // the id exists; instance admins (who may see every tenant) get null for an unknown id.
+        await GraphQlAuth.EnsureTenantPermissionAsync(user, _authorizationService, tenantId, TenantPermission.Member);
 
         return await _db.Tenants
             .AsNoTracking()
-            .Where(t => t.Id == repoId)
+            .Where(t => t.Id == tenantId)
             .Select(t => new TenantGql
             {
                 Id = t.Id,

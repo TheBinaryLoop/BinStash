@@ -22,6 +22,9 @@ namespace BinStash.Core.Ingestion.Execution;
 public sealed class InputDiscoveryService : IInputDiscoveryService
 {
     public IReadOnlyList<InputItem> DiscoverFiles(string rootFolder, IReadOnlyDictionary<string, Component> componentMap)
+        => DiscoverFiles(rootFolder, componentMap, includeRootFiles: false);
+
+    public IReadOnlyList<InputItem> DiscoverFiles(string rootFolder, IReadOnlyDictionary<string, Component> componentMap, bool includeRootFiles)
     {
         if (string.IsNullOrWhiteSpace(rootFolder))
             throw new ArgumentException("Root folder must not be empty.", nameof(rootFolder));
@@ -62,7 +65,45 @@ public sealed class InputDiscoveryService : IInputDiscoveryService
             }
         }
 
+        if (includeRootFiles)
+            AddRootFiles(rootFolder, componentMap, results);
+
         return results;
+    }
+
+    // Files directly in the root belong to the default component and keep their bare file name as
+    // the release path, which the release format reads back as the default component. If a
+    // top-level folder is itself named "default" the two share that component; every file still
+    // keeps its own root-relative path, so both restore where they were.
+    private static void AddRootFiles(string rootFolder, IReadOnlyDictionary<string, Component> componentMap, List<InputItem> results)
+    {
+        var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var alreadyDiscovered = results
+            .Select(x => Path.GetFullPath(x.AbsolutePath))
+            .ToHashSet(pathComparer);
+
+        Component? defaultComponent = null;
+
+        foreach (var file in Directory.EnumerateFiles(rootFolder, "*", SearchOption.TopDirectoryOnly).Order(StringComparer.Ordinal))
+        {
+            // A component-map entry that covers the root has already picked the file up.
+            if (alreadyDiscovered.Contains(Path.GetFullPath(file)))
+                continue;
+
+            defaultComponent ??= componentMap.Values.FirstOrDefault(c => string.Equals(c.Name, ReleaseComponents.DefaultName, StringComparison.OrdinalIgnoreCase))
+                                 ?? new Component { Name = ReleaseComponents.DefaultName, Files = new() };
+
+            var info = new FileInfo(file);
+            var name = info.Name;
+
+            results.Add(new InputItem(
+                AbsolutePath: file,
+                RelativePath: name,
+                RelativePathWithinComponent: name,
+                Component: defaultComponent,
+                Length: info.Length,
+                LastWriteTimeUtc: info.LastWriteTimeUtc));
+        }
     }
 
     private static string NormalizeFolderKey(string value)
@@ -73,9 +114,13 @@ public sealed class InputDiscoveryService : IInputDiscoveryService
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
     }
 
+    // Release paths are '/'-separated on every platform: the release package format splits them
+    // on '/' and takes the first segment as the component, so a Windows '\' would turn the whole
+    // path into the component name and break downloads. Only the platform separator is replaced,
+    // so a literal '\' in a Linux file name is left alone.
     private static string NormalizePath(string value)
     {
-        return value.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        return value.Replace(Path.DirectorySeparatorChar, '/');
     }
 
     private static bool IsVersionControlPath(string path)

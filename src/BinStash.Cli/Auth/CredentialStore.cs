@@ -34,13 +34,20 @@ internal static class CredentialStore
     // Version 2 = ProtectedData/AES-GCM format (replaces v1 DataProtection XML key ring format).
     private static readonly byte[] FormatMagic = [0x42, 0x53, 0x41, 0x02]; // "BSA\x02"
 
+    /// <summary>
+    /// Environment variable naming another directory for <c>auth.dat</c>. Lets several sign-ins
+    /// (separate CI agents, tests) live side by side without sharing the user's file.
+    /// </summary>
+    internal const string DirectoryOverrideVariable = "BINSTASH_CLI_CREDENTIALS_DIR";
+
     private static string GetCredFilePath()
     {
         // Windows: %APPDATA%\BinStash\Cli
         // Linux:   ~/.config/BinStash/Cli
         // macOS:   ~/Library/Application Support/BinStash/Cli
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        var dir = Path.Combine(appData, "BinStash", "Cli");
+        var dir = Environment.GetEnvironmentVariable(DirectoryOverrideVariable);
+        if (string.IsNullOrWhiteSpace(dir))
+            dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BinStash", "Cli");
         Directory.CreateDirectory(dir);
         return Path.Combine(dir, "auth.dat");
     }
@@ -147,13 +154,34 @@ internal static class CredentialStore
 
     // ── Encryption helpers ────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Test seam: use the portable AES-GCM path on Windows too. Lets the tests run under an account
+    /// that cannot use DPAPI (a CI service account without a loaded user profile).
+    /// </summary>
+    internal static bool UsePortableEncryption { get; set; }
+
+    [System.Runtime.Versioning.SupportedOSPlatformGuard("windows")]
+    private static bool UseDpapi => RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !UsePortableEncryption;
+
     private static byte[] Encrypt(byte[] plaintext)
     {
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (UseDpapi)
         {
             // Windows DPAPI — ties ciphertext to the current Windows user account.
             // ProtectedData.Protect is AOT-safe (single P/Invoke, no reflection).
-            return ProtectedData.Protect(plaintext, null, DataProtectionScope.CurrentUser);
+            try
+            {
+                return ProtectedData.Protect(plaintext, null, DataProtectionScope.CurrentUser);
+            }
+            catch (CryptographicException ex)
+            {
+                // Typically an account without a loaded user profile, such as a CI service account.
+                // Falling back to weaker encryption silently would be worse than not storing.
+                throw new InvalidOperationException(
+                    $"The sign-in could not be stored: Windows refused to encrypt it for account '{Environment.UserName}' ({ex.Message.TrimEnd('.', ' ')}). " +
+                    "This happens for accounts without a loaded user profile, such as CI service accounts. " +
+                    "For CI, pass a service-account key with --api-key instead of signing in.", ex);
+            }
         }
 
         return EncryptAesGcm(plaintext);
@@ -161,7 +189,7 @@ internal static class CredentialStore
 
     private static byte[] Decrypt(byte[] ciphertext)
     {
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (UseDpapi)
         {
             return ProtectedData.Unprotect(ciphertext, null, DataProtectionScope.CurrentUser);
         }

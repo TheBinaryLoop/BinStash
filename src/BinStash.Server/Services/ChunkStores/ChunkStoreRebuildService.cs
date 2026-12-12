@@ -43,6 +43,9 @@ public sealed class ChunkStoreRebuildService : IChunkStoreRebuildService
     /// </summary>
     private const int MaxReportedRebuildReasons = 10;
 
+    /// <summary>Cap on the skipped damaged ranges recorded on the job; all of them are logged.</summary>
+    private const int MaxReportedSkippedEntries = 200;
+
     private readonly IServiceProvider _services;
     private readonly ITopicEventSender _eventSender;
     private readonly ILogger<ChunkStoreRebuildService> _logger;
@@ -182,6 +185,7 @@ public sealed class ChunkStoreRebuildService : IChunkStoreRebuildService
             // Distinct reasons are few (usually one per store-wide cause), so record
             // them on the job and log them rather than leaving the operator guessing.
             var failureReasons = chunkStoreService.GetLastRebuildFailures(store);
+            var details = new List<object>();
             if (failureReasons.Count > 0)
             {
                 var distinctReasons = failureReasons
@@ -190,12 +194,28 @@ public sealed class ChunkStoreRebuildService : IChunkStoreRebuildService
                     .Take(MaxReportedRebuildReasons)
                     .ToArray();
 
-                job.ErrorDetails = JsonSerializer.Serialize(
-                    distinctReasons.Select(static r => new { Error = r }).ToArray());
+                details.AddRange(distinctReasons.Select(static r => new { Error = r }));
 
                 foreach (var reason in distinctReasons)
                     _logger.LogError("Rebuild job {JobId} bucket failure: {Reason}", jobId, reason);
             }
+
+            // Damaged entries no longer fail their bucket: the rebuild indexes every valid entry
+            // around them. Each one is still an unreadable object, so every range is reported in
+            // full (bucket, pack, offset, reason) rather than deduplicated like failure reasons.
+            var skippedEntries = chunkStoreService.GetLastRebuildSkippedEntries(store);
+            progress.SkippedEntries = skippedEntries.Count;
+            if (skippedEntries.Count > 0)
+            {
+                details.AddRange(skippedEntries.Take(MaxReportedSkippedEntries).Select(static s => new { Warning = $"skipped damaged pack range {s}" }));
+
+                foreach (var skipped in skippedEntries)
+                    _logger.LogError("Rebuild job {JobId} skipped damaged pack range {Range}", jobId, skipped);
+            }
+
+            job.ProgressData = JsonSerializer.Serialize(progress);
+            if (details.Count > 0)
+                job.ErrorDetails = JsonSerializer.Serialize(details);
 
             await db.SaveChangesAsync(CancellationToken.None);
             await BroadcastProgressAsync(job, jobData, CancellationToken.None);

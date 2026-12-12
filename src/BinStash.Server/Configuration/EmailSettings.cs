@@ -20,6 +20,7 @@ public sealed class EmailSettings
     public string Provider { get; set; } = "None";
     public SharedEmailSettings? Shared { get; set; }
     public BrevoSettings? Brevo { get; set; }
+    public SmtpSettings? Smtp { get; set; }
 }
 
 public sealed class SharedEmailSettings
@@ -33,4 +34,33 @@ public sealed class BrevoSettings
     public string ApiKey { get; set; } = "";
 }
 
-// SMTP
+/// <summary>
+/// SMTP relay settings, bound from <c>Email:Smtp:*</c>. The keys are the ones the instance-settings
+/// mutation writes; see <see cref="BinStash.Server.Email.Providers.SmtpConnectionOptions"/> for how
+/// they are validated and defaulted.
+/// </summary>
+public sealed class SmtpSettings
+{
+    public string? Host { get; set; }
+
+    /// <summary>Port to connect to. When unset, the conventional port for <see cref="Security"/> is used.</summary>
+    public int? Port { get; set; }
+
+    /// <summary>Login name. Leave empty for an anonymous relay; no authentication is attempted then.</summary>
+    public string? Username { get; set; }
+
+    public string? Password { get; set; }
+
+    /// <summary>One of <c>None</c>, <c>StartTls</c> or <c>SslOnConnect</c>. Defaults to <c>StartTls</c> when unset.</summary>
+    public string? Security { get; set; }
+
+    /// <summary>
+    /// Whether the relay's TLS certificate is checked for revocation. On by default; an air-gapped
+    /// network whose internal CA publishes no reachable CRL/OCSP endpoint may need to turn it off.
+    /// Configuration-only (appsettings / environment), deliberately not exposed in the UI.
+    /// </summary>
+    public bool CheckCertificateRevocation { get; set; } = true;
+
+    /// <summary>Upper bound for one complete send (connect, authenticate, transmit, disconnect).</summary>
+    public int TimeoutSeconds { get; set; } = 30;
+}

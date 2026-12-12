@@ -24,7 +24,7 @@ query InstanceUsers($first: Int, $after: String, $where: UserGqlFilterInput) {
   users(first: $first, after: $after, where: $where, order: [{ email: ASC }]) {
     totalCount
     pageInfo { hasNextPage endCursor }
-    nodes { id firstName middleName lastName email isEmailVerified isOnboardingCompleted }
+    nodes { id firstName middleName lastName email isEmailVerified isOnboardingCompleted status }
   }
 }
 
@@ -83,4 +83,53 @@ mutation SetDomainConfig($input: SetDomainConfigInput!) {
 
 mutation SendTestEmail($recipientEmail: String!) {
   sendTestEmail(recipientEmail: $recipientEmail) { success providerError }
+}
+
+# ---- Instance-admin account administration ----------------------------------------------------
+# These let an instance without working email onboard people: create a confirmed account, confirm
+# an address, set a password, and place an account into a workspace without an invitation.
+
+fragment AdminUserRow on UserGql {
+  id
+  firstName
+  middleName
+  lastName
+  email
+  isEmailVerified
+  isOnboardingCompleted
+  status
+}
+
+mutation CreateUser($input: CreateUserInput!) {
+  createUser(input: $input) {
+    generatedPassword
+    user { ...AdminUserRow }
+  }
+}
+
+mutation ConfirmUserEmail($userId: UUID!) {
+  confirmUserEmail(userId: $userId) { ...AdminUserRow }
+}
+
+mutation DisableUser($userId: UUID!) {
+  disableUser(userId: $userId) { ...AdminUserRow }
+}
+
+mutation EnableUser($userId: UUID!) {
+  enableUser(userId: $userId) { ...AdminUserRow }
+}
+
+mutation AnonymizeUser($userId: UUID!) {
+  anonymizeUser(userId: $userId) { ...AdminUserRow }
+}
+
+mutation ResetUserPassword($input: ResetUserPasswordInput!) {
+  resetUserPassword(input: $input) {
+    generatedPassword
+    user { ...AdminUserRow }
+  }
+}
+
+mutation AddUserToTenant($input: AddUserToTenantInput!) {
+  addUserToTenant(input: $input) { id email roles }
 }

@@ -91,6 +91,9 @@ place and the storage it deletes is regenerated on the next `up.ps1` + `setup.ps
 - **Gitignored runtime artifacts:** `tooling/dev-instance/storage/` (the local
   chunk store). Everything else in this folder is committed. `.env` is committed
   on purpose — it holds only throwaway local-dev Postgres credentials.
+- Any `.env` key can be overridden by a process environment variable of the same name
+  (`$env:POSTGRES_PORT = 5438` before `up.ps1` *and* `down.ps1`) when the default port is
+  taken on your machine.
 - Config is injected via environment variables in `up.ps1` and overrides
   `appsettings*.json` — the checked-in config files are not modified.
 - `Storage:AllowedRootPath` is pinned to `tooling/dev-instance/storage`, so any

@@ -45,15 +45,54 @@ public sealed class GarbageCollectionOptions
     /// physically drop it.
     ///
     /// <para>
-    /// This must comfortably exceed the longest possible gap between an ingest client
-    /// being told "you already have this object" and that client finalising its release,
-    /// because within that gap the client will not re-upload the object and relies on
-    /// finalize-time resurrection to repair the reference. Ingest sessions expire after
-    /// 30 minutes of inactivity but may be kept alive indefinitely by an active upload,
-    /// so the default allows a full day of slack.
+    /// Within this window every quarantine decision is reversible: an ingest that was told
+    /// "you already have this object" resurrects it at finalize, and an operator can still
+    /// bring it back. Safety against concurrent ingest does not rest on it (the ingest barrier,
+    /// the late roots finalize registers and the reclaim reservation do that), so the window is
+    /// the undo period. It may not be shorter than <see cref="MinimumRetentionWindow"/>.
     /// </para>
     /// </summary>
     public TimeSpan RetentionWindow { get; set; } = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// The lowest <see cref="MinimumRetentionWindow"/> an operator may configure. Below an hour a
+    /// mistake (a release row restored from an older backup, a wrongly targeted store) is
+    /// destroyed before anyone can notice it, and the run no longer has a margin over the 30
+    /// minutes an idle ingest session stays alive.
+    /// </summary>
+    public static readonly TimeSpan AbsoluteMinimumRetentionWindow = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// The shortest <see cref="RetentionWindow"/> a run accepts, whether configured or given as a
+    /// per-run override. Defaults to 24 hours; may be lowered to
+    /// <see cref="AbsoluteMinimumRetentionWindow"/> and no further.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Correctness no longer depends on the window: objects a release needs are protected by the
+    /// mark set, the roots finalize registers with a running collection, the ingest barrier and
+    /// the reclaim reservation, none of which is a timing assumption. What the window still buys
+    /// is reversibility: everything a run quarantines can be brought back until it expires. A
+    /// zero window — which this used to accept — made a run destroy in the same pass what it had
+    /// just decided was garbage, with no chance to notice a wrong decision.
+    /// </para>
+    /// </remarks>
+    public TimeSpan MinimumRetentionWindow { get; set; } = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Why <paramref name="retention"/> is not an acceptable retention window under this
+    /// configuration, or <see langword="null"/> when it is.
+    /// </summary>
+    public string? RetentionProblem(TimeSpan retention)
+    {
+        var floor = MinimumRetentionWindow < AbsoluteMinimumRetentionWindow ? AbsoluteMinimumRetentionWindow : MinimumRetentionWindow;
+        return retention < floor
+            ? $"Quarantine retention must be at least {Hours(floor)} (got {Hours(retention)}). " +
+              $"The floor is ChunkStoreGc:MinimumRetentionWindow, which can be lowered to {AbsoluteMinimumRetentionWindow.TotalHours:0} hour and no further."
+            : null;
+
+        static string Hours(TimeSpan span) => span.TotalHours == 1 ? "1 hour" : $"{span.TotalHours:0.##} hours";
+    }
 
     /// <summary>
     /// How long a pack file that has been superseded by copy-forward compaction stays
@@ -162,12 +201,6 @@ public sealed class GarbageCollectionOptions
     public bool SealAppendPackForCompaction { get; set; } = true;
 
     /// <summary>
-    /// How many prefix buckets are marked or swept concurrently. Bounded because each
-    /// worker holds an open pack-file handler and a bucket-sized mark set.
-    /// </summary>
-    public int BucketConcurrency { get; set; } = Math.Max(2, Environment.ProcessorCount / 2);
-
-    /// <summary>
     /// When true the run computes and reports everything but neither quarantines nor
     /// reclaims anything. Intended as the "what would this delete?" operator check.
     /// </summary>
@@ -191,8 +224,12 @@ public sealed class GarbageCollectionOptions
     /// </summary>
     public void Validate()
     {
-        if (RetentionWindow < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(RetentionWindow), "Retention window cannot be negative.");
+        if (MinimumRetentionWindow < AbsoluteMinimumRetentionWindow)
+            throw new ArgumentOutOfRangeException(nameof(MinimumRetentionWindow),
+                $"The minimum retention window cannot be below {AbsoluteMinimumRetentionWindow.TotalHours:0} hour.");
+
+        if (RetentionProblem(RetentionWindow) is { } retentionProblem)
+            throw new ArgumentOutOfRangeException(nameof(RetentionWindow), retentionProblem);
 
         if (ObsoletePackDrainWindow < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(ObsoletePackDrainWindow), "Drain window cannot be negative.");
@@ -215,11 +252,38 @@ public sealed class GarbageCollectionOptions
         if (MaxMergedPackBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(MaxMergedPackBytes), "Merged pack ceiling must be positive.");
 
-        if (BucketConcurrency < 1)
-            throw new ArgumentOutOfRangeException(nameof(BucketConcurrency), "Bucket concurrency must be at least 1.");
-
         Schedule.Validate();
     }
+
+    /// <summary>
+    /// A copy of every setting, the schedule included, so a run can override its per-run values
+    /// without dropping the configured ones on the floor (audit F21: compaction byte budget, free
+    /// space reserve, merge thresholds and sealing used to be silently replaced by code defaults).
+    /// </summary>
+    public GarbageCollectionOptions Clone() => new()
+    {
+        RetentionWindow = RetentionWindow,
+        MinimumRetentionWindow = MinimumRetentionWindow,
+        ObsoletePackDrainWindow = ObsoletePackDrainWindow,
+        MinimumPackGarbageRatio = MinimumPackGarbageRatio,
+        MaxPacksToCompactPerRun = MaxPacksToCompactPerRun,
+        MaxBytesToCompactPerRun = MaxBytesToCompactPerRun,
+        CompactionFreeSpaceReserveFraction = CompactionFreeSpaceReserveFraction,
+        MergePacksBelowBytes = MergePacksBelowBytes,
+        MaxMergedPackBytes = MaxMergedPackBytes,
+        SealAppendPackForCompaction = SealAppendPackForCompaction,
+        DryRun = DryRun,
+        SkipReclaim = SkipReclaim,
+        Schedule = new GcScheduleOptions
+        {
+            Enabled = Schedule.Enabled,
+            Interval = Schedule.Interval,
+            WindowStartHourUtc = Schedule.WindowStartHourUtc,
+            WindowEndHourUtc = Schedule.WindowEndHourUtc,
+            DryRun = Schedule.DryRun,
+            SkipReclaim = Schedule.SkipReclaim
+        }
+    };
 }
 
 /// <summary>

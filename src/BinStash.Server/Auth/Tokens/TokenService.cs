@@ -21,6 +21,7 @@ using BinStash.Core.Auth;
 using BinStash.Core.Auth.Tokens;
 using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
+using BinStash.Server.Auth.Accounts;
 using BinStash.Server.Configuration;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
@@ -41,7 +42,10 @@ public class TokenService(IOptions<JwtSettings> jwtOptions, BinStashDbContext db
             new(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
             new(JwtRegisteredClaimNames.UniqueName, user.UserName ?? string.Empty),
-            new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
+            new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString()),
+            // Binds the token to the account's current security stamp, so disabling the account or
+            // changing its password ends the token at once (AccountSessionValidator).
+            new(AccountSessionValidator.SecurityStampClaimType, AccountSessionValidator.HashSecurityStamp(user.SecurityStamp))
         };
         
         var signingKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_jwt.Key));

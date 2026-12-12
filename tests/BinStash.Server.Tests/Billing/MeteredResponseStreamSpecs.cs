@@ -99,7 +99,7 @@ public class MeteredResponseStreamSpecs
     {
         var (stream, checkpoints, _) = Build(checkpointBytes: 10);
 
-        await stream.WriteAsync(new byte[25]);
+        await stream.WriteAsync(new byte[25], TestContext.Current.CancellationToken);
 
         checkpoints.Should().Equal(25);
         stream.BytesWritten.Should().Be(25);

@@ -29,6 +29,7 @@ using BinStash.Contracts.Repo;
 using BinStash.Contracts.Tenant;
 using BinStash.Core.Chunking;
 using BinStash.Core.Compression;
+using BinStash.Core.Ingestion;
 using BinStash.Core.Serialization;
 using BinStash.Core.Serialization.Utils;
 using CliFx.Infrastructure;
@@ -42,10 +43,34 @@ namespace BinStash.Cli.Clients;
 public class BinStashApiClient
 {
     private readonly HttpClient _httpClient;
-    private readonly IAsyncPolicy<HttpResponseMessage> _retryPolicy = HttpPolicyExtensions.HandleTransientHttpError().OrResult(msg => msg.StatusCode == HttpStatusCode.TooManyRequests).WaitAndRetryAsync(5, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)));
+    // Transient failures are retried. A 500 that carries a problem+json body is not: the server
+    // produced it deliberately (an integrity failure of its stored data, for instance), so asking
+    // again only delays the same answer by a minute of back-off. A crash's 500 has no such body.
+    private readonly IAsyncPolicy<HttpResponseMessage> _retryPolicy = Policy<HttpResponseMessage>
+        .Handle<HttpRequestException>()
+        .OrResult(msg => (IsTransientServerError(msg) && !IsDeliberateServerError(msg)) || msg.StatusCode == HttpStatusCode.TooManyRequests)
+        .WaitAndRetryAsync(5, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)));
     private readonly IConsole? _console;
-    
-    public BinStashApiClient(string rootUrl, Func<Task<string>>? authTokenFactory = null!, IConsole? console = null, string authScheme = "Bearer")
+
+    private static bool IsTransientServerError(HttpResponseMessage msg)
+        // 501 is an answer, not an outage: asking again cannot change it.
+        => ((int)msg.StatusCode >= 500 && msg.StatusCode != HttpStatusCode.NotImplemented) || msg.StatusCode == HttpStatusCode.RequestTimeout;
+
+    internal static bool IsDeliberateServerError(HttpResponseMessage msg)
+        => msg.StatusCode == HttpStatusCode.InternalServerError
+           && string.Equals(msg.Content.Headers.ContentType?.MediaType, "application/problem+json", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// For tests: talks through <paramref name="handler"/> directly, without authentication or the
+    /// retry policy.
+    /// </summary>
+    internal BinStashApiClient(string rootUrl, HttpMessageHandler handler, IConsole? console = null)
+    {
+        _httpClient = new HttpClient(handler) { BaseAddress = new Uri(rootUrl) };
+        _console = console;
+    }
+
+    public BinStashApiClient(string rootUrl, Func<Task<string>>? authTokenFactory = null!, IConsole? console = null, string authScheme = "Bearer", Func<string, CancellationToken, Task<string>>? tokenRenewer = null)
     {
         authTokenFactory ??= () => Task.FromResult(string.Empty);
         // Wire it into the handler pipeline manually
@@ -61,7 +86,7 @@ public class BinStashApiClient
             InnerHandler = sockets
         };
         
-        var authHandler = new AuthHeaderHandler(authTokenFactory, authScheme)
+        var authHandler = new AuthHeaderHandler(authTokenFactory, authScheme, tokenRenewer)
         {
             InnerHandler = policyHandler
         };
@@ -181,7 +206,7 @@ public class BinStashApiClient
         
         await serializeTask; // propagate any serializer exception
         
-        response.EnsureSuccessStatusCode();
+        await EnsureCompatibleAsync(response);
         
         if (response.StatusCode != HttpStatusCode.Created)
         {
@@ -193,7 +218,7 @@ public class BinStashApiClient
     }
 
     
-    public async Task<bool> DownloadReleaseAsync(Guid tenantId, Guid repoId, Guid releaseId, string downloadPath, string? component = null)
+    public async Task<IReadOnlyList<VerifiedArchiveFile>?> DownloadReleaseAsync(Guid tenantId, Guid repoId, Guid releaseId, string downloadPath, string? component = null)
     {
         var downloadUri = new Uri(_httpClient.BaseAddress!, $"tenants/{tenantId}/repositories/{repoId}/releases/{releaseId}/download");
         var uriBuilder = new UriBuilder(downloadUri);
@@ -202,21 +227,105 @@ public class BinStashApiClient
         if (!string.IsNullOrWhiteSpace(component))
             query["component"] = component;
 
+        // Without this the component filter was built but never sent, so "-c" downloaded the
+        // whole release.
+        uriBuilder.Query = query.ToString();
+
         var request = new HttpRequestMessage(HttpMethod.Get, uriBuilder.ToString());
         var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
-        if (response.StatusCode == HttpStatusCode.BadRequest)
+
+        // A 400 included (for instance "a target must be specified"): the server's reason is the
+        // message, rather than a raw body on the console and a generic failure.
+        if (!response.IsSuccessStatusCode)
+            throw await BinStashApiException.FromResponseAsync(response, "Download failed");
+
+        // Written to a side file and moved into place only once complete and verified, so that
+        // neither an interrupted transfer nor a failed verification leaves something at
+        // downloadPath that looks like a release. FileMode.Create truncates: File.OpenWrite did
+        // not, and re-downloading over a longer file kept the old file's tail.
+        var partialPath = downloadPath + ".partial";
+        IReadOnlyList<VerifiedArchiveFile> verified;
+        try
         {
-            _console?.WriteLine($"Bad request: {await response.Content.ReadAsStringAsync()}");
-            return false;
+            await using (var fsOut = new FileStream(partialPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                // Throws if the server aborts the response, which is how it reports a failure
+                // that happens after streaming has started.
+                try
+                {
+                    await response.Content.CopyToAsync(fsOut);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException)
+                {
+                    // An abort cannot carry a reason; the server keeps it under the download id it
+                    // sent with the headers. If it was an integrity failure, that is the error.
+                    if (await TryGetDownloadFailureAsync(downloadUri, response) is { } integrityFailure)
+                        throw integrityFailure;
+                    throw;
+                }
+
+                await fsOut.FlushAsync();
+            }
+
+            await using (var fsIn = new FileStream(partialPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                verified = await ReleaseArchiveVerifier.VerifyArchiveAsync(fsIn);
+
+            File.Move(partialPath, downloadPath, overwrite: true);
         }
-        
-        response.EnsureSuccessStatusCode();
-        
-        await using var fsOut = File.OpenWrite(downloadPath);
-        await response.Content.CopyToAsync(fsOut);
-        await fsOut.FlushAsync();
-        
-        return true;
+        catch
+        {
+            TryDelete(partialPath);
+            throw;
+        }
+
+        return verified;
+    }
+
+    /// <summary>Response header in which the server names a download (see <see cref="TryGetDownloadFailureAsync"/>).</summary>
+    internal const string DownloadIdHeader = "X-BinStash-Download-Id";
+
+    /// <summary>How long asking why a download broke off may take before giving up on the answer.</summary>
+    private static readonly TimeSpan DownloadFailureLookupTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// After the server cut a download off mid-stream: asks it whether that was an integrity
+    /// failure of its stored data, using the download id it sent in <see cref="DownloadIdHeader"/>.
+    /// Returns that failure, or <c>null</c> when the server does not know of one (it was not an
+    /// integrity failure, the server predates the lookup, or another node served the download) or
+    /// cannot be asked — the caller then reports the broken transfer as it is.
+    /// </summary>
+    private async Task<BinStashApiException?> TryGetDownloadFailureAsync(Uri downloadUri, HttpResponseMessage downloadResponse)
+    {
+        if (!downloadResponse.Headers.TryGetValues(DownloadIdHeader, out var values)
+            || !Guid.TryParse(values.FirstOrDefault(), out var downloadId))
+        {
+            return null;
+        }
+
+        // Bounded: if the connection is really gone, the retry policy must not add a minute of
+        // back-off in front of the original error.
+        using var timeout = new CancellationTokenSource(DownloadFailureLookupTimeout);
+        try
+        {
+            var lookupUri = new Uri(downloadUri.GetLeftPart(UriPartial.Path).TrimEnd('/') + $"/{downloadId}/failure");
+            using var lookup = await _httpClient.GetAsync(lookupUri, timeout.Token).ConfigureAwait(false);
+            if (lookup.IsSuccessStatusCode || lookup.StatusCode == HttpStatusCode.NotFound)
+                return null;
+
+            var failure = await BinStashApiException.FromResponseAsync(lookup, "Download aborted", timeout.Token).ConfigureAwait(false);
+            return failure.IsIntegrityFailure ? failure : null;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { /* best effort: the failure being reported matters more */ }
+        catch (UnauthorizedAccessException) { /* ditto */ }
     }
     
     #endregion
@@ -271,7 +380,7 @@ public class BinStashApiClient
             request.Content = JsonContent.Create(uploadDtos, SourceGenerationContext.Default.ListChunkUploadDto);
             
             var response = await _httpClient.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureCompatibleAsync(response);
 
             uploaded += batch.Length;
             if (progressCallback != null)
@@ -287,39 +396,14 @@ public class BinStashApiClient
 
         foreach (var batch in fileDefinitionsToUpload.Chunk(batchSize))
         {
-            var hashesForBatch = batch.SelectMany(x => x.Value.Chunks).Distinct().ToList();
-            using var ms = new MemoryStream();
-            await using (var compressionStream = new CompressionStream(ms))
-            {
-                await compressionStream.WriteAsync(
-                    ChecksumCompressor.TransposeCompress(hashesForBatch.Select(x => x.GetBytes()).ToList()),
-                    cancellationToken);
+            var compressedData = await FileDefinitionBatchCodec.EncodeAsync(batch, cancellationToken);
 
-                await VarIntUtils.WriteVarIntAsync(compressionStream, batch.Length, cancellationToken);
-
-                foreach (var (fileHash, (chunkList, fileLength)) in batch)
-                {
-                    await compressionStream.WriteAsync(fileHash.GetBytes(), cancellationToken);
-                    await VarIntUtils.WriteVarIntAsync(compressionStream, fileLength, cancellationToken);
-                    await VarIntUtils.WriteVarIntAsync(compressionStream, chunkList.Count, cancellationToken);
-
-                    var indexMap = new Dictionary<Hash32,int>(hashesForBatch.Count);
-                    for (var idx = 0; idx < hashesForBatch.Count; idx++)
-                        indexMap[hashesForBatch[idx]] = idx;
-
-                    foreach (var chunkHash in chunkList)
-                        await VarIntUtils.WriteVarIntAsync(compressionStream, indexMap[chunkHash], cancellationToken);
-                }
-            } // the scope ends here, so we're disposing the compression stream which ensures end-of-frame is written
-
-            var compressedData = ms.ToArray();
-        
             var request = new HttpRequestMessage(HttpMethod.Post, $"tenants/{tenantId}/repositories/{repoId}/ingest/sessions/{ingestSessionId}/files/batch");
             request.Headers.Add("X-Ingest-Session-Id", ingestSessionId.ToString());
             request.Content = new ByteArrayContent(compressedData);
             
             var response = await _httpClient.SendAsync(request, cancellationToken);
-            response.EnsureSuccessStatusCode();
+            await EnsureCompatibleAsync(response);
 
             uploaded += batch.Length;
             if (progressCallback != null)
@@ -361,7 +445,8 @@ public class BinStashApiClient
             throw new CliVersionIncompatibleException(clientVersion, minimumVersion, serverVersion);
         }
 
-        response.EnsureSuccessStatusCode();
+        if (!response.IsSuccessStatusCode)
+            throw await BinStashApiException.FromResponseAsync(response);
     }
 
     private async Task<T?> GetAsync<T>(string path, JsonTypeInfo<T> typeInfo)

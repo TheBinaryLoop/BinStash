@@ -63,6 +63,16 @@ public sealed class RateLimitingSettings
     /// per-session quota check.
     /// </summary>
     public RateLimitWindow IngestSessionCreation { get; set; } = new() { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) };
+
+    /// <summary>
+    /// The SSO completion step (<c>/api/auth/sso/complete</c>), where the IdP round trip lands and
+    /// the account is resolved — and possibly provisioned. Its own budget, and a generous one: it
+    /// does nothing without the external cookie a completed IdP login produces, so a legitimate
+    /// caller only reaches it once per login, and sharing <see cref="Authentication"/> would throw
+    /// away logins the user has just completed at the IdP. It still needs a ceiling, because each
+    /// call does account lookups and may create an account.
+    /// </summary>
+    public RateLimitWindow SsoCompletion { get; set; } = new() { PermitLimit = 60, Window = TimeSpan.FromMinutes(1) };
 }
 
 /// <summary>A fixed window: at most <see cref="PermitLimit"/> requests per <see cref="Window"/>.</summary>

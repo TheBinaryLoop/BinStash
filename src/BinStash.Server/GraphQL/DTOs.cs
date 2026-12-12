@@ -13,6 +13,8 @@
 //      You should have received a copy of the GNU Affero General Public License
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using BinStash.Core.Entities;
+
 namespace BinStash.Server.GraphQL;
 
 public sealed class RepositoryGql
@@ -142,6 +144,9 @@ public sealed class ServiceAccountGql
     public required Guid Id { get; init; }
     public required string Name { get; init; }
     public DateTimeOffset CreatedAt { get; init; }
+
+    /// <summary>A disabled service account's API keys are all refused.</summary>
+    public bool IsDisabled { get; init; }
 }
 
 public sealed class UserGql
@@ -154,6 +159,23 @@ public sealed class UserGql
     // TODO: List of all roles for this user (instance and tenant)
     public required bool IsEmailVerified { get; init; }
     public required bool IsOnboardingCompleted { get; init; }
+
+    /// <summary>Whether the account may sign in at all; see <see cref="UserStatus"/>.</summary>
+    public required UserStatus Status { get; init; }
+}
+
+/// <summary>
+/// The outcome of an instance admin setting a password on an account (on creation or reset).
+/// </summary>
+public sealed class AdminUserPasswordResultGql
+{
+    public required UserGql User { get; init; }
+
+    /// <summary>
+    /// The password the server generated, when the admin did not supply one. Returned exactly
+    /// once, here: it is not stored in clear text anywhere and cannot be retrieved again.
+    /// </summary>
+    public string? GeneratedPassword { get; init; }
 }
 
 public sealed class TenantGql
@@ -321,6 +343,30 @@ public sealed class BackgroundJobGql
 
     /// <summary>Progress data for <c>ChunkStoreGc</c> jobs.</summary>
     public GcJobProgressGql? GcProgress { get; init; }
+
+    /// <summary>Progress data for <c>ChunkStoreVerify</c> jobs. The findings, affected releases and what to do are in <see cref="ErrorDetails"/>.</summary>
+    public VerifyJobProgressGql? VerifyProgress { get; init; }
+}
+
+/// <summary>Progress of a chunk-store verification (see <c>ChunkStoreVerifyProgressData</c>). The store is never modified; catalogue rows of damaged objects are removed.</summary>
+public sealed class VerifyJobProgressGql
+{
+    /// <summary><c>Pending</c>, <c>Packs</c> (scanning every pack entry), <c>Releases</c> (mapping bad objects to releases), <c>Catalogue</c> (removing the rows of damaged objects) or <c>Completed</c>.</summary>
+    public required string Phase { get; init; }
+    public int TotalBuckets { get; init; }
+    public int ProcessedBuckets { get; init; }
+    public int BucketsWithFindings { get; init; }
+    public long EntriesVerified { get; init; }
+    public long BytesVerified { get; init; }
+    public int Findings { get; init; }
+    public int BadObjects { get; init; }
+    public int TotalReleases { get; init; }
+    public int CheckedReleases { get; init; }
+    public int AffectedReleases { get; init; }
+    public int MissingChunks { get; init; }
+
+    /// <summary>Catalogue rows removed for objects proven missing or damaged; republishing the affected releases repairs them.</summary>
+    public int CatalogueRowsRemoved { get; init; }
 }
 
 public sealed class SendTestEmailResultGql

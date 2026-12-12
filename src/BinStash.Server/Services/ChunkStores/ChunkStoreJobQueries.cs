@@ -24,10 +24,9 @@ namespace BinStash.Server.Services.ChunkStores;
 ///
 /// <para>
 /// Which store a job targets lives inside its JSON <see cref="BackgroundJob.JobData"/> rather
-/// than in a column, so every caller has to match on the serialized payload. Doing that in one
-/// place keeps the operator-triggered path and the scheduler from drifting apart on what counts
-/// as "already busy" — a disagreement there would let two collections, or a collection and a
-/// rebuild, run over the same store.
+/// than in a column, so every caller has to match on the serialized payload. Whether a store is
+/// busy — which maintenance jobs exclude each other — is decided by
+/// <see cref="ChunkStoreJobGate"/>, not here.
 /// </para>
 /// </summary>
 public static class ChunkStoreJobQueries
@@ -63,27 +62,6 @@ public static class ChunkStoreJobQueries
     private static string ChunkStoreIdPattern(Guid chunkStoreId)
         => $$"""{"ChunkStoreId":"{{chunkStoreId}}"}""";
 
-    /// <summary>
-    /// True when a collection or a rebuild is already queued or running for this store.
-    ///
-    /// <para>
-    /// The two are mutually exclusive, not just self-exclusive: a rebuild tears down the bucket
-    /// indexes and recreates them, and a collection reads those same indexes to decide what to
-    /// destroy. Overlapping them would mean deciding against an index that is being replaced.
-    /// </para>
-    /// </summary>
-    public static async Task<bool> HasActiveMaintenanceJobAsync(
-        BinStashDbContext db, Guid chunkStoreId, CancellationToken ct)
-    {
-        var pattern = ChunkStoreIdPattern(chunkStoreId);
-
-        return await db.BackgroundJobs
-            .AsNoTracking()
-            .AnyAsync(j => (j.JobType == BackgroundJobTypes.ChunkStoreGc || j.JobType == BackgroundJobTypes.ChunkStoreRebuild)
-                           && (j.Status == BackgroundJobStatus.Pending || j.Status == BackgroundJobStatus.Running)
-                           && j.JobData != null
-                           && EF.Functions.JsonContains(j.JobData, pattern), ct);
-    }
 
     /// <summary>
     /// When collection last <em>started</em> on this store, or null if it never has.

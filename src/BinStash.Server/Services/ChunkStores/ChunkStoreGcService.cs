@@ -22,10 +22,12 @@ using BinStash.Core.Storage;
 using BinStash.Core.Storage.Gc;
 using BinStash.Infrastructure.Data;
 using BinStash.Infrastructure.Storage.FileDefinition;
+using BinStash.Server.Services.Ingest;
 using BinStash.Server.Services.Reachability;
 using BinStash.Server.Services.ReleaseUpgrade;
 using HotChocolate.Subscriptions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
 namespace BinStash.Server.Services.ChunkStores;
@@ -44,14 +46,21 @@ public sealed class GcAbortedException : Exception
 /// <para>
 /// The store is content-addressed and deduplicated across tenants, so nothing local tells you
 /// whether a chunk is still needed — only a walk of every release that could reach it does.
-/// That walk necessarily races the ingest traffic it is walking. Three mechanisms, none of
-/// which requires taking the store offline or holding a global lock, make the race safe:
+/// That walk necessarily races the ingest traffic it is walking. The mechanisms below make the
+/// race safe without taking the store offline; the only lock is <see cref="GcIngestCoordinator"/>'s
+/// per-store gate, held exclusively for one bucket's decision at a time (audit F07, F09):
 /// </para>
 /// <list type="number">
 ///   <item>
-///     <strong>Watermarks.</strong> Each bucket's append position is captured before marking
-///     starts. Anything stored at or beyond it is newer than the run's view of the world and is
-///     never a candidate, so an ingest that lands mid-run cannot be collected by it.
+///     <strong>Watermarks.</strong> Each bucket's packs and their lengths are captured before
+///     marking starts. Anything stored beyond them is newer than the run's view of the world and is
+///     never a candidate, so an ingest that lands mid-run cannot be collected by it (F08).
+///   </item>
+///   <item>
+///     <strong>Late roots.</strong> Releases finalized after the mark phase read the release list
+///     register what they name; the sweep and the reclaim never act on a registered or marked
+///     object, and the reclaim condemns its entries before compacting so a re-upload stores a
+///     fresh copy.
 ///   </item>
 ///   <item>
 ///     <strong>Reversible quarantine.</strong> The sweep does not delete; it moves objects to a
@@ -103,18 +112,37 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
     private readonly IOptions<GarbageCollectionOptions> _options;
     private readonly ITopicEventSender _eventSender;
     private readonly ILogger<ChunkStoreGcService> _logger;
+    private readonly GcIngestCoordinator _coordinator;
+    private readonly TimeProvider _time;
 
     public ChunkStoreGcService(
         IServiceProvider services,
         IOptions<GarbageCollectionOptions> options,
         ITopicEventSender eventSender,
-        ILogger<ChunkStoreGcService> logger)
+        ILogger<ChunkStoreGcService> logger,
+        GcIngestCoordinator coordinator,
+        TimeProvider? timeProvider = null)
     {
         _services = services;
         _options = options;
         _eventSender = eventSender;
         _logger = logger;
+        _coordinator = coordinator;
+        _time = timeProvider ?? TimeProvider.System;
     }
+
+    /// <summary>
+    /// Test seam: awaited at the points where a run's decisions can race ingest — after the mark
+    /// phase read the release list (<see cref="GcPhasePoint.AfterReleaseListRead"/>), after the
+    /// sweep (<see cref="GcPhasePoint.AfterSweep"/>), before a bucket's reclaim decision
+    /// (<see cref="GcPhasePoint.BeforeReclaimDecision"/>) and after it, once its gate is released
+    /// and before the compaction (<see cref="GcPhasePoint.BeforeCompaction"/>). Never set in
+    /// production; lets tests interleave ingest deterministically, with barriers instead of sleeps.
+    /// </summary>
+    internal Func<GcPhasePoint, GcBucketId?, Task>? PhaseHook { get; set; }
+
+    private Task HookAsync(GcPhasePoint point, GcBucketId? bucket = null)
+        => PhaseHook is { } hook ? hook(point, bucket) : Task.CompletedTask;
 
     public async Task ExecuteAsync(Guid jobId, CancellationToken cancellationToken)
     {
@@ -160,9 +188,23 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             return;
         }
 
-        var options = BuildOptions(jobData);
+        GarbageCollectionOptions options;
+        try
+        {
+            options = BuildOptions(jobData);
+        }
+        catch (ArgumentException ex)
+        {
+            // Refused before anything ran. Failing the job (rather than throwing out of here) is
+            // what keeps it from staying Pending, which would block every later maintenance job
+            // on the store and re-queue it on every restart.
+            await FailAsync(db, job, jobData, progress, $"Invalid garbage-collection settings: {ex.Message}", cancellationToken);
+            _logger.LogError("GC job {JobId} refused: {Reason}", jobId, ex.Message);
+            return;
+        }
+
         var runId = job.Id;
-        var startedAt = DateTimeOffset.UtcNow;
+        var startedAt = _time.GetUtcNow();
 
         var spillRoot = System.IO.Path.Combine(collector.WorkingDirectory, $"run-{runId:N}");
         using var marks = new GcMarkSet(spillRoot);
@@ -174,11 +216,17 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         await db.SaveChangesAsync(cancellationToken);
         await BroadcastAsync(job, jobData, progress, cancellationToken);
 
-        var ctx = new GcRunContext(db, job, jobData, progress, store.Id, storage, collector, options, runId, startedAt);
+        GcRunRoots? lateRoots = null;
 
         try
         {
-            var watermarks = await SnapshotWatermarksAsync(ctx, cancellationToken);
+            var watermarks = await SnapshotWatermarksAsync(
+                new GcRunContext(db, job, jobData, progress, store.Id, storage, collector, options, runId, startedAt, null!), cancellationToken);
+
+            // Registered before the release list is read: every finalize from here on registers the
+            // objects its release names with this run, and those in flight right now are copied in.
+            lateRoots = await _coordinator.StartRunAsync(store.Id, cancellationToken);
+            var ctx = new GcRunContext(db, job, jobData, progress, store.Id, storage, collector, options, runId, startedAt, lateRoots);
 
             // Each transition is announced as it happens rather than at the next interval. The
             // previous phase's counters stop meaning anything the moment the phase changes, so a
@@ -195,18 +243,21 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
 
             await SweepAsync(ctx, marks, watermarks, cancellationToken);
             await SweepReleasePackagesAsync(ctx, releaseHashes, cancellationToken);
+            await HookAsync(GcPhasePoint.AfterSweep);
 
-            if (!options.SkipReclaim && !options.DryRun)
+            if (!options.SkipReclaim)
             {
+                // A dry run walks the same decisions without making them, so it reports what a
+                // real run would reclaim (counted as reclaimed, like quarantine is counted).
                 ctx.Progress.Phase = ChunkStoreGcPhases.Reclaim;
                 await PersistProgressAsync(ctx, cancellationToken);
 
-                await ReclaimAsync(ctx, cancellationToken);
+                await ReclaimAsync(ctx, marks, cancellationToken);
             }
 
             progress.Phase = ChunkStoreGcPhases.Completed;
             job.Status = BackgroundJobStatus.Completed;
-            job.CompletedAt = DateTimeOffset.UtcNow;
+            job.CompletedAt = _time.GetUtcNow();
             job.ProgressData = JsonSerializer.Serialize(progress);
 
             // Same re-attach as PersistProgressAsync, and this is the one that matters most: a
@@ -248,7 +299,8 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         catch (GcAbortedException ex)
         {
             // A deliberate abort: the run could not establish what is reachable, so continuing
-            // would mean guessing. Nothing has been quarantined or deleted at this point.
+            // would mean guessing. Aborts happen in the mark phase, before anything is quarantined
+            // or deleted.
             await FailAsync(db, job, jobData, progress, ex.Message, CancellationToken.None);
             _logger.LogError("GC job {JobId} aborted without collecting: {Reason}", jobId, ex.Message);
         }
@@ -259,6 +311,8 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         }
         finally
         {
+            if (lateRoots is not null)
+                _coordinator.EndRun(lateRoots);
             marks.DeleteSpillFiles();
         }
     }
@@ -274,24 +328,32 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         IChunkStoreGarbageCollector Collector,
         GarbageCollectionOptions Options,
         Guid RunId,
-        DateTimeOffset StartedAt);
+        DateTimeOffset StartedAt,
+        GcRunRoots LateRoots);
 
-    private GarbageCollectionOptions BuildOptions(ChunkStoreGcJobData jobData)
+    /// <summary>
+    /// The run's settings: every configured value, with the three per-run ones (retention
+    /// override, dry run, quarantine only) taken from the job.
+    /// </summary>
+    /// <remarks>
+    /// Copies the whole configuration rather than a hand-picked list. The list used to omit the
+    /// compaction byte budget, the free-space reserve, the merge thresholds and sealing, so the
+    /// settings an operator configured for those had no effect at all (audit F21).
+    /// </remarks>
+    /// <exception cref="ArgumentException">A value would make the run unsafe, e.g. a retention below the floor.</exception>
+    internal GarbageCollectionOptions BuildOptions(ChunkStoreGcJobData jobData)
     {
-        var configured = _options.Value;
+        var options = _options.Value.Clone();
 
-        var options = new GarbageCollectionOptions
+        if (jobData.RetentionHoursOverride is { } hours)
         {
-            RetentionWindow = jobData.RetentionHoursOverride is { } hours
-                ? TimeSpan.FromHours(hours)
-                : configured.RetentionWindow,
-            ObsoletePackDrainWindow = configured.ObsoletePackDrainWindow,
-            MinimumPackGarbageRatio = configured.MinimumPackGarbageRatio,
-            MaxPacksToCompactPerRun = configured.MaxPacksToCompactPerRun,
-            BucketConcurrency = configured.BucketConcurrency,
-            DryRun = jobData.DryRun,
-            SkipReclaim = jobData.SkipReclaim
-        };
+            if (double.IsNaN(hours) || double.IsInfinity(hours) || hours > TimeSpan.MaxValue.TotalHours)
+                throw new ArgumentOutOfRangeException(nameof(jobData.RetentionHoursOverride), "Retention hours must be a finite number.");
+            options.RetentionWindow = TimeSpan.FromHours(hours);
+        }
+
+        options.DryRun = jobData.DryRun;
+        options.SkipReclaim = jobData.SkipReclaim;
 
         options.Validate();
         return options;
@@ -357,13 +419,57 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
     /// </para>
     /// </summary>
     /// <returns>The set of release-package hashes that are still referenced by a release row.</returns>
+    /// <summary>How many broken releases are spelled out in a failure report; the rest are counted.</summary>
+    private const int MaxUnreadableReleasesReported = 20;
+
+    /// <summary>
+    /// Refuses the run when any release could not be walked.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A release whose definition is missing (a crash lost it), corrupt (it fails its content
+    /// hash) or undecodable references an unknown set of objects. There is no conservative
+    /// partial answer: "keep whatever it might reference" is every object in the store, so the
+    /// only safe outcome is to collect nothing on this store. Other stores have their own runs and
+    /// are unaffected.
+    /// </para>
+    /// <para>
+    /// The run fails loudly (job status <c>Failed</c>, an error log per release, and one
+    /// operator-facing message listing them) rather than skipping the release quietly, because a
+    /// quietly skipped release is a release whose content the next run would delete.
+    /// </para>
+    /// </remarks>
+    internal static void ThrowIfUnreadableReleases(IReadOnlyList<string> unreadable)
+    {
+        if (unreadable.Count == 0)
+            return;
+
+        var listed = string.Join(" | ", unreadable.Take(MaxUnreadableReleasesReported));
+        var more = unreadable.Count > MaxUnreadableReleasesReported
+            ? $" (and {unreadable.Count - MaxUnreadableReleasesReported} more)"
+            : "";
+
+        throw new GcAbortedException(
+            $"{unreadable.Count} release(s) could not be walked, so what they reference is unknown: {listed}{more}. " +
+            "Refusing to collect anything on this chunk store: every object those releases reach would be " +
+            "treated as unreachable. Restore or repair their release definitions first.");
+    }
+
     private async Task<HashSet<string>> MarkAsync(GcRunContext ctx, GcMarkSet marks, CancellationToken ct)
     {
         var releases = await ReleaseRootQueries.ForChunkStore(ctx.Db, ctx.ChunkStoreId).ToListAsync(ct);
+        await HookAsync(GcPhasePoint.AfterReleaseListRead);
         var walker = new ReleaseReachabilityWalker(ctx.Storage, ctx.Collector);
 
         ctx.Progress.TotalReleases = releases.Count;
         var referencedPackages = new HashSet<string>(releases.Count, StringComparer.OrdinalIgnoreCase);
+
+        // Releases whose definition is missing, corrupt or undecodable. What such a release
+        // references is unknowable, so nothing can be proven unreachable and the run must not
+        // collect anything (see ThrowIfUnreadableReleases). The walk still visits every other
+        // release first, so the one failure report names every broken release at once instead
+        // of one per run.
+        var unreadable = new List<string>();
 
         // ---- Pass 1: releases -> file definitions -------------------------
         foreach (var release in releases)
@@ -380,9 +486,10 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             }
             catch (ReachabilityAbortedException ex)
             {
-                throw new GcAbortedException(
-                    $"{ex.Message} Refusing to collect: every object that release reaches would be " +
-                    "treated as unreachable. Repair or remove the release first.");
+                _logger.LogError("GC run {RunId}: release {Release} cannot be walked: {Reason}",
+                    ctx.RunId, release.Describe(), ex.Message);
+                unreadable.Add(ex.Message);
+                continue;
             }
 
             foreach (var fileHash in fileHashes)
@@ -396,6 +503,8 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
                 await PersistProgressAsync(ctx, ct);
             }
         }
+
+        ThrowIfUnreadableReleases(unreadable);
 
         marks.Flush();
 
@@ -507,12 +616,37 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             {
                 if (ctx.Options.DryRun)
                 {
+                    candidates.RemoveAll(c => ctx.LateRoots.Contains(bucket.Category, c.Hash));
+
+                    // A real run skips objects an earlier run already quarantined; so must the report.
+                    var hashes = candidates.Select(static c => c.Hash).ToList();
+                    var already = new HashSet<Hash32>();
+                    foreach (var batch in hashes.Chunk(DbBatchSize))
+                    {
+                        var list = batch.ToList();
+                        already.UnionWith(await ctx.Db.ChunkStoreGcTombstones
+                            .Where(t => t.ChunkStoreId == ctx.ChunkStoreId && t.Category == bucket.Category && list.Contains(t.Checksum))
+                            .Select(t => t.Checksum)
+                            .ToListAsync(ct));
+                    }
+
+                    candidates.RemoveAll(c => already.Contains(c.Hash));
                     ctx.Progress.QuarantinedObjects += candidates.Count;
                     ctx.Progress.QuarantinedBytes += candidates.Sum(static c => (long)c.Length);
                 }
                 else
                 {
-                    await QuarantineAsync(ctx, bucket, candidates, ct);
+                    // The decision and its writes happen with no ingest step in flight (F07, F09).
+                    // Objects a release finalized since the mark phase names are registered as late
+                    // roots before that finalize lifts any quarantine: either they are registered
+                    // now and excluded here, or they register after this section and the finalize's
+                    // resurrection lifts what this section quarantined.
+                    await using (await _coordinator.EnterCollectorSectionAsync(ctx.ChunkStoreId, ct))
+                    {
+                        candidates.RemoveAll(c => ctx.LateRoots.Contains(bucket.Category, c.Hash));
+                        if (candidates.Count > 0)
+                            await QuarantineAsync(ctx, bucket, candidates, ct);
+                    }
                 }
             }
 
@@ -535,7 +669,7 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
     private async Task QuarantineAsync(
         GcRunContext ctx, GcBucketId bucket, List<GcObjectRef> candidates, CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = _time.GetUtcNow();
         var eligibleAt = now + ctx.Options.RetentionWindow;
 
         foreach (var batch in candidates.Chunk(DbBatchSize))
@@ -609,17 +743,32 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             var toHide = newTombstones.Select(static t => t.Checksum).ToList();
 
             if (bucket.Category == GcObjectCategory.Chunk)
-            {
-                await ctx.Db.Chunks
-                    .Where(c => c.ChunkStoreId == ctx.ChunkStoreId && toHide.Contains(c.Checksum))
-                    .ExecuteDeleteAsync(ct);
-            }
+                await CatalogueRows.ForgetChunksAsync(ctx.Db, ctx.ChunkStoreId, toHide, ct);
             else
+                await CatalogueRows.ForgetFileDefinitionsAsync(ctx.Db, ctx.ChunkStoreId, toHide, ct);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the tombstones of <paramref name="hashes"/>. Set-based on a relational database,
+    /// row by row elsewhere (the in-memory test provider has no bulk delete).
+    /// </summary>
+    private static async Task DeleteTombstonesAsync(GcRunContext ctx, GcObjectCategory category, IReadOnlyCollection<Hash32> hashes, CancellationToken ct)
+    {
+        foreach (var batch in hashes.Chunk(DbBatchSize))
+        {
+            var list = batch.ToList();
+            var query = ctx.Db.ChunkStoreGcTombstones
+                .Where(t => t.ChunkStoreId == ctx.ChunkStoreId && t.Category == category && list.Contains(t.Checksum));
+
+            if (ctx.Db.Database.IsRelational())
             {
-                await ctx.Db.FileDefinitions
-                    .Where(f => f.ChunkStoreId == ctx.ChunkStoreId && toHide.Contains(f.Checksum))
-                    .ExecuteDeleteAsync(ct);
+                await query.ExecuteDeleteAsync(ct);
+                continue;
             }
+
+            ctx.Db.ChunkStoreGcTombstones.RemoveRange(await query.ToListAsync(ct));
+            await ctx.Db.SaveChangesAsync(ct);
         }
     }
 
@@ -642,7 +791,9 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         {
             ct.ThrowIfCancellationRequested();
 
-            if (referenced.Contains(package.HashHex) || package.LastWriteUtc > cutoff)
+            // A package a finalize registered is about to be named by a release row; its age is
+            // normally protection enough, the registration makes it independent of the clock.
+            if (referenced.Contains(package.HashHex) || package.LastWriteUtc > cutoff || ctx.LateRoots.ContainsReleasePackage(package.HashHex))
                 continue;
 
             ctx.Progress.QuarantinedObjects++;
@@ -678,12 +829,13 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
     /// See <see cref="ComputeReclaimBarrierAsync"/>.
     /// </para>
     /// </summary>
-    private async Task ReclaimAsync(GcRunContext ctx, CancellationToken ct)
+    private async Task ReclaimAsync(GcRunContext ctx, GcMarkSet marks, CancellationToken ct)
     {
         var warnings = new List<string>();
-        var now = DateTimeOffset.UtcNow;
+        var now = _time.GetUtcNow();
         var barrier = await ComputeReclaimBarrierAsync(ctx, now, ct);
         var budget = CreateCompactionBudget(ctx);
+        var dryRun = ctx.Options.DryRun;
 
         var buckets = await ctx.Db.ChunkStoreGcTombstones
             .Where(t => t.ChunkStoreId == ctx.ChunkStoreId && t.EligibleAt <= now && t.QuarantinedAt < barrier)
@@ -696,88 +848,169 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             ct.ThrowIfCancellationRequested();
 
             var bucket = new GcBucketId(bucketKey.Category, bucketKey.BucketPrefix);
+            await HookAsync(GcPhasePoint.BeforeReclaimDecision, bucket);
 
-            var tombstones = await ctx.Db.ChunkStoreGcTombstones
-                .Where(t => t.ChunkStoreId == ctx.ChunkStoreId
-                            && t.Category == bucketKey.Category
-                            && t.BucketPrefix == bucketKey.BucketPrefix
-                            && t.EligibleAt <= now
-                            && t.QuarantinedAt < barrier)
-                .ToListAsync(ct);
+            // Reachable per this run's mark phase. A tombstone on a marked object is the mark of a
+            // decision an earlier run got wrong — before F07 was closed, a release committed during
+            // a run's mark phase had its objects quarantined — and must be lifted, never acted on.
+            var marked = marks.LoadBucket(bucket);
 
-            if (tombstones.Count == 0)
-                continue;
+            IGcReclaimReservation reservation;
+            List<GcObjectRef> doomed;
 
-            // Belt and braces against a resurrection that raced this query: a live catalogue row
-            // means something depends on the object, whatever its tombstone says.
-            var hashes = tombstones.Select(static t => t.Checksum).ToList();
-            var live = bucketKey.Category == GcObjectCategory.Chunk
-                ? await ctx.Db.Chunks
-                    .Where(c => c.ChunkStoreId == ctx.ChunkStoreId && hashes.Contains(c.Checksum))
-                    .Select(c => c.Checksum)
-                    .ToHashSetAsync(ct)
-                : await ctx.Db.FileDefinitions
-                    .Where(f => f.ChunkStoreId == ctx.ChunkStoreId && hashes.Contains(f.Checksum))
-                    .Select(f => f.Checksum)
-                    .ToHashSetAsync(ct);
-
-            var doomed = tombstones
-                .Where(t => !live.Contains(t.Checksum))
-                .Select(static t => new GcObjectRef(t.Checksum, t.PackFileNo, t.PackOffset, t.PackLength))
-                .ToList();
-
-            if (live.Count > 0)
+            // The decision is made with no ingest step in flight: every store write whose row is
+            // still to come has committed (so its row is seen as live below), and every later one
+            // finds the condemned entries absent and stores a fresh copy (F09). A finalize that
+            // registers after this section finds them absent too and refuses, so the client
+            // uploads them again; one that registered before is excluded here.
+            await using (await _coordinator.EnterCollectorSectionAsync(ctx.ChunkStoreId, ct))
             {
-                ctx.Progress.ResurrectedObjects += live.Count;
-
-                // The object is back in use; its tombstone is stale and would otherwise keep
-                // pointing the next run at bytes it must not touch.
-                var revived = live.ToList();
-                await ctx.Db.ChunkStoreGcTombstones
+                var tombstones = await ctx.Db.ChunkStoreGcTombstones
+                    .AsNoTracking()
                     .Where(t => t.ChunkStoreId == ctx.ChunkStoreId
                                 && t.Category == bucketKey.Category
-                                && revived.Contains(t.Checksum))
-                    .ExecuteDeleteAsync(ct);
-            }
+                                && t.BucketPrefix == bucketKey.BucketPrefix
+                                && t.EligibleAt <= now
+                                && t.QuarantinedAt < barrier)
+                    .ToListAsync(ct);
 
-            if (doomed.Count == 0)
-                continue;
+                if (tombstones.Count == 0)
+                    continue;
 
-            var result = await ctx.Collector.ReclaimAsync(bucket, doomed, ctx.Options, budget, ct);
+                // Reachable after all: marked by this run, or named by a release finalized since.
+                // Liveness is decided by the release graph, not by the catalogue row, so an object
+                // a release needs is kept whether or not it still has a row.
+                var reachable = tombstones
+                    .Where(t => marked.Contains(t.Checksum) || ctx.LateRoots.Contains(bucketKey.Category, t.Checksum))
+                    .ToList();
 
-            foreach (var warning in result.Warnings)
-            {
-                _logger.LogWarning("GC job {JobId}: {Warning}", ctx.Job.Id, warning);
-                warnings.Add(warning);
-            }
+                // Belt and braces against a resurrection that raced this query: a live catalogue
+                // row means something depends on the object, whatever its tombstone says.
+                var hashes = tombstones.Select(static t => t.Checksum).ToList();
+                var live = await LiveRowsAsync(ctx, bucketKey.Category, hashes, ct);
 
-            // Deferral is the difference between "nothing to collect" and "blocked", so it is
-            // recorded whether or not the pass also managed to reclaim something.
-            ctx.Progress.DeferredObjects += result.DeferredObjects;
-            ctx.Progress.PacksSealed += result.PacksSealed;
+                var keep = reachable.Select(static t => t.Checksum).ToHashSet();
+                keep.UnionWith(live);
 
-            if (result.ReclaimedHashes.Count > 0)
-            {
-                ctx.Progress.ReclaimedObjects += result.ReclaimedHashes.Count;
-                ctx.Progress.ReclaimedBytes += result.ReclaimedBytes;
-                ctx.Progress.PacksCompacted += result.PacksCompacted + result.PacksRetired;
-
-                // Only tombstones whose bytes are actually gone are cleared. Objects the
-                // collector deferred — typically because they sit in the pack the bucket is
-                // still appending to — keep theirs and are picked up by a later run.
-                foreach (var batch in result.ReclaimedHashes.Chunk(DbBatchSize))
+                if (keep.Count > 0)
                 {
-                    var gone = batch.ToList();
-                    await ctx.Db.ChunkStoreGcTombstones
-                        .Where(t => t.ChunkStoreId == ctx.ChunkStoreId
-                                    && t.Category == bucketKey.Category
-                                    && gone.Contains(t.Checksum))
-                        .ExecuteDeleteAsync(ct);
+                    ctx.Progress.ResurrectedObjects += keep.Count;
+
+                    if (!dryRun)
+                    {
+                        if (reachable.Count > 0)
+                        {
+                            _logger.LogWarning(
+                                "GC job {JobId}: {Count} quarantined object(s) in {Bucket} are reachable from a release; their quarantine is lifted instead of reclaiming them",
+                                ctx.Job.Id, reachable.Count, bucket);
+
+                            // The row a reachable object lost to quarantine is restored the way a
+                            // finalize restores it, so the catalogue and diff downloads see it again.
+                            var quarantine = new GcQuarantineService(ctx.Db, NullLogger<GcQuarantineService>.Instance, _coordinator);
+                            await quarantine.ResurrectAsync(ctx.ChunkStoreId, bucketKey.Category,
+                                reachable.Select(static t => t.Checksum).ToList(), ct);
+
+                            // A finalize resurrecting the same objects does not take the gate, so the
+                            // tombstones go with the set-based delete below (no concurrency check) and
+                            // the rows with the conflict-tolerant insert.
+                            foreach (var entry in ctx.Db.ChangeTracker.Entries<ChunkStoreGcTombstone>().ToList())
+                                entry.State = EntityState.Detached;
+
+                            if (bucketKey.Category == GcObjectCategory.Chunk)
+                                await CatalogueRows.SaveWithChunkRowsAsync(ctx.Db, [], ct);
+                            else
+                                await CatalogueRows.SaveWithFileDefinitionRowsAsync(ctx.Db, [], ct);
+                            ctx.Db.ChangeTracker.Clear();
+                        }
+
+                        // The object is back in use; its tombstone is stale and would otherwise keep
+                        // pointing the next run at bytes it must not touch.
+                        await DeleteTombstonesAsync(ctx, bucketKey.Category, keep, ct);
+                    }
+                }
+
+                var candidates = hashes.Where(h => !keep.Contains(h)).ToList();
+                if (candidates.Count == 0)
+                    continue;
+
+                if (dryRun)
+                {
+                    // What a real run would condemn. Whether compaction then gets to drop it
+                    // (ratio, budget, append pack) is not simulated.
+                    var byHash = tombstones.ToDictionary(static t => t.Checksum);
+                    ctx.Progress.ReclaimedObjects += candidates.Count;
+                    ctx.Progress.ReclaimedBytes += candidates.Sum(h => (long)byHash[h].PackLength);
+                    continue;
+                }
+
+                reservation = await ctx.Collector.ReserveForReclaimAsync(bucket, candidates, ct);
+                doomed = reservation.Doomed.ToList();
+
+                // Tombstones of objects the index no longer resolves (a run that died between
+                // compacting and clearing its tombstones): the bytes are already gone, only the
+                // database record is left to tidy.
+                if (reservation.NotIndexed.Count > 0)
+                {
+                    try
+                    {
+                        await DeleteTombstonesAsync(ctx, bucketKey.Category, reservation.NotIndexed, ct);
+                    }
+                    catch
+                    {
+                        // Never leave entries condemned (and the handler leased) past a failure.
+                        await reservation.DisposeAsync();
+                        throw;
+                    }
+
+                    ctx.Progress.ReclaimedObjects += reservation.NotIndexed.Count;
+                }
+            }
+
+            await using (reservation)
+            {
+                if (doomed.Count == 0)
+                    continue;
+
+                await HookAsync(GcPhasePoint.BeforeCompaction, bucket);
+
+                var result = await reservation.ReclaimAsync(ctx.Options, budget, ct);
+
+                foreach (var warning in result.Warnings)
+                {
+                    _logger.LogWarning("GC job {JobId}: {Warning}", ctx.Job.Id, warning);
+                    warnings.Add(warning);
+                }
+
+                // Deferral is the difference between "nothing to collect" and "blocked", so it is
+                // recorded whether or not the pass also managed to reclaim something.
+                ctx.Progress.DeferredObjects += result.DeferredObjects;
+                ctx.Progress.PacksSealed += result.PacksSealed;
+
+                if (result.ReclaimedHashes.Count > 0)
+                {
+                    ctx.Progress.ReclaimedObjects += result.ReclaimedHashes.Count;
+                    ctx.Progress.ReclaimedBytes += result.ReclaimedBytes;
+                    ctx.Progress.PacksCompacted += result.PacksCompacted + result.PacksRetired;
+
+                    // Only tombstones whose bytes are actually gone are cleared. Objects the
+                    // collector deferred — typically because they sit in the pack the bucket is
+                    // still appending to — keep theirs and are picked up by a later run. An object
+                    // re-uploaded during the compaction got a fresh copy and is not in this list.
+                    await DeleteTombstonesAsync(ctx, bucketKey.Category, result.ReclaimedHashes, ct);
                 }
             }
 
             ctx.Db.ChangeTracker.Clear();
             await PersistProgressAsync(ctx, ct);
+        }
+
+        if (dryRun)
+        {
+            _logger.LogInformation(
+                "GC job {JobId} [DRY RUN]: would reclaim {Objects} object(s) ({Bytes} B) whose quarantine has expired",
+                ctx.Job.Id, ctx.Progress.ReclaimedObjects, ctx.Progress.ReclaimedBytes);
+            await PersistProgressAsync(ctx, ct);
+            return;
         }
 
         if (budget.IsExhausted)
@@ -796,6 +1029,15 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         ctx.Progress.PacksDeleted += purge.PacksDeleted;
         ctx.Progress.PackBytesDeleted += purge.BytesFreed;
 
+        // A degraded bucket's index is known to be incomplete, so the handler refused to purge it.
+        // Say so on the run: the space it holds stays occupied until an index rebuild clears it.
+        foreach (var bucket in purge.RefusedBuckets)
+        {
+            var warning = $"{bucket}: pack purge refused because the bucket is degraded (index incomplete); run a chunk-store rebuild";
+            _logger.LogError("GC job {JobId}: {Warning}", ctx.Job.Id, warning);
+            warnings.Add(warning);
+        }
+
         // A completed run that could not rewrite some packs is still a success — but silently
         // succeeding while freeing nothing is exactly how a broken store stays broken.
         if (warnings.Count > 0)
@@ -806,6 +1048,27 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
         }
 
         await PersistProgressAsync(ctx, ct);
+    }
+
+    private static async Task<HashSet<Hash32>> LiveRowsAsync(GcRunContext ctx, GcObjectCategory category, List<Hash32> hashes, CancellationToken ct)
+    {
+        var live = new HashSet<Hash32>();
+        foreach (var batch in hashes.Chunk(DbBatchSize))
+        {
+            var list = batch.ToList();
+            var found = category == GcObjectCategory.Chunk
+                ? await ctx.Db.Chunks
+                    .Where(c => c.ChunkStoreId == ctx.ChunkStoreId && list.Contains(c.Checksum))
+                    .Select(c => c.Checksum)
+                    .ToListAsync(ct)
+                : await ctx.Db.FileDefinitions
+                    .Where(f => f.ChunkStoreId == ctx.ChunkStoreId && list.Contains(f.Checksum))
+                    .Select(f => f.Checksum)
+                    .ToListAsync(ct);
+            live.UnionWith(found);
+        }
+
+        return live;
     }
 
     /// <summary>
@@ -957,4 +1220,13 @@ public sealed class ChunkStoreGcService : IChunkStoreGcService
             _logger.LogWarning(ex, "Failed to broadcast progress for GC job {JobId}", job.Id);
         }
     }
+}
+
+/// <summary>Points in a run at which <see cref="ChunkStoreGcService.PhaseHook"/> is awaited.</summary>
+internal enum GcPhasePoint
+{
+    AfterReleaseListRead,
+    AfterSweep,
+    BeforeReclaimDecision,
+    BeforeCompaction
 }

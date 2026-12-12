@@ -32,6 +32,7 @@ public static class RateLimitPolicies
     public const string Authentication = "auth";
     public const string EmailDispatch = "email-dispatch";
     public const string IngestSessionCreation = "ingest-session-create";
+    public const string SsoCompletion = "sso-complete";
 }
 
 public static class RateLimitingExtensions
@@ -56,6 +57,7 @@ public static class RateLimitingExtensions
             AddFixedWindowPolicy(options, RateLimitPolicies.Authentication, settings.Enabled, settings.Authentication);
             AddFixedWindowPolicy(options, RateLimitPolicies.EmailDispatch, settings.Enabled, settings.EmailDispatch);
             AddFixedWindowPolicy(options, RateLimitPolicies.IngestSessionCreation, settings.Enabled, settings.IngestSessionCreation);
+            AddFixedWindowPolicy(options, RateLimitPolicies.SsoCompletion, settings.Enabled, settings.SsoCompletion);
 
             options.OnRejected = async (context, ct) =>
             {

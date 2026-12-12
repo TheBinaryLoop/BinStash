@@ -30,6 +30,8 @@ namespace BinStash.Cli;
 [JsonSerializable(typeof(TokenResponse))]
 [JsonSerializable(typeof(LoginRequest))]
 [JsonSerializable(typeof(RefreshRequest))]
+[JsonSerializable(typeof(SsoCliTokenRequest))]
+[JsonSerializable(typeof(SsoProvidersResponse))]
 [JsonSerializable(typeof(TokenInfo))]
 [JsonSerializable(typeof(AuthFile))]
 [JsonSerializable(typeof(Dictionary<string, TokenInfo>))]

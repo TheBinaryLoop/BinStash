@@ -10,8 +10,8 @@
 
   <ItemGroup>
     <PackageReference Include="FluentAssertions" Version="8.10.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.12" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.12" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.16" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.16" />
     <PackageReference Include="xunit.v3" Version="4.0.1" />
   </ItemGroup>
 
@@ -21,6 +21,14 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BinStash.Server\BinStash.Server.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- A release definition exactly as an older server stored it (format v2, named by its
+         BLAKE3): the store must keep reading it (Storage/ReleaseDefinitionIntegrityTests). These
+         are the original bytes of the serializer-test fixture of the same name as first committed
+         (b274401); that fixture was later re-encoded in place, so its name is no longer its hash. -->
+    <None Include="TestData\StoredByOlderServer\*.rdef" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

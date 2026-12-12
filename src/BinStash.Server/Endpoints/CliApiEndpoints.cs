@@ -43,7 +43,8 @@ namespace BinStash.Server.Endpoints;
 /// there is one implementation and one authorization path behind two transports rather than
 /// two parallel implementations that can drift. Authorization is enforced inside those
 /// services (they must, since GraphQL depends on it); the permission each route requires is
-/// noted on the route so it stays readable from here.
+/// noted on the route so it stays readable from here. The services refuse by throwing
+/// GraphQLException; GraphQLErrorProblemMiddleware turns that into 403/404/400 problem+json.
 /// </remarks>
 public static class CliApiEndpoints
 {

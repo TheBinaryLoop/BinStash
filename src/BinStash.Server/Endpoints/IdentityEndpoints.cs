@@ -22,7 +22,9 @@ using BinStash.Core.Auth.Tokens;
 using BinStash.Core.Auditing;
 using BinStash.Core.Entities;
 using BinStash.Infrastructure.Data;
+using BinStash.Server.Auth.Sso;
 using BinStash.Server.Auth.Tenant;
+using BinStash.Server.Auth.Tokens;
 using BinStash.Server.Configuration;
 using BinStash.Server.Extensions;
 using Microsoft.AspNetCore.Authentication.BearerToken;
@@ -167,11 +169,24 @@ public static class IdentityEndpoints
                 }
                 else if (!result.RequiresTwoFactor)
                 {
-                    await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, AuditOutcome.Failed, user.Id, user.Email,
-                        new Dictionary<string, object?> { ["reason"] = result.IsNotAllowed ? "not_allowed" : "bad_credentials" });
+                    // BinStashSignInManager answers NotAllowed for a disabled account, before the
+                    // password is looked at — the same answer an unconfirmed account gets.
+                    var disabled = result.IsNotAllowed && user.Status != UserStatus.Active;
+                    await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, disabled ? AuditOutcome.Denied : AuditOutcome.Failed, user.Id, user.Email,
+                        new Dictionary<string, object?> { ["reason"] = disabled ? "account_disabled" : result.IsNotAllowed ? "not_allowed" : "bad_credentials" });
                 }
 
                 return TypedResults.Problem(result.ToString(), statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            // SSO-only mode. Checked after the password, so the refusal reveals nothing to someone
+            // who does not already know it, and after lockout accounting. Instance admins are
+            // exempt: they are the break-glass path when the IdP or its configuration is broken.
+            if (await IsPasswordLoginDisabledAsync(sp, signInManager.UserManager, user))
+            {
+                await AuditAuthAsync(sp, AuditActions.AuthLoginFailed, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = "password_login_disabled" });
+                return TypedResults.Problem("Password sign-in is disabled for this account. Use single sign-on.", statusCode: StatusCodes.Status403Forbidden);
             }
 
             await AuditAuthAsync(sp, AuditActions.AuthLoginSucceeded, AuditOutcome.Success, user.Id, user.Email,
@@ -277,6 +292,20 @@ public static class IdentityEndpoints
                 return TypedResults.Unauthorized();
             }
 
+            // A refresh is a sign-in with a stored credential, so it gets the same account checks
+            // as a password sign-in. Disabling revokes every refresh token anyway; this also covers
+            // an account disabled straight in the database, and a lockout, which revokes nothing.
+            // The token is left as it is: a lockout ends on its own, and the session with it.
+            var refusal = user.Status != UserStatus.Active ? "account_disabled"
+                : await sp.GetRequiredService<UserManager<BinStashUser>>().IsLockedOutAsync(user) ? "locked_out"
+                : null;
+            if (refusal is not null)
+            {
+                await AuditAuthAsync(sp, AuditActions.AuthTokenRefreshRejected, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = refusal });
+                return TypedResults.Unauthorized();
+            }
+
             // rotate token
             existing.RevokedAt = DateTime.UtcNow;
 
@@ -364,6 +393,11 @@ public static class IdentityEndpoints
             
             var code = confirmEmailRequest.Code;
 
+            // An explicit null binds despite `required`; Base64UrlDecode would throw
+            // ArgumentNullException (500). Answer it like any other invalid code.
+            if (string.IsNullOrEmpty(code))
+                return TypedResults.Unauthorized();
+
             try
             {
                 code = Encoding.UTF8.GetString(WebEncoders.Base64UrlDecode(code));
@@ -403,7 +437,9 @@ public static class IdentityEndpoints
             ([FromBody] ResendConfirmationEmailRequest resendRequest, HttpContext context, [FromServices] IServiceProvider sp) =>
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
-            if (await userManager.FindByEmailAsync(resendRequest.Email) is not { } user)
+            // An explicit null email binds despite `required`; answer like an unknown address.
+            if (string.IsNullOrEmpty(resendRequest.Email) ||
+                await userManager.FindByEmailAsync(resendRequest.Email) is not { } user)
             {
                 return TypedResults.Ok();
             }
@@ -417,18 +453,32 @@ public static class IdentityEndpoints
             ([FromBody] ForgotPasswordRequest resetRequest, [FromServices] IServiceProvider sp) =>
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
+            // An explicit null email binds despite `required`; answer like an unknown address.
+            if (string.IsNullOrEmpty(resetRequest.Email))
+                return TypedResults.Ok();
+
             var user = await userManager.FindByEmailAsync(resetRequest.Email);
 
             if (user is not null && await userManager.IsEmailConfirmedAsync(user))
             {
+                // An account that may not reset its password by itself gets no mail, and the
+                // response below stays the same, so the refusal reveals nothing about the account.
+                if (await GetSelfServiceResetRefusalAsync(sp, userManager, user) is { } refusal)
+                {
+                    await AuditAuthAsync(sp, AuditActions.UserPasswordResetRequested, AuditOutcome.Denied, user.Id, user.Email,
+                        new Dictionary<string, object?> { ["reason"] = refusal });
+                    return TypedResults.Ok();
+                }
+
                 var code = await userManager.GeneratePasswordResetTokenAsync(user);
                 code = WebEncoders.Base64UrlEncode(Encoding.UTF8.GetBytes(code));
 
                 await emailSender.SendPasswordResetCodeAsync(user, resetRequest.Email, HtmlEncoder.Default.Encode(code));
 
-                // Only written when a mail actually went out. The endpoint deliberately answers
-                // the same way for an unknown address, and an entry for every probe would turn
-                // the audit log into the account-existence oracle the response refuses to be.
+                // Written only for an existing, confirmed account — when a mail went out, or when
+                // one was refused above. The endpoint deliberately answers the same way for an
+                // unknown address, and an entry for every probe would turn the audit log into the
+                // account-existence oracle the response refuses to be.
                 await AuditAuthAsync(sp, AuditActions.UserPasswordResetRequested, AuditOutcome.Success, user.Id, user.Email);
             }
 
@@ -443,12 +493,28 @@ public static class IdentityEndpoints
         {
             var userManager = sp.GetRequiredService<UserManager<BinStashUser>>();
 
+            // A body with an explicit null field binds despite `required`; answer it like any
+            // other invalid reset instead of throwing ArgumentNullException (500) further down.
+            if (string.IsNullOrEmpty(resetRequest.Email) || string.IsNullOrEmpty(resetRequest.ResetCode) ||
+                string.IsNullOrEmpty(resetRequest.NewPassword))
+                return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
+
             var user = await userManager.FindByEmailAsync(resetRequest.Email);
 
             if (user is null || !(await userManager.IsEmailConfirmedAsync(user)))
             {
                 // Don't reveal that the user does not exist or is not confirmed, so don't return a 200 if we had
                 // returned a 400 for an invalid code given a valid user email.
+                return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
+            }
+
+            // Checked before the token, and answered exactly like an invalid one: a reset code
+            // issued before the restriction applied (or before the account became SSO-only) must
+            // not get through, and the answer must not say which accounts are restricted.
+            if (await GetSelfServiceResetRefusalAsync(sp, userManager, user) is { } refusal)
+            {
+                await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Denied, user.Id, user.Email,
+                    new Dictionary<string, object?> { ["reason"] = refusal });
                 return CreateValidationProblem(IdentityResult.Failed(userManager.ErrorDescriber.InvalidToken()));
             }
 
@@ -470,7 +536,14 @@ public static class IdentityEndpoints
                 return CreateValidationProblem(result);
             }
 
-            await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Success, user.Id, user.Email);
+            // ResetPasswordAsync has rotated the security stamp, but /refresh does not check it:
+            // without this, whoever held a session before the reset could keep renewing it. The
+            // same mechanism as the admin reset (UserAdminMutationService.ResetUserPasswordAsync).
+            var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(
+                sp.GetRequiredService<BinStashDbContext>(), user.Id, CancellationToken.None);
+
+            await AuditAuthAsync(sp, AuditActions.UserPasswordResetCompleted, AuditOutcome.Success, user.Id, user.Email,
+                new Dictionary<string, object?> { ["revokedSessions"] = revokedSessions });
 
             return TypedResults.Ok();
         })
@@ -600,6 +673,32 @@ public static class IdentityEndpoints
                 {
                     return CreateValidationProblem(changePasswordResult);
                 }
+
+                // ChangePasswordAsync has rotated the security stamp, which ends every cookie session
+                // and access token issued before it (AccountSessionValidator) — including the
+                // caller's own. A changed password usually means the old one may be known to someone
+                // else, so the refresh tokens go too, as on a reset.
+                var revokedSessions = await RefreshTokenRevocation.RevokeActiveAsync(
+                    sp.GetRequiredService<BinStashDbContext>(), user.Id, CancellationToken.None);
+
+                // The web app's own session is re-issued with the new stamp, so changing the
+                // password does not sign out the person who just did it. A bearer client has to
+                // sign in again: its access token is bound to the old stamp.
+                var keptCurrentSession = false;
+                if (claimsPrincipal.Identity?.AuthenticationType == IdentityConstants.ApplicationScheme)
+                {
+                    var signInManager = sp.GetRequiredService<SignInManager<BinStashUser>>();
+                    signInManager.AuthenticationScheme = IdentityConstants.ApplicationScheme;
+                    await signInManager.RefreshSignInAsync(user);
+                    keptCurrentSession = true;
+                }
+
+                await AuditAuthAsync(sp, AuditActions.UserPasswordChanged, AuditOutcome.Success, user.Id, user.Email,
+                    new Dictionary<string, object?>
+                    {
+                        ["revokedSessions"] = revokedSessions,
+                        ["keptCurrentSession"] = keptCurrentSession
+                    });
             }
 
             if (!string.IsNullOrEmpty(infoRequest.NewEmail))
@@ -701,6 +800,59 @@ public static class IdentityEndpoints
             Metadata = metadata
         });
     }
+
+    /// <summary>
+    /// True when <see cref="OidcSettings.DisablePasswordLoginForNonAdmins"/> is on, at least one
+    /// SSO provider is actually usable, and the account is not an instance admin.
+    /// </summary>
+    internal static async Task<bool> IsPasswordLoginDisabledAsync(IServiceProvider sp, UserManager<BinStashUser> userManager, BinStashUser user)
+    {
+        var oidc = sp.GetRequiredService<IOptionsMonitor<OidcSettings>>().CurrentValue;
+        if (!oidc.DisablePasswordLoginForNonAdmins)
+            return false;
+
+        // Never strand users: with no working provider the switch is inert.
+        var snapshot = sp.GetRequiredService<OidcRegistrationSnapshot>();
+        if (!SsoEndpoints.ActiveProviders(oidc, snapshot).Any())
+            return false;
+
+        return !await userManager.IsInRoleAsync(user, ExternalLoginResolver.InstanceAdminRole);
+    }
+
+    /// <summary>
+    /// Why the account may not reset its password through <c>/forgotPassword</c> and
+    /// <c>/resetPassword</c>, or <c>null</c> when it may.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><c>password_login_disabled</c> — <see cref="IsPasswordLoginDisabledAsync"/>, the exact
+    /// predicate the password-login gate uses: a password the account could not sign in with is
+    /// not worth resetting, and the reset mail is one more thing that would bypass SSO.</item>
+    /// <item><c>sso_only_account</c> — <see cref="IsSsoOnlyAccountAsync"/>, regardless of that
+    /// switch and of role: forgot-password must not be the way an IdP-provisioned account acquires
+    /// a local credential that outlives its deprovisioning at the IdP.</item>
+    /// </list>
+    /// The admin-initiated reset (<c>resetUserPassword</c>) is deliberately not subject to either.
+    /// It is the break-glass path.
+    /// </remarks>
+    internal static async Task<string?> GetSelfServiceResetRefusalAsync(IServiceProvider sp, UserManager<BinStashUser> userManager, BinStashUser user)
+    {
+        if (await IsPasswordLoginDisabledAsync(sp, userManager, user))
+            return "password_login_disabled";
+
+        if (await IsSsoOnlyAccountAsync(userManager, user))
+            return "sso_only_account";
+
+        return null;
+    }
+
+    /// <summary>
+    /// An account with no local password and at least one external login — what SSO
+    /// just-in-time provisioning creates. A local account later linked to an IdP keeps its
+    /// password and is not SSO-only.
+    /// </summary>
+    internal static async Task<bool> IsSsoOnlyAccountAsync(UserManager<BinStashUser> userManager, BinStashUser user) =>
+        !await userManager.HasPasswordAsync(user) && (await userManager.GetLoginsAsync(user)).Count > 0;
 
     private static ValidationProblem CreateValidationProblem(string errorCode, string errorDescription) =>
         TypedResults.ValidationProblem(new Dictionary<string, string[]> {

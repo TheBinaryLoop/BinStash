@@ -19,6 +19,7 @@ using BinStash.Server.GraphQL.Features.ChunkStores;
 using BinStash.Server.GraphQL.Features.Releases;
 using BinStash.Server.GraphQL.Features.Repositories;
 using BinStash.Server.GraphQL.Features.ServiceAccounts;
+using BinStash.Server.GraphQL.Features.Sso;
 using BinStash.Server.GraphQL.Features.Tenants;
 using BinStash.Server.GraphQL.Features.Traffic;
 using BinStash.Server.GraphQL.Features.Usage;
@@ -167,6 +168,11 @@ public sealed class QueryType : ObjectType<Query>
         descriptor
             .Field(x => x.GetGcConfig(null!))
             .Type<NonNullType<ObjectType<GcConfigGql>>>()
+            .Authorize();
+
+        descriptor
+            .Field(x => x.GetSsoConfig(null!))
+            .Type<NonNullType<ObjectType<SsoConfigGql>>>()
             .Authorize();
 
         descriptor

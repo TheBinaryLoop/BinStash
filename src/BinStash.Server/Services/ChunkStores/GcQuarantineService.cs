@@ -31,12 +31,24 @@ public sealed class GcQuarantineService : IGcQuarantineService
 
     private readonly BinStashDbContext _db;
     private readonly ILogger<GcQuarantineService> _logger;
+    private readonly GcIngestCoordinator _coordinator;
 
-    public GcQuarantineService(BinStashDbContext db, ILogger<GcQuarantineService> logger)
+    /// <param name="coordinator">
+    /// The process-wide coordinator (a singleton in the server). Without one — only in tests that
+    /// exercise no collection — the service orders ingest against a private coordinator nothing
+    /// else uses.
+    /// </param>
+    public GcQuarantineService(BinStashDbContext db, ILogger<GcQuarantineService> logger, GcIngestCoordinator? coordinator = null)
     {
         _db = db;
         _logger = logger;
+        _coordinator = coordinator ?? new GcIngestCoordinator();
     }
+
+    public Task<IAsyncDisposable> EnterIngestWriteAsync(Guid chunkStoreId, CancellationToken ct = default)
+        => _coordinator.EnterIngestWriteAsync(chunkStoreId, ct);
+
+    public GcFinalizeRegistration BeginFinalize(Guid chunkStoreId) => _coordinator.BeginFinalize(chunkStoreId);
 
     public async Task<int> ResurrectAsync(
         Guid chunkStoreId,

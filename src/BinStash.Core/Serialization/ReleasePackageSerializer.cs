@@ -1558,6 +1558,22 @@ public abstract class ReleasePackageSerializer : ReleasePackageSerializerBase
     }
 
     /// <summary>
+    /// The component of a V4+ artifact is not stored: it is the first segment of the artifact
+    /// path. A path with a single segment is a file in the release root, which belongs to the
+    /// default component (its path carries no component prefix, exactly as the legacy readers
+    /// produce for the default component). Read-side only; the written bytes are unchanged.
+    /// </summary>
+    private static string ComponentNameFromPathTokens(int[] tokenIndices, List<string> tokenTable)
+    {
+        return tokenIndices.Length switch
+        {
+            0 => "",
+            1 => ReleaseComponents.DefaultName,
+            _ => tokenTable[tokenIndices[0]]
+        };
+    }
+
+    /// <summary>
     /// Joins path segment tokens back into a path string.
     /// </summary>
     private static string JoinTokensToPath(int[] tokenIndices, List<string> tokenTable)
@@ -1653,9 +1669,7 @@ public abstract class ReleasePackageSerializer : ReleasePackageSerializerBase
         foreach (var artifactTemp in outputArtifactTemps)
         {
             var path = JoinTokensToPath(artifactTemp.PathTokenIndices, tokenTable);
-            var componentName = artifactTemp.PathTokenIndices.Length > 0
-                ? tokenTable[artifactTemp.PathTokenIndices[0]]
-                : "";
+            var componentName = ComponentNameFromPathTokens(artifactTemp.PathTokenIndices, tokenTable);
 
             ArtifactBacking backing = artifactTemp.BackingType switch
             {
@@ -1729,9 +1743,7 @@ public abstract class ReleasePackageSerializer : ReleasePackageSerializerBase
         {
             var path = JoinTokensToPath(artifactTemp.PathTokenIndices, tokenTable);
             // ComponentName is the first path segment
-            var componentName = artifactTemp.PathTokenIndices.Length > 0
-                ? tokenTable[artifactTemp.PathTokenIndices[0]]
-                : "";
+            var componentName = ComponentNameFromPathTokens(artifactTemp.PathTokenIndices, tokenTable);
 
             ArtifactBacking backing = artifactTemp.BackingType switch
             {

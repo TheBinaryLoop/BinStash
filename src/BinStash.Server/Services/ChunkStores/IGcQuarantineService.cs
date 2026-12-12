@@ -32,7 +32,10 @@ namespace BinStash.Server.Services.ChunkStores;
 /// <para>
 /// Because the bytes are still there, repairing that is a pure catalogue operation — restore
 /// the row from the tombstone and drop the tombstone. It cannot fail for want of data, which is
-/// what lets the collector quarantine aggressively without ever coordinating with writers.
+/// what lets the collector quarantine aggressively. The coordination it does need — one ingest
+/// step against one collector decision, and the roots a finalize registers — goes through
+/// <see cref="GcIngestCoordinator"/>, exposed here as <see cref="EnterIngestWriteAsync"/> and
+/// <see cref="BeginFinalize"/>.
 /// </para>
 /// </summary>
 public interface IGcQuarantineService
@@ -63,4 +66,17 @@ public interface IGcQuarantineService
         GcObjectCategory category,
         IReadOnlyCollection<Hash32> hashes,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Enters one ingest step that stores objects and then commits their catalogue rows and
+    /// quarantine lifts (<see cref="GcIngestCoordinator.EnterIngestWriteAsync"/>). Dispose it after
+    /// the commit. A collection never decides about an object while such a step is in flight.
+    /// </summary>
+    Task<IAsyncDisposable> EnterIngestWriteAsync(Guid chunkStoreId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Starts registering the objects a finalize depends on with any collection run on the store
+    /// (<see cref="GcIngestCoordinator.BeginFinalize"/>). Register before resurrecting.
+    /// </summary>
+    GcFinalizeRegistration BeginFinalize(Guid chunkStoreId);
 }

@@ -213,6 +213,61 @@ public class Hash32Specs
         }
     }
 
+    // ---- Strict parsing -----------------------------------------------------
+
+    public static TheoryData<string> NonHexInputs => new()
+    {
+        new string('z', 64),
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg", // last char invalid
+        "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", // first char invalid
+        "0123456789abcdef0123456789abcdef 123456789abcdef0123456789abcdef", // embedded space
+    };
+
+    [Theory]
+    [MemberData(nameof(NonHexInputs))]
+    public void FromHexString_rejects_non_hex_instead_of_returning_a_partial_hash(string input)
+    {
+        var act = () => Hash32.FromHexString(input);
+        act.Should().Throw<FormatException>();
+    }
+
+    [Theory]
+    [MemberData(nameof(NonHexInputs))]
+    public void TryParse_rejects_non_hex(string input)
+    {
+        Hash32.TryParse(input, out var hash).Should().BeFalse();
+        hash.Should().Be(default(Hash32));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("abc")]
+    public void TryParse_rejects_wrong_length(string? input)
+        => Hash32.TryParse(input, out _).Should().BeFalse();
+
+    [Fact]
+    public void TryParse_accepts_either_case()
+    {
+        var lower = new string('a', 64);
+        Hash32.TryParse(lower.ToUpperInvariant(), out var upper).Should().BeTrue();
+        upper.Should().Be(Hash32.FromHexString(lower));
+    }
+
+    [Fact]
+    public void Json_converter_turns_an_invalid_hash_into_a_JsonException()
+    {
+        var act = () => System.Text.Json.JsonSerializer.Deserialize<Hash32>($"\"{new string('z', 64)}\"");
+        act.Should().Throw<System.Text.Json.JsonException>();
+    }
+
+    [Fact]
+    public void Json_converter_turns_a_wrong_length_hash_into_a_JsonException()
+    {
+        var act = () => System.Text.Json.JsonSerializer.Deserialize<Hash32>("\"abc\"");
+        act.Should().Throw<System.Text.Json.JsonException>();
+    }
+
     // ---- Property-based -----------------------------------------------------
 
     [Property(MaxTest = 1000)]

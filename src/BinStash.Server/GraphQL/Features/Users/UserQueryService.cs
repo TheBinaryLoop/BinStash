@@ -50,7 +50,8 @@ public sealed class UserQueryService
                 MiddleName = r.MiddleName,
                 LastName = r.LastName,
                 IsEmailVerified = r.EmailConfirmed,
-                IsOnboardingCompleted = r.OnboardingCompleted
+                IsOnboardingCompleted = r.OnboardingCompleted,
+                Status = r.Status
             });
     }
 }

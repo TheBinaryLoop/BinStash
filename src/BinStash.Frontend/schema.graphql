@@ -147,6 +147,7 @@ type Query {
   tenancyConfig: TenancyConfigGql @authorize @cost(weight: "10")
   domainConfig: DomainConfigGql @authorize @cost(weight: "10")
   gcConfig: GcConfigGql! @authorize @cost(weight: "10")
+  ssoConfig: SsoConfigGql! @authorize @cost(weight: "10")
   storageClasses: [StorageClassDetailsGql!]! @authorize @cost(weight: "10")
   storageClassDefaultMappings: [StorageClassDefaultMappingGql!]!
     @authorize
@@ -241,10 +242,19 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   deleteServiceAccount(accountId: UUID!): Boolean @authorize @cost(weight: "10")
+  disableServiceAccount(accountId: UUID!): ServiceAccountGql!
+    @authorize
+    @cost(weight: "10")
+  enableServiceAccount(accountId: UUID!): ServiceAccountGql!
+    @authorize
+    @cost(weight: "10")
   createChunkStore(input: CreateChunkStoreInput!): ChunkStoreGql
     @authorize
     @cost(weight: "10")
   rebuildChunkStore(chunkStoreId: UUID!): BackgroundJobGql
+    @authorize
+    @cost(weight: "10")
+  verifyChunkStore(chunkStoreId: UUID!): BackgroundJobGql
     @authorize
     @cost(weight: "10")
   upgradeChunkStore(chunkStoreId: UUID!): BackgroundJobGql
@@ -272,6 +282,13 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   setGcConfig(input: SetGcConfigInput!): GcConfigGql!
+    @authorize
+    @cost(weight: "10")
+  setSsoProvider(input: SetSsoProviderInput!): SsoConfigGql!
+    @authorize
+    @cost(weight: "10")
+  deleteSsoProvider(key: String!): SsoConfigGql! @authorize @cost(weight: "10")
+  setSsoSettings(input: SetSsoSettingsInput!): SsoConfigGql!
     @authorize
     @cost(weight: "10")
   setStorageClassDefaultMappings(input: SetStorageClassDefaultMappingsInput!): Boolean!
@@ -305,10 +322,28 @@ type Mutation {
     @authorize
     @cost(weight: "10")
   deleteTenant(tenantId: UUID!): Boolean! @authorize @cost(weight: "10")
+  createUser(input: CreateUserInput!): AdminUserPasswordResultGql!
+    @authorize
+    @cost(weight: "10")
+  confirmUserEmail(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  resetUserPassword(input: ResetUserPasswordInput!): AdminUserPasswordResultGql!
+    @authorize
+    @cost(weight: "10")
+  addUserToTenant(input: AddUserToTenantInput!): TenantMemberGql!
+    @authorize
+    @cost(weight: "10")
+  disableUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  enableUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
+  anonymizeUser(userId: UUID!): UserGql! @authorize @cost(weight: "10")
 }
 
 type Subscription {
   backgroundJobProgress(jobId: UUID!): BackgroundJobProgressDto @authorize
+}
+
+type AdminUserPasswordResultGql {
+  user: UserGql!
+  generatedPassword: String
 }
 
 type ApiKeyInfoGql {
@@ -369,6 +404,7 @@ type BackgroundJobGql {
   rebuildProgress: RebuildJobProgressGql
   upgradeProgress: UpgradeJobProgressGql
   gcProgress: GcJobProgressGql
+  verifyProgress: VerifyJobProgressGql
 }
 
 type BackgroundJobProgressDto {
@@ -778,6 +814,7 @@ type ServiceAccountGql {
   id: UUID!
   name: String!
   createdAt: DateTime!
+  isDisabled: Boolean!
 }
 
 "A connection to a list of items."
@@ -798,6 +835,38 @@ type ServiceAccountsEdge {
   cursor: String!
   "The item at the end of the edge."
   node: ServiceAccountGql!
+}
+
+type SsoConfigGql {
+  disablePasswordLoginForNonAdmins: Boolean!
+  pendingRestart: Boolean!
+  overriddenKeys: [String!]!
+  providers: [SsoProviderConfigGql!]!
+}
+
+type SsoProviderConfigGql {
+  key: String!
+  enabled: Boolean!
+  displayName: String
+  authority: String
+  clientId: String
+  clientSecret: String
+  scopes: String!
+  requireHttpsMetadata: Boolean!
+  getClaimsFromUserInfoEndpoint: Boolean!
+  emailClaim: String!
+  emailVerifiedClaim: String!
+  givenNameClaim: String!
+  familyNameClaim: String!
+  nameClaim: String!
+  trustEmailWithoutVerifiedClaim: Boolean!
+  autoProvision: Boolean!
+  defaultTenantId: String
+  allowedEmailDomains: String
+  active: Boolean!
+  pendingRestart: Boolean!
+  callbackUrl: String!
+  overriddenFields: [String!]!
 }
 
 type StorageClassDefaultMappingGql {
@@ -931,6 +1000,7 @@ type UserGql {
   email: String!
   isEmailVerified: Boolean!
   isOnboardingCompleted: Boolean!
+  status: UserStatus!
 }
 
 "A connection to a list of items."
@@ -951,6 +1021,28 @@ type UsersEdge {
   cursor: String!
   "The item at the end of the edge."
   node: UserGql!
+}
+
+type VerifyJobProgressGql {
+  phase: String!
+  totalBuckets: Int!
+  processedBuckets: Int!
+  bucketsWithFindings: Int!
+  entriesVerified: Long!
+  bytesVerified: Long!
+  findings: Int!
+  badObjects: Int!
+  totalReleases: Int!
+  checkedReleases: Int!
+  affectedReleases: Int!
+  missingChunks: Int!
+  catalogueRowsRemoved: Int!
+}
+
+input AddUserToTenantInput {
+  userId: UUID!
+  tenantId: UUID!
+  roles: [String!]!
 }
 
 input AuditActorTypeOperationFilterInput {
@@ -1013,6 +1105,7 @@ input BackgroundJobGqlSortInput {
   rebuildProgress: RebuildJobProgressGqlSortInput @cost(weight: "10")
   upgradeProgress: UpgradeJobProgressGqlSortInput @cost(weight: "10")
   gcProgress: GcJobProgressGqlSortInput @cost(weight: "10")
+  verifyProgress: VerifyJobProgressGqlSortInput @cost(weight: "10")
 }
 
 input BooleanOperationFilterInput {
@@ -1103,6 +1196,14 @@ input CreateServiceAccountInput {
 input CreateTenantInput {
   name: String!
   slug: String!
+}
+
+input CreateUserInput {
+  email: String!
+  firstName: String!
+  middleName: String
+  lastName: String!
+  password: String
 }
 
 input DateTimeOperationFilterInput {
@@ -1260,18 +1361,25 @@ input RepositoryGqlSortInput {
   createdAt: SortEnumType @cost(weight: "10")
 }
 
+input ResetUserPasswordInput {
+  userId: UUID!
+  newPassword: String
+}
+
 input ServiceAccountGqlFilterInput {
   and: [ServiceAccountGqlFilterInput!]
   or: [ServiceAccountGqlFilterInput!]
   id: UuidOperationFilterInput
   name: StringOperationFilterInput
   createdAt: DateTimeOperationFilterInput
+  isDisabled: BooleanOperationFilterInput
 }
 
 input ServiceAccountGqlSortInput {
   id: SortEnumType @cost(weight: "10")
   name: SortEnumType @cost(weight: "10")
   createdAt: SortEnumType @cost(weight: "10")
+  isDisabled: SortEnumType @cost(weight: "10")
 }
 
 input SetDomainConfigInput {
@@ -1294,6 +1402,31 @@ input SetGcConfigInput {
   dryRun: Boolean
   skipReclaim: Boolean
   retentionHours: Float
+}
+
+input SetSsoProviderInput {
+  key: String!
+  enabled: Boolean
+  displayName: String
+  authority: String
+  clientId: String
+  clientSecret: String
+  scopes: String
+  requireHttpsMetadata: Boolean
+  getClaimsFromUserInfoEndpoint: Boolean
+  emailClaim: String
+  emailVerifiedClaim: String
+  givenNameClaim: String
+  familyNameClaim: String
+  nameClaim: String
+  trustEmailWithoutVerifiedClaim: Boolean
+  autoProvision: Boolean
+  defaultTenantId: String
+  allowedEmailDomains: String
+}
+
+input SetSsoSettingsInput {
+  disablePasswordLoginForNonAdmins: Boolean
 }
 
 input SetStorageClassDefaultMappingsInput {
@@ -1382,6 +1515,7 @@ input UserGqlFilterInput {
   email: StringOperationFilterInput
   isEmailVerified: BooleanOperationFilterInput
   isOnboardingCompleted: BooleanOperationFilterInput
+  status: UserStatusOperationFilterInput
 }
 
 input UserGqlSortInput {
@@ -1392,6 +1526,14 @@ input UserGqlSortInput {
   email: SortEnumType @cost(weight: "10")
   isEmailVerified: SortEnumType @cost(weight: "10")
   isOnboardingCompleted: SortEnumType @cost(weight: "10")
+  status: SortEnumType @cost(weight: "10")
+}
+
+input UserStatusOperationFilterInput {
+  eq: UserStatus @cost(weight: "10")
+  neq: UserStatus @cost(weight: "10")
+  in: [UserStatus!] @cost(weight: "10")
+  nin: [UserStatus!] @cost(weight: "10")
 }
 
 input UuidOperationFilterInput {
@@ -1407,6 +1549,22 @@ input UuidOperationFilterInput {
   nlt: UUID @cost(weight: "10")
   lte: UUID @cost(weight: "10")
   nlte: UUID @cost(weight: "10")
+}
+
+input VerifyJobProgressGqlSortInput {
+  phase: SortEnumType @cost(weight: "10")
+  totalBuckets: SortEnumType @cost(weight: "10")
+  processedBuckets: SortEnumType @cost(weight: "10")
+  bucketsWithFindings: SortEnumType @cost(weight: "10")
+  entriesVerified: SortEnumType @cost(weight: "10")
+  bytesVerified: SortEnumType @cost(weight: "10")
+  findings: SortEnumType @cost(weight: "10")
+  badObjects: SortEnumType @cost(weight: "10")
+  totalReleases: SortEnumType @cost(weight: "10")
+  checkedReleases: SortEnumType @cost(weight: "10")
+  affectedReleases: SortEnumType @cost(weight: "10")
+  missingChunks: SortEnumType @cost(weight: "10")
+  catalogueRowsRemoved: SortEnumType @cost(weight: "10")
 }
 
 "Defines when a policy shall be executed."
@@ -1440,6 +1598,12 @@ enum SortEnumType {
 enum TrafficGrainGql {
   HOURLY
   DAILY
+}
+
+enum UserStatus {
+  ACTIVE
+  DISABLED
+  ANONYMIZED
 }
 
 "The `DateTime` scalar type represents a date and time with time zone offset information."

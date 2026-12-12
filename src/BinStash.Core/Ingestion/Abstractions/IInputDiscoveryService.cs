@@ -21,4 +21,12 @@ namespace BinStash.Core.Ingestion.Abstractions;
 public interface IInputDiscoveryService
 {
     IReadOnlyList<InputItem> DiscoverFiles(string rootFolder, IReadOnlyDictionary<string, Component> componentMap);
+
+    /// <summary>
+    /// Like <see cref="DiscoverFiles(string, IReadOnlyDictionary{string, Component})"/>; with
+    /// <paramref name="includeRootFiles"/> the files sitting directly in <paramref name="rootFolder"/>
+    /// are added to the default component (<see cref="ReleaseComponents.DefaultName"/>) under their
+    /// bare file name, so they are restored at the root of the installed release.
+    /// </summary>
+    IReadOnlyList<InputItem> DiscoverFiles(string rootFolder, IReadOnlyDictionary<string, Component> componentMap, bool includeRootFiles);
 }

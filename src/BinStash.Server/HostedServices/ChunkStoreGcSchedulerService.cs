@@ -51,14 +51,17 @@ public sealed class ChunkStoreGcSchedulerService : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly IOptionsMonitor<GarbageCollectionOptions> _options;
     private readonly GcJobChannel _channel;
+    private readonly ChunkStoreJobGate _jobGate;
     private readonly ILogger<ChunkStoreGcSchedulerService> _logger;
 
     public ChunkStoreGcSchedulerService(
         IServiceScopeFactory scopeFactory,
         IOptionsMonitor<GarbageCollectionOptions> options,
         GcJobChannel channel,
+        ChunkStoreJobGate jobGate,
         ILogger<ChunkStoreGcSchedulerService> logger)
     {
+        _jobGate = jobGate;
         _scopeFactory = scopeFactory;
         _options = options;
         _channel = channel;
@@ -120,21 +123,18 @@ public sealed class ChunkStoreGcSchedulerService : BackgroundService
             if (!schedule.IsDue(now, lastRunStartedAt))
                 continue;
 
-            // Checked last, and per store: the answer is only meaningful immediately before
-            // queuing, and one busy store must not hold up the others.
-            if (await ChunkStoreJobQueries.HasActiveMaintenanceJobAsync(db, store.Id, ct))
-            {
-                _logger.LogDebug(
-                    "Skipping scheduled collection of chunk store {ChunkStoreId}: a maintenance job is already queued or running",
-                    store.Id);
-                continue;
-            }
-
-            await QueueRunAsync(db, audit, schedule, store.Id, store.Name, lastRunStartedAt, ct);
+            // Per store: one busy store must not hold up the others.
+            await TryQueueRunAsync(db, audit, schedule, store.Id, store.Name, lastRunStartedAt, ct);
         }
     }
 
-    private async Task QueueRunAsync(
+    /// <summary>
+    /// Queues a scheduled run for one store that is due, unless another maintenance job holds
+    /// it (<see cref="ChunkStoreJobGate"/>) — then the store is skipped for this tick and picked
+    /// up again on a later one. A skip is not an error: the scheduler must keep ticking.
+    /// </summary>
+    /// <returns>The queued job, or null when the store was busy.</returns>
+    internal async Task<BackgroundJob?> TryQueueRunAsync(
         BinStashDbContext db,
         IAuditLogWriter audit,
         GcScheduleOptions schedule,
@@ -153,17 +153,17 @@ public sealed class ChunkStoreGcSchedulerService : BackgroundService
             // something a recurring schedule quietly applies every day.
         };
 
-        var job = new BackgroundJob
+        // The busy check and the insert are one atomic step in the gate, so an operator trigger
+        // arriving at the same moment cannot slip a second job in between.
+        var admission = await _jobGate.TryEnqueueAsync(db, chunkStoreId, BackgroundJobTypes.ChunkStoreGc, jobData, ct);
+        if (admission.Job is not { } job)
         {
-            Id = Guid.NewGuid(),
-            JobType = BackgroundJobTypes.ChunkStoreGc,
-            Status = BackgroundJobStatus.Pending,
-            JobData = JsonSerializer.Serialize(jobData),
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        db.BackgroundJobs.Add(job);
-        await db.SaveChangesAsync(ct);
+            var blocking = admission.BlockingJob!;
+            _logger.LogInformation(
+                "Skipping scheduled garbage collection of chunk store {ChunkStoreId}: {BlockingJobType} job {BlockingJobId} is {BlockingStatus}; retrying on a later tick",
+                chunkStoreId, ChunkStoreJobGate.Describe(blocking.JobType), blocking.Id, blocking.Status);
+            return null;
+        }
 
         await _channel.Channel.Writer.WriteAsync(job.Id, ct);
 
@@ -192,5 +192,7 @@ public sealed class ChunkStoreGcSchedulerService : BackgroundService
                 ["intervalHours"] = schedule.Interval.TotalHours
             }
         }, ct);
+
+        return job;
     }
 }

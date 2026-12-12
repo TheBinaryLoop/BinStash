@@ -13,11 +13,13 @@
 //     You should have received a copy of the GNU Affero General Public License
 //     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+using BinStash.Cli.Auth;
 using BinStash.Cli.Clients;
 using BinStash.Cli.Versioning;
 using CliFx;
 using CliFx.Binding;
 using CliFx.Infrastructure;
+using Grpc.Core;
 
 namespace BinStash.Cli.Commands;
 
@@ -27,21 +29,36 @@ public abstract class CommandBase : ICommand
 
     public async ValueTask ExecuteAsync(IConsole console)
     {
-        if (!await PreCheckAsync(console)) // TODO: Let precheck return a list of errors instead of a bool
-        {
-            // Exit early if the check fails
-            await console.Error.WriteLineAsync("Pre-checks failed. Aborting.");
-            return;
-        }
-
+        // Every failure leaves through a CommandException, so the process exits non-zero: a
+        // command that printed an error and then exited 0 would let a script carry on as if it
+        // had worked.
         try
         {
+            // The pre-checks print what is wrong themselves.
+            if (!await PreCheckAsync(console)) // TODO: Let precheck return a list of errors instead of a bool
+                throw new CommandException("Pre-checks failed. Aborting.", CliExitCodes.Failure);
+
             await ExecuteCommandAsync(console);
         }
         catch (CliVersionIncompatibleException ex)
         {
-            await console.Error.WriteLineAsync(
-                $"[ERROR] {ex.Message}");
+            throw new CommandException($"[ERROR] {ex.Message}", CliExitCodes.Failure);
+        }
+        catch (CliAuthenticationException ex)
+        {
+            // What to do next (sign in again, or run the command again), not a stack trace.
+            throw new CommandException(ex.Message, CliExitCodes.Failure);
+        }
+        catch (BinStashApiException ex)
+        {
+            // The server's own words (problem+json title and detail), not a bare status code.
+            throw new CommandException(ex.Message, ex.IsIntegrityFailure ? CliExitCodes.IntegrityFailure : CliExitCodes.Failure);
+        }
+        catch (RpcException ex)
+        {
+            throw new CommandException(
+                $"The server answered {ex.StatusCode}: {ex.Status.Detail}",
+                ex.StatusCode == StatusCode.DataLoss ? CliExitCodes.IntegrityFailure : CliExitCodes.Failure);
         }
     }
 
@@ -96,6 +113,12 @@ public abstract class AuthenticatedCommandBase : UrlCommandBase
     /// </summary>
     protected string AuthScheme { get; private set; } = "Bearer";
 
+    /// <summary>
+    /// Renews a refused access token of the stored sign-in; pass it to the API and gRPC clients.
+    /// Null for <c>--token</c>, <c>--api-key</c> and <c>--no-auth</c>, which cannot be renewed.
+    /// </summary>
+    protected Func<string, CancellationToken, Task<string>>? AuthTokenRenewer { get; private set; }
+
     protected override async ValueTask<bool> PreCheckAsync(IConsole console)
     {
         if (!await base.PreCheckAsync(console))
@@ -139,7 +162,13 @@ public abstract class AuthenticatedCommandBase : UrlCommandBase
                 Token = accessToken;
                 AuthScheme = "Bearer";
                 AuthTokenFactory = auth.GetValidAccessTokenAsync;
+                AuthTokenRenewer = auth.RenewAfterRejectionAsync;
             }
+        }
+        catch (CliAuthenticationException)
+        {
+            // Carries the "auth login" guidance; reported by ExecuteAsync.
+            throw;
         }
         catch (Exception ex)
         {
@@ -209,7 +238,7 @@ public abstract class TenantCommandBase : AuthenticatedCommandBase
             return false;
         }
 
-        var apiClient = new BinStashApiClient(base.GetUrl(), AuthTokenFactory, authScheme: AuthScheme);
+        var apiClient = new BinStashApiClient(base.GetUrl(), AuthTokenFactory, authScheme: AuthScheme, tokenRenewer: AuthTokenRenewer);
         try
         {
             var tenants = await apiClient.GetTenantsAsync();
@@ -231,6 +260,11 @@ public abstract class TenantCommandBase : AuthenticatedCommandBase
         catch (CliVersionIncompatibleException ex)
         {
             await console.Error.WriteLineAsync($"[ERROR] {ex.Message}");
+            return false;
+        }
+        catch (BinStashApiException ex)
+        {
+            await console.Error.WriteLineAsync($"Failed to retrieve tenants: {ex.Message}");
             return false;
         }
 

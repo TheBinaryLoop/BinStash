@@ -201,6 +201,163 @@ internal static class PackFileEntry
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Tolerant scanning
+    //
+    // The readers above trust the header: a corrupt compressed length makes them allocate
+    // whatever it says and read past the entry, and the first bad entry ends the whole pass.
+    // That is right for reading one entry the index points at, and wrong for anything that has
+    // to walk a pack which may be damaged — tail validation after a crash, index rebuild,
+    // verification. Those use the methods below, which bound every length by the file before
+    // allocating, separate "these bytes are not a valid entry" (a result) from "the file could
+    // not be read" (an exception), and resynchronise on the next valid entry after damage.
+
+    /// <summary>Size of the fixed entry header that precedes the compressed payload.</summary>
+    internal const int EntryHeaderSize = HeaderSize;
+
+    /// <summary>
+    /// Validates the entry starting at <paramref name="offset"/> without trusting anything it
+    /// says: magic, version, both lengths bounded by <paramref name="fileEnd"/>, checksum and —
+    /// when <paramref name="decompress"/> is set — the decompressed length.
+    /// </summary>
+    /// <returns>
+    /// A probe that is either valid (with the entry's total length and, when decompressed, its
+    /// payload) or invalid with a human-readable reason. Damage is reported, never thrown;
+    /// genuine I/O failures (sharing violations, device errors) propagate as exceptions so a
+    /// caller can never mistake an unreadable file for a corrupt one.
+    /// </returns>
+    internal static async Task<PackEntryProbe> ProbeAtAsync(SafeFileHandle handle, long offset, long fileEnd, bool decompress, CancellationToken ct = default)
+    {
+        var remaining = fileEnd - offset;
+        if (remaining < HeaderSize)
+            return PackEntryProbe.Invalid($"incomplete header ({remaining} of {HeaderSize} bytes before end of file)");
+
+        var header = new byte[HeaderSize];
+        var headerRead = await ReadExactlyAtOrEofAsync(handle, header, offset, ct).ConfigureAwait(false);
+        if (headerRead != HeaderSize)
+            return PackEntryProbe.Invalid($"incomplete header ({headerRead} of {HeaderSize} bytes readable)");
+
+        var magic = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
+        if (magic != Magic)
+            return PackEntryProbe.Invalid($"bad magic 0x{magic:X8}");
+
+        if (header[4] != Version)
+            return PackEntryProbe.Invalid($"unsupported entry version {header[4]}");
+
+        var uncompressedLength = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(5, 4));
+        var compressedLength = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(9, 4));
+        var expectedChecksum = BinaryPrimitives.ReadUInt64LittleEndian(header.AsSpan(13, 8));
+
+        if (uncompressedLength > int.MaxValue)
+            return PackEntryProbe.Invalid($"uncompressed length {uncompressedLength} out of range");
+
+        if (compressedLength > remaining - HeaderSize)
+            return PackEntryProbe.Invalid($"entry claims {compressedLength} payload bytes but only {remaining - HeaderSize} remain before end of file");
+
+        var compressed = GC.AllocateUninitializedArray<byte>((int)compressedLength);
+        var bodyRead = await ReadExactlyAtOrEofAsync(handle, compressed, offset + HeaderSize, ct).ConfigureAwait(false);
+        if (bodyRead != compressed.Length)
+            return PackEntryProbe.Invalid($"payload truncated ({bodyRead} of {compressed.Length} bytes readable)");
+
+        if (XxHash3.HashToUInt64(compressed) != expectedChecksum)
+            return PackEntryProbe.Invalid("checksum mismatch");
+
+        var totalLength = HeaderSize + (int)compressedLength;
+        if (!decompress)
+            return PackEntryProbe.Valid(totalLength, null);
+
+        byte[] data;
+        try
+        {
+            data = DecompressData(compressed, (int)uncompressedLength);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not OutOfMemoryException)
+        {
+            return PackEntryProbe.Invalid($"decompression failed ({ex.GetType().Name}: {ex.Message})");
+        }
+
+        return data.Length != uncompressedLength
+            ? PackEntryProbe.Invalid($"decompressed to {data.Length} bytes, header says {uncompressedLength}")
+            : PackEntryProbe.Valid(totalLength, data);
+    }
+
+    /// <summary>
+    /// Walks <c>[start, end)</c> of a pack and yields every valid entry and every damaged range
+    /// in file order. After a damaged entry the scan resumes at the next offset that holds a
+    /// complete, checksum-valid entry — it never skips by a length read from damaged bytes — so
+    /// damage costs exactly the bytes that are damaged and nothing after them.
+    /// </summary>
+    internal static async IAsyncEnumerable<PackScanItem> ScanAsync(
+        SafeFileHandle handle, long start, long end, bool decompress,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        var position = start;
+        while (position < end)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var probe = await ProbeAtAsync(handle, position, end, decompress, ct).ConfigureAwait(false);
+            if (probe.IsValid)
+            {
+                yield return new PackScanItem(position, probe.Length, probe.Data, null);
+                position += probe.Length;
+                continue;
+            }
+
+            var next = await FindNextValidEntryAsync(handle, position + 1, end, ct).ConfigureAwait(false);
+            var badEnd = next < 0 ? end : next;
+            yield return new PackScanItem(position, badEnd - position, null, probe.Problem);
+            position = badEnd;
+        }
+    }
+
+    /// <summary>
+    /// The offset of the first complete, checksum-valid entry at or after <paramref name="from"/>,
+    /// or -1 when there is none before <paramref name="end"/>.
+    /// </summary>
+    internal static async Task<long> FindNextValidEntryAsync(SafeFileHandle handle, long from, long end, CancellationToken ct = default)
+    {
+        const int blockSize = 64 * 1024;
+        var magicBytes = new byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(magicBytes, Magic);
+
+        var buffer = new byte[blockSize + 3];
+        var blockStart = from;
+
+        while (blockStart < end)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var want = (int)Math.Min(buffer.Length, end - blockStart);
+            var read = await ReadExactlyAtOrEofAsync(handle, buffer.AsMemory(0, want), blockStart, ct).ConfigureAwait(false);
+            if (read < 4)
+                return -1;
+
+            var searchFrom = 0;
+            while (true)
+            {
+                var hit = buffer.AsSpan(searchFrom, read - searchFrom).IndexOf(magicBytes);
+                if (hit < 0)
+                    break;
+
+                var candidate = blockStart + searchFrom + hit;
+                var probe = await ProbeAtAsync(handle, candidate, end, decompress: false, ct).ConfigureAwait(false);
+                if (probe.IsValid)
+                    return candidate;
+
+                searchFrom += hit + 1;
+            }
+
+            // Overlap by three bytes so a magic straddling two blocks is still found.
+            if (blockStart + read >= end)
+                return -1;
+
+            blockStart += read - 3;
+        }
+
+        return -1;
+    }
+
     private static byte[] CompressData(ReadOnlyMemory<byte> data)
     {
         return CompressorPool.Value!.Wrap(data.Span);
@@ -227,4 +384,24 @@ internal static class PackFileEntry
 
         return totalRead;
     }
+}
+
+/// <summary>Outcome of validating one pack entry in place.</summary>
+/// <param name="IsValid">Whether the bytes form a complete, checksum-valid entry.</param>
+/// <param name="Length">Total entry length (header plus payload) when valid.</param>
+/// <param name="Data">The decompressed payload, when requested and valid.</param>
+/// <param name="Problem">Why the bytes are not a valid entry, when invalid.</param>
+internal readonly record struct PackEntryProbe(bool IsValid, int Length, byte[]? Data, string? Problem)
+{
+    public static PackEntryProbe Valid(int length, byte[]? data) => new(true, length, data, null);
+    public static PackEntryProbe Invalid(string problem) => new(false, 0, null, problem);
+}
+
+/// <summary>
+/// One step of a tolerant pack scan: either a valid entry (<see cref="Problem"/> is null) or a
+/// damaged byte range that could not be read as an entry.
+/// </summary>
+internal readonly record struct PackScanItem(long Offset, long Length, byte[]? Data, string? Problem)
+{
+    public bool IsValid => Problem is null;
 }

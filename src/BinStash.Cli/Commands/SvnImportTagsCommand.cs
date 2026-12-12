@@ -80,8 +80,8 @@ public sealed partial class SvnImportTagsCommand : TenantCommandBase
 
     protected override async ValueTask ExecuteCommandAsync(IConsole console)
     {
-        var api = new BinStashApiClient(GetUrl(), AuthTokenFactory, console, AuthScheme);
-        var ingestClient = new BinStashGrpcClient(GetGrpcUrl(), AuthTokenFactory, AuthScheme);
+        var api = new BinStashApiClient(GetUrl(), AuthTokenFactory, console, AuthScheme, AuthTokenRenewer);
+        var ingestClient = new BinStashGrpcClient(GetGrpcUrl(), AuthTokenFactory, AuthScheme, AuthTokenRenewer);
 
         var repositories = await api.GetRepositoriesAsync(GetTenantId());
         var repository = repositories?.FirstOrDefault(r => r.Name.Equals(RepositoryName, StringComparison.OrdinalIgnoreCase));

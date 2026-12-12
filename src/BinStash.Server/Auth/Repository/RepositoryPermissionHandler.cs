@@ -31,6 +31,16 @@ public class RepositoryPermissionHandler(BinStashDbContext db) : AuthorizationHa
         if (!Guid.TryParse(userIdStr, out var userId))
             return;
 
+        // The repository must belong to the tenant the request is made under, whoever the caller
+        // is. Checked first, before any override: an admin of one tenant (or of the instance) who
+        // names another tenant's repository under a tenant they do administer would otherwise pass
+        // on the strength of the wrong tenant. Every later check is therefore about the right one.
+        var repoInTenant = await db.Repositories
+            .AnyAsync(r => r.Id == resource.RepoId && r.TenantId == resource.TenantId);
+
+        if (!repoInTenant)
+            return;
+
         // Machine subjects (service-account API keys) are authorized by key scopes, and only for
         // repositories belonging to the tenant the service account itself belongs to.
         // tenant:member grants Read/Write (publish); tenant:admin additionally grants repo Admin.
@@ -38,10 +48,8 @@ public class RepositoryPermissionHandler(BinStashDbContext db) : AuthorizationHa
         {
             var ownsTenant = await db.ServiceAccounts
                 .AnyAsync(sa => sa.Id == userId && sa.TenantId == resource.TenantId);
-            var machineRepoInTenant = await db.Repositories
-                .AnyAsync(r => r.Id == resource.RepoId && r.TenantId == resource.TenantId);
 
-            if (ownsTenant && machineRepoInTenant)
+            if (ownsTenant)
             {
                 var scopes = context.User.FindAll("scope").Select(c => c.Value).ToList();
                 var granted = requirement.Permission switch
@@ -58,7 +66,8 @@ public class RepositoryPermissionHandler(BinStashDbContext db) : AuthorizationHa
             return;
         }
 
-        // check if user is instance admin
+        // Instance admins may act in any tenant, but still only through the tenant that owns the
+        // repository (checked above).
         var isInstanceAdmin = await db.UserRoles.Where(ur => ur.UserId == userId)
             .Join(db.Roles, ur => ur.RoleId, r => r.Id, (ur, r) => r)
             .AnyAsync(r => r.Name == "InstanceAdmin");
@@ -75,7 +84,7 @@ public class RepositoryPermissionHandler(BinStashDbContext db) : AuthorizationHa
         if (!isMember)
             return;
         
-        // Tenant-admin override
+        // Tenant-admin override, for repositories of this tenant only (checked above).
         var isTenantAdmin = await db.TenantRoleAssignments.AnyAsync(r =>
             r.TenantId == resource.TenantId &&
             r.UserId == userId &&
@@ -86,13 +95,6 @@ public class RepositoryPermissionHandler(BinStashDbContext db) : AuthorizationHa
             context.Succeed(requirement);
             return;
         }
-        
-        // Repo must belong to tenant (this is a cheap safety check)
-        var repoInTenant = await db.Repositories
-            .AnyAsync(r => r.Id == resource.RepoId && r.TenantId == resource.TenantId);
-
-        if (!repoInTenant)
-            return;
         
         // Direct user assignment
         var role = await db.RepositoryRoleAssignments

@@ -14,6 +14,8 @@ export type SetupStep =
   | 'StorageClass'
   | 'StorageClassDefaultMappings'
   | 'InstanceAdmin'
+  /** Single-tenant mode only: an instance admin exists but no workspace admin yet. */
+  | 'TenantAdmin'
   | 'Review'
   | 'Done'
 

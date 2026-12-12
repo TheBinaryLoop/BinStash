@@ -152,6 +152,33 @@ public static class VarIntUtils
         return (T)result;
     }
 
+    /// <summary>
+    /// Reads a signed 32-bit varint, or returns <c>null</c> when the stream is already at its end.
+    /// A stream that ends part-way through the varint is still an <see cref="EndOfStreamException"/>.
+    /// </summary>
+    public static async Task<int?> TryReadInt32VarIntAsync(Stream s, CancellationToken ct = default)
+    {
+        var buffer = new byte[1];
+        if (await s.ReadAsync(buffer, ct).ConfigureAwait(false) == 0)
+            return null;
+
+        var first = true;
+
+        async ValueTask<byte> ReadByteAsync()
+        {
+            if (first)
+            {
+                first = false;
+                return buffer[0];
+            }
+
+            await s.ReadExactlyAsync(buffer, ct).ConfigureAwait(false);
+            return buffer[0];
+        }
+
+        return await ReadSignedVarInt32CoreAsync(ReadByteAsync).ConfigureAwait(false);
+    }
+
     #endregion
 
     #region Core Read Logic

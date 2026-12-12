@@ -209,6 +209,29 @@ public sealed class BackgroundJobService(
             };
         }
 
+        else if (job.JobType == BackgroundJobTypes.ChunkStoreVerify)
+        {
+            var jobData = job.JobData is not null
+                ? JsonSerializer.Deserialize<ChunkStoreVerifyJobData>(job.JobData)
+                : null;
+            var progress = job.ProgressData is not null
+                ? JsonSerializer.Deserialize<ChunkStoreVerifyProgressData>(job.ProgressData)
+                : null;
+
+            return new BackgroundJobGql
+            {
+                Id = job.Id,
+                JobType = job.JobType,
+                Status = job.Status.ToString(),
+                ChunkStoreId = jobData?.ChunkStoreId ?? Guid.Empty,
+                CreatedAt = job.CreatedAt,
+                StartedAt = job.StartedAt,
+                CompletedAt = job.CompletedAt,
+                ErrorDetails = job.ErrorDetails,
+                VerifyProgress = Services.ChunkStores.VerifyProgressMapper.ToGql(progress),
+            };
+        }
+
         // Generic / unknown job type
         return new BackgroundJobGql
         {

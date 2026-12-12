@@ -129,12 +129,73 @@ public static class AuditActions
     /// </summary>
     public const string AuthApiKeyRejected = "auth.api_key.rejected";
 
+    /// <summary>
+    /// A login through an OpenID Connect provider completed and a BinStash session or token was
+    /// issued. Metadata names the provider and how the account was resolved
+    /// (existing link, linked by verified email, or provisioned).
+    /// </summary>
+    public const string AuthSsoLoginSucceeded = "auth.sso.login.succeeded";
+
+    /// <summary>
+    /// An OpenID Connect login reached BinStash but was refused by the linking rules — unverified
+    /// email, disallowed domain, an account that may not be linked implicitly, and so on.
+    /// </summary>
+    public const string AuthSsoLoginFailed = "auth.sso.login.failed";
+
+    /// <summary>The CLI exchanged a one-time SSO code (plus its PKCE verifier) for tokens.</summary>
+    public const string AuthSsoCliTokenIssued = "auth.sso.cli_token.issued";
+
+    /// <summary>A CLI SSO code was presented and refused: expired, replayed, or the verifier did not match.</summary>
+    public const string AuthSsoCliTokenRejected = "auth.sso.cli_token.rejected";
+
+    /// <summary>An IdP identity (issuer + subject) was linked to an existing account by its verified email.</summary>
+    public const string UserExternalLoginLinked = "user.external_login.linked";
+
+    /// <summary>An account was created just-in-time for an IdP identity.</summary>
+    public const string UserSsoProvisioned = "user.sso_provisioned";
+
     public const string UserRegistered = "user.registered";
     public const string UserEmailConfirmed = "user.email_confirmed";
     public const string UserPasswordResetRequested = "user.password.reset_requested";
     public const string UserPasswordResetCompleted = "user.password.reset_completed";
     public const string UserTwoFactorEnabled = "user.two_factor.enabled";
     public const string UserTwoFactorDisabled = "user.two_factor.disabled";
+
+    /// <summary>
+    /// A signed-in user changed their own password (<c>/api/auth/manage/info</c>). Their other
+    /// sessions and refresh tokens end with it.
+    /// </summary>
+    public const string UserPasswordChanged = "user.password.changed";
+
+    // ---- Account administration by an instance admin ------------------------------------------
+    //
+    // Written when an instance admin provisions or repairs an account directly, which is how an
+    // instance without working email onboards anyone at all. The actor is the admin; the target is
+    // the account acted on. Passwords — chosen or generated — are never recorded.
+
+    /// <summary>An instance admin created an account, already email-confirmed.</summary>
+    public const string UserCreatedByAdmin = "user.admin.created";
+
+    /// <summary>An instance admin marked an account's email address as confirmed.</summary>
+    public const string UserEmailConfirmedByAdmin = "user.admin.email_confirmed";
+
+    /// <summary>An instance admin set a new password on an account.</summary>
+    public const string UserPasswordResetByAdmin = "user.admin.password_reset";
+
+    /// <summary>
+    /// An instance admin disabled an account (offboarding): sign-in is refused, and its sessions,
+    /// refresh tokens and API keys stop working.
+    /// </summary>
+    public const string UserDisabledByAdmin = "user.admin.disabled";
+
+    /// <summary>An instance admin re-enabled a disabled account.</summary>
+    public const string UserEnabledByAdmin = "user.admin.enabled";
+
+    /// <summary>
+    /// An instance admin erased a disabled account's personal data (GDPR erasure). The entry names
+    /// the account by id only.
+    /// </summary>
+    public const string UserAnonymizedByAdmin = "user.admin.anonymized";
 
     /// <summary>
     /// A request was refused because the tenant is over its plan. Recorded because "the tenant
@@ -158,6 +219,11 @@ public static class AuditActions
     public const string ServiceAccountCreated = "service_account.created";
     public const string ServiceAccountUpdated = "service_account.updated";
     public const string ServiceAccountDeleted = "service_account.deleted";
+
+    /// <summary>A tenant admin disabled a service account; every one of its API keys is refused.</summary>
+    public const string ServiceAccountDisabled = "service_account.disabled";
+
+    public const string ServiceAccountEnabled = "service_account.enabled";
     public const string ApiKeyCreated = "service_account.api_key.created";
     public const string ApiKeyDeleted = "service_account.api_key.deleted";
 
@@ -170,8 +236,15 @@ public static class AuditActions
     public const string MemberLeft = "tenant.member.left";
     public const string InvitationAccepted = "tenant.invitation.accepted";
 
+    /// <summary>
+    /// An instance admin added an existing account to a tenant directly, without an invitation.
+    /// Written to the tenant it affects so the tenant's own admins can see who joined and how.
+    /// </summary>
+    public const string MemberAddedByAdmin = "tenant.member.added";
+
     public const string ChunkStoreCreated = "chunk_store.created";
     public const string ChunkStoreRebuildStarted = "chunk_store.rebuild.started";
+    public const string ChunkStoreVerifyStarted = "chunk_store.verify.started";
     public const string ChunkStoreGcStarted = "chunk_store.gc.started";
     public const string ChunkStoreUpgradeStarted = "chunk_store.upgrade.started";
 
@@ -179,5 +252,6 @@ public static class AuditActions
     public const string InstanceTenancyConfigChanged = "instance.tenancy_config.changed";
     public const string InstanceDomainConfigChanged = "instance.domain_config.changed";
     public const string InstanceGcConfigChanged = "instance.gc_config.changed";
+    public const string InstanceSsoConfigChanged = "instance.sso_config.changed";
     public const string InstanceStorageDefaultsChanged = "instance.storage_defaults.changed";
 }

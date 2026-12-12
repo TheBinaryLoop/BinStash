@@ -18,6 +18,8 @@ using System.Threading.Channels;
 using BinStash.Core.Auth.Instance;
 using BinStash.Core.Entities;
 using BinStash.Core.Serialization;
+using BinStash.Core.Storage;
+using BinStash.Core.Storage.Gc;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
 using BinStash.Server.GraphQL.Auth;
@@ -40,8 +42,12 @@ public sealed class ChunkStoreMutationService
     private readonly IOptions<StorageSettings> _storageOptions;
     private readonly RebuildJobChannel _rebuildJobChannel;
     private readonly GcJobChannel _gcJobChannel;
+    private readonly VerifyJobChannel _verifyJobChannel;
     private readonly Channel<Guid> _upgradeJobChannel;
     private readonly IAuditLogWriter _audit;
+    private readonly IChunkStoreStorageFactory _storageFactory;
+    private readonly ChunkStoreJobGate _jobGate;
+    private readonly IOptionsMonitor<GarbageCollectionOptions> _gcOptions;
 
     public ChunkStoreMutationService(
         BinStashDbContext db,
@@ -51,7 +57,11 @@ public sealed class ChunkStoreMutationService
         RebuildJobChannel rebuildJobChannel,
         GcJobChannel gcJobChannel,
         Channel<Guid> upgradeJobChannel,
-        IAuditLogWriter audit)
+        IAuditLogWriter audit,
+        IChunkStoreStorageFactory storageFactory,
+        VerifyJobChannel verifyJobChannel,
+        ChunkStoreJobGate jobGate,
+        IOptionsMonitor<GarbageCollectionOptions> gcOptions)
     {
         _db = db;
         _httpContextAccessor = httpContextAccessor;
@@ -61,6 +71,10 @@ public sealed class ChunkStoreMutationService
         _gcJobChannel = gcJobChannel;
         _upgradeJobChannel = upgradeJobChannel;
         _audit = audit;
+        _storageFactory = storageFactory;
+        _verifyJobChannel = verifyJobChannel;
+        _jobGate = jobGate;
+        _gcOptions = gcOptions;
     }
 
     public async Task<ChunkStoreGql> CreateChunkStoreAsync(CreateChunkStoreInput input, CancellationToken ct)
@@ -165,6 +179,9 @@ public sealed class ChunkStoreMutationService
             ChunkerOptions = chunkerOptions
         };
 
+        if (!ChunkStoreLockBootstrapper.TryOpenNewStore(_storageFactory, chunkStore, out var lockError))
+            throw new GraphQLException(lockError!);
+
         _db.ChunkStores.Add(chunkStore);
         await _db.SaveChangesAsync(ct);
 
@@ -206,33 +223,46 @@ public sealed class ChunkStoreMutationService
         if (store is null)
             throw new GraphQLException($"Chunk store '{chunkStoreId}' not found.");
 
-        var hasActiveJob = await _db.BackgroundJobs
-            .AsNoTracking()
-            .ForChunkStore(BackgroundJobTypes.ChunkStoreRebuild, chunkStoreId)
-            .AnyAsync(j => j.Status == BackgroundJobStatus.Pending || j.Status == BackgroundJobStatus.Running, ct);
-
-        if (hasActiveJob)
-            throw new GraphQLException("A rebuild job is already running or pending for this chunk store.");
-
-        var jobData = new ChunkStoreRebuildJobData { ChunkStoreId = chunkStoreId };
-
-        var job = new BackgroundJob
-        {
-            Id = Guid.NewGuid(),
-            JobType = BackgroundJobTypes.ChunkStoreRebuild,
-            Status = BackgroundJobStatus.Pending,
-            JobData = JsonSerializer.Serialize(jobData),
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        _db.BackgroundJobs.Add(job);
-        await _db.SaveChangesAsync(ct);
+        var job = await EnqueueOrRefuseAsync(chunkStoreId, BackgroundJobTypes.ChunkStoreRebuild,
+            new ChunkStoreRebuildJobData { ChunkStoreId = chunkStoreId }, ct);
 
         await _rebuildJobChannel.Channel.Writer.WriteAsync(job.Id, ct);
 
         await _audit.WriteAsync(new AuditEntryDraft
         {
             Action = AuditActions.ChunkStoreRebuildStarted,
+            InstanceScoped = true,
+            TargetType = nameof(ChunkStore),
+            TargetId = chunkStoreId.ToString(),
+            TargetName = store.Name,
+            Metadata = new Dictionary<string, object?> { ["jobId"] = job.Id }
+        }, ct);
+
+        return MapJobToGql(job, chunkStoreId);
+    }
+
+    /// <summary>
+    /// Queues an integrity verification of a chunk store (see <c>ChunkStoreVerifyService</c>). The store is not
+    /// modified; the catalogue rows of objects proven missing or damaged are removed so a republish repairs them.
+    /// Refused while any other maintenance job runs on the store (see <see cref="ChunkStoreJobGate"/>).
+    /// </summary>
+    public async Task<BackgroundJobGql> VerifyChunkStoreAsync(Guid chunkStoreId, CancellationToken ct)
+    {
+        var user = _httpContextAccessor.HttpContext?.User ?? throw new GraphQLException("No user context.");
+        await GraphQlAuth.EnsureInstancePermissionAsync(user, _authorizationService, InstancePermission.Admin);
+
+        var store = await _db.ChunkStores.FindAsync(new object[] { chunkStoreId }, ct);
+        if (store is null)
+            throw new GraphQLException($"Chunk store '{chunkStoreId}' not found.");
+
+        var job = await EnqueueOrRefuseAsync(chunkStoreId, BackgroundJobTypes.ChunkStoreVerify,
+            new ChunkStoreVerifyJobData { ChunkStoreId = chunkStoreId }, ct);
+
+        await _verifyJobChannel.Channel.Writer.WriteAsync(job.Id, ct);
+
+        await _audit.WriteAsync(new AuditEntryDraft
+        {
+            Action = AuditActions.ChunkStoreVerifyStarted,
             InstanceScoped = true,
             TargetType = nameof(ChunkStore),
             TargetId = chunkStoreId.ToString(),
@@ -255,31 +285,13 @@ public sealed class ChunkStoreMutationService
         if (store.Type != BinStash.Core.Entities.ChunkStoreType.Local)
             throw new GraphQLException("Release upgrade is currently only supported for local chunk stores.");
 
-        var hasActiveJob = await _db.BackgroundJobs
-            .AsNoTracking()
-            .ForChunkStore(BackgroundJobTypes.ReleaseUpgrade, chunkStoreId)
-            .AnyAsync(j => j.Status == BackgroundJobStatus.Pending || j.Status == BackgroundJobStatus.Running, ct);
-
-        if (hasActiveJob)
-            throw new GraphQLException("An upgrade job is already running or pending for this chunk store.");
-
         var jobData = new ReleaseUpgradeJobData
         {
             ChunkStoreId = chunkStoreId,
             TargetSerializerVersion = ReleasePackageSerializer.Version
         };
 
-        var job = new BackgroundJob
-        {
-            Id = Guid.NewGuid(),
-            JobType = BackgroundJobTypes.ReleaseUpgrade,
-            Status = BackgroundJobStatus.Pending,
-            JobData = JsonSerializer.Serialize(jobData),
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        _db.BackgroundJobs.Add(job);
-        await _db.SaveChangesAsync(ct);
+        var job = await EnqueueOrRefuseAsync(chunkStoreId, BackgroundJobTypes.ReleaseUpgrade, jobData, ct);
 
         await _upgradeJobChannel.Writer.WriteAsync(job.Id, ct);
 
@@ -307,7 +319,9 @@ public sealed class ChunkStoreMutationService
     /// The run is safe to start at any time: it never takes the store offline, and reads and
     /// writes continue against it throughout. What it reclaims is content no release reaches any
     /// more — orphans left by ingest sessions that never finalised, and anything a deleted
-    /// release was the last reference to.
+    /// release was the last reference to. It is refused only while another maintenance job
+    /// (rebuild, verify, release upgrade, or another collection) is queued or running for the
+    /// store — see <see cref="ChunkStoreJobGate"/>.
     /// </para>
     /// </summary>
     /// <param name="dryRun">Report what would be collected without changing anything.</param>
@@ -330,13 +344,16 @@ public sealed class ChunkStoreMutationService
         if (store is null)
             throw new GraphQLException($"Chunk store '{chunkStoreId}' not found.");
 
-        if (retentionHours is < 0)
-            throw new GraphQLException("Retention hours cannot be negative.");
+        // Checked here so the operator hears it at once, and again by the run itself (Validate),
+        // which is what covers configuration and the schedule too (audit F21).
+        if (retentionHours is { } hours)
+        {
+            if (double.IsNaN(hours) || double.IsInfinity(hours) || hours > 24 * 365 * 10)
+                throw new GraphQLException("Retention hours must be a finite number of at most ten years.");
 
-        var conflicting = await ChunkStoreJobQueries.HasActiveMaintenanceJobAsync(_db, chunkStoreId, ct);
-
-        if (conflicting)
-            throw new GraphQLException("A garbage-collection or rebuild job is already running or pending for this chunk store.");
+            if (_gcOptions.CurrentValue.RetentionProblem(TimeSpan.FromHours(hours)) is { } problem)
+                throw new GraphQLException(problem);
+        }
 
         var jobData = new ChunkStoreGcJobData
         {
@@ -346,17 +363,7 @@ public sealed class ChunkStoreMutationService
             RetentionHoursOverride = retentionHours
         };
 
-        var job = new BackgroundJob
-        {
-            Id = Guid.NewGuid(),
-            JobType = BackgroundJobTypes.ChunkStoreGc,
-            Status = BackgroundJobStatus.Pending,
-            JobData = JsonSerializer.Serialize(jobData),
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        _db.BackgroundJobs.Add(job);
-        await _db.SaveChangesAsync(ct);
+        var job = await EnqueueOrRefuseAsync(chunkStoreId, BackgroundJobTypes.ChunkStoreGc, jobData, ct);
 
         await _gcJobChannel.Channel.Writer.WriteAsync(job.Id, ct);
 
@@ -377,6 +384,15 @@ public sealed class ChunkStoreMutationService
         }, ct);
 
         return MapJobToGql(job, chunkStoreId);
+    }
+
+    /// <summary>
+    /// Queues the job through <see cref="ChunkStoreJobGate"/>, or refuses with the job that blocks it.
+    /// </summary>
+    private async Task<BackgroundJob> EnqueueOrRefuseAsync(Guid chunkStoreId, string jobType, object jobData, CancellationToken ct)
+    {
+        var admission = await _jobGate.TryEnqueueAsync(_db, chunkStoreId, jobType, jobData, ct);
+        return admission.Job ?? throw new GraphQLException(ChunkStoreJobGate.RefusalMessage(jobType, admission.BlockingJob!));
     }
 
     private static BackgroundJobGql MapJobToGql(BackgroundJob job, Guid chunkStoreId) => new()

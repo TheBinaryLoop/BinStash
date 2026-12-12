@@ -14,10 +14,12 @@
 //      along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 using System.Security.Claims;
+using BinStash.Core.Auth;
 using BinStash.Core.Entities;
 using BinStash.Core.Storage;
 using BinStash.Infrastructure.Data;
 using BinStash.Server.Configuration;
+using BinStash.Server.HostedServices;
 using BinStash.Server.Services.ChunkStores;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Identity;
@@ -49,7 +51,8 @@ public static class SetupEndpoints
         // TODO: If instance admin user: Show instance admin dashboard and stuff
         
         var group = app.MapGroup("/api/setup")
-            .WithTags("Setup");
+            .WithTags("Setup")
+            .AddEndpointFilter(RefuseAfterSetupAsync);
 
         group.MapPost("/claim", ClaimAsync)
             .AllowAnonymous();
@@ -124,6 +127,30 @@ public static class SetupEndpoints
         return Results.Ok(new { ok = true });
     }
 
+    /// <summary>
+    /// Closes every setup route once setup has finished, except the anonymous status and logout.
+    /// </summary>
+    /// <remarks>
+    /// The setup cookie stays valid for up to 15 minutes after <c>finish</c>, and several steps
+    /// had no check of their own: <c>default-tenant</c> would create a tenant and repoint the
+    /// default tenant, <c>chunk-stores/create</c> would add a chunk store, and <c>status</c> listed
+    /// the instance's administrators — to whoever held the setup code, on a running instance.
+    /// One check here covers every route, including ones added later.
+    /// </remarks>
+    private static async ValueTask<object?> RefuseAfterSetupAsync(EndpointFilterInvocationContext ctx, EndpointFilterDelegate next)
+    {
+        var path = ctx.HttpContext.Request.Path;
+        if (path.StartsWithSegments("/api/setup/status", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWithSegments("/api/setup/logout", StringComparison.OrdinalIgnoreCase))
+            return await next(ctx);
+
+        var db = ctx.HttpContext.RequestServices.GetRequiredService<BinStashDbContext>();
+        var initialized = await db.SetupStates.AsNoTracking().AnyAsync(x => x.Id == 1 && x.IsInitialized);
+        return initialized
+            ? SetupProblem(StatusCodes.Status409Conflict, "Setup is already complete.")
+            : await next(ctx);
+    }
+
     private static async Task<IResult> StatusAsync(HttpContext http, BinStashDbContext db)
     {
         var state = await db.SetupStates.AsNoTracking().SingleAsync(x => x.Id == 1);
@@ -133,7 +160,8 @@ public static class SetupEndpoints
         var isSetupAuthenticated = authResult.Succeeded
                         && authResult.Principal?.FindFirstValue("setup") == "true";
         
-        if (!isSetupAuthenticated)
+        // Once setup has finished, the setup session sees no more than anyone else.
+        if (!isSetupAuthenticated || state.IsInitialized)
         {
             // Not authenticated for setup, only return limited status
             if (state.IsInitialized)
@@ -249,7 +277,7 @@ public static class SetupEndpoints
         return Results.Ok(types);
     }
     
-    private static async Task<IResult> EnsureChunkStoreAsync(EnsureChunkStoreRequest req, BinStashDbContext db, IChunkStoreService chunkStoreService)
+    private static async Task<IResult> EnsureChunkStoreAsync(EnsureChunkStoreRequest req, BinStashDbContext db, IChunkStoreService chunkStoreService, IChunkStoreStorageFactory storageFactory)
     {
         var state = await db.SetupStates.SingleAsync(x => x.Id == 1);
         if (state.IsInitialized) 
@@ -282,6 +310,9 @@ public static class SetupEndpoints
                 _ => throw new ArgumentOutOfRangeException(nameof(req.Type), req.Type, "Unsupported chunk store type.")
             };
             var store = new ChunkStore(req.Name, req.Type, backendSettings);
+            if (!ChunkStoreLockBootstrapper.TryOpenNewStore(storageFactory, store, out var lockError))
+                return Results.Conflict(lockError);
+
             db.ChunkStores.Add(store);
             await db.SaveChangesAsync();
             existing = store;
@@ -381,6 +412,24 @@ public static class SetupEndpoints
         return Results.Ok(new {});
     }
 
+    /// <summary>
+    /// Creates the setup administrator.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The whole request is validated before anything is written: an earlier version created the
+    /// account first and only then refused a workspace-admin flag that multi-tenant mode has no
+    /// workspace for, leaving an account without any role behind — and <c>finish</c> then
+    /// completed setup with no instance administrator at all.
+    /// </para>
+    /// <para>
+    /// What is written (the account, its roles, the next step) is written in one transaction, so a
+    /// failure part-way leaves nothing behind. A retry is still safe when an earlier attempt did
+    /// leave an account (an instance set up before this fix): an account without any role or
+    /// membership is adopted when the supplied password is its password, checked with lockout
+    /// counting; any other existing account is refused.
+    /// </para>
+    /// </remarks>
     private static async Task<IResult> CreateAdminAsync(
         CreateAdminRequest req,
         BinStashDbContext db,
@@ -390,36 +439,106 @@ public static class SetupEndpoints
     )
     {
         var state = await db.SetupStates.SingleAsync(x => x.Id == 1);
-        if (state.IsInitialized) return Results.Conflict("already_initialized");
-        if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.Password))
-            return Results.BadRequest("Email and Password required.");
-
-        var existing = await users.FindByEmailAsync(req.Email);
-        if (existing is not null) return Results.Conflict("User already exists.");
-
-        var user = new BinStashUser
-        {
-            Id = Guid.CreateVersion7(),
-            Email = req.Email,
-            UserName = req.Email,
-            EmailConfirmed = true,
-            FirstName = req.FirstName ?? "Admin",
-            LastName = req.LastName ?? "User",
-            OnboardingCompleted = true
-        };
-
-        var cr = await users.CreateAsync(user, req.Password);
-        if (!cr.Succeeded)
-            return Results.BadRequest(cr.Errors);
+        if (state.IsInitialized)
+            return SetupProblem(StatusCodes.Status409Conflict, "Setup is already complete.");
 
         var mode = state.TenancyMode ?? tenancyOpts.Value.Mode.ToString();
+        if (mode is not ("Single" or "Multi"))
+            return SetupProblem(StatusCodes.Status400BadRequest, "Choose the tenancy mode before creating the administrator.");
+
+        // ---- validate everything before writing anything --------------------------------------
+
+        if (string.IsNullOrWhiteSpace(req.Email) || string.IsNullOrWhiteSpace(req.Password))
+            return SetupProblem(StatusCodes.Status400BadRequest, "Email and password are required.");
+
+        if (mode == "Multi")
+        {
+            if (req.IsTenantAdmin)
+                return SetupProblem(StatusCodes.Status400BadRequest,
+                    "In multi-tenant mode there is no default workspace to administer, so the administrator " +
+                    "cannot be a workspace administrator (isTenantAdmin must be false). Workspace administrators " +
+                    "are assigned when workspaces are created.");
+            if (!req.IsInstanceAdmin)
+                return SetupProblem(StatusCodes.Status400BadRequest,
+                    "In multi-tenant mode the setup administrator must be an instance administrator (isInstanceAdmin must be true).");
+        }
+        else if (!req.IsInstanceAdmin && !req.IsTenantAdmin)
+        {
+            return SetupProblem(StatusCodes.Status400BadRequest,
+                "The administrator must be an instance administrator, a workspace administrator, or both.");
+        }
+
+        var tenantId = Guid.Empty;
+        if (req.IsTenantAdmin)
+        {
+            tenantId = tenancyOpts.Value.DefaultTenantId;
+            if (tenantId == Guid.Empty || !await db.Tenants.AnyAsync(x => x.Id == tenantId))
+                return SetupProblem(StatusCodes.Status400BadRequest, "The default workspace is not configured yet; complete the workspace step first.");
+        }
+
+        var user = await users.FindByEmailAsync(req.Email);
+        var isNew = user is null;
+        if (user is not null)
+        {
+            // Adopted only when it can be nothing but the wizard's own half-created account from an
+            // earlier attempt — no role, no membership, lockout on — and the caller knows its
+            // password. Every refusal reads the same, so it tells nothing about the password.
+            if (!await IsAdoptableLeftoverAsync(db, users, user))
+                return AccountExistsProblem();
+
+            // Counted like a sign-in, so the setup code is no way round the lockout.
+            if (await users.IsLockedOutAsync(user))
+                return SetupProblem(StatusCodes.Status423Locked, "This account is locked after too many failed attempts. Try again later or use another email.");
+
+            if (!await users.CheckPasswordAsync(user, req.Password))
+            {
+                await users.AccessFailedAsync(user);
+                return AccountExistsProblem();
+            }
+
+            await users.ResetAccessFailedCountAsync(user);
+        }
+        else
+        {
+            user = new BinStashUser
+            {
+                Id = Guid.CreateVersion7(),
+                Email = req.Email,
+                UserName = req.Email,
+                EmailConfirmed = true,
+                FirstName = req.FirstName ?? "Admin",
+                LastName = req.LastName ?? "User",
+                OnboardingCompleted = true
+            };
+
+            var problems = new List<string>();
+            foreach (var validator in users.UserValidators)
+            {
+                var result = await validator.ValidateAsync(users, user);
+                problems.AddRange(result.Errors.Select(e => e.Description));
+            }
+            foreach (var validator in users.PasswordValidators)
+            {
+                var result = await validator.ValidateAsync(users, user, req.Password);
+                problems.AddRange(result.Errors.Select(e => e.Description));
+            }
+            if (problems.Count > 0)
+                return SetupProblem(StatusCodes.Status400BadRequest, string.Join(" ", problems));
+        }
+
+        // ---- write, all or nothing ---------------------------------------------------------------
+
+        await using var tx = await db.Database.BeginTransactionAsync();
+
+        if (isNew)
+        {
+            var cr = await users.CreateAsync(user, req.Password);
+            if (!cr.Succeeded)
+                return SetupProblem(StatusCodes.Status400BadRequest, string.Join(" ", cr.Errors.Select(e => e.Description)));
+        }
 
         if (req.IsTenantAdmin)
         {
-            var tenantId = tenancyOpts.Value.DefaultTenantId;
-            if (tenantId == Guid.Empty)
-                return Results.BadRequest("Single tenant not configured yet (TenantId missing).");
-
             // membership
             if (!await db.TenantMembers.AnyAsync(x => x.TenantId == tenantId && x.UserId == user.Id))
             {
@@ -445,18 +564,32 @@ public static class SetupEndpoints
 
             await db.SaveChangesAsync();
         }
-        
+
         if (req.IsInstanceAdmin)
         {
             const string roleName = "InstanceAdmin";
             if (!await roles.RoleExistsAsync(roleName))
-                await roles.CreateAsync(new IdentityRole<Guid>(roleName));
-            
-            await users.AddToRoleAsync(user, roleName);
+            {
+                var rr = await roles.CreateAsync(new IdentityRole<Guid>(roleName));
+                if (!rr.Succeeded)
+                    return SetupProblem(StatusCodes.Status400BadRequest, string.Join(" ", rr.Errors.Select(e => e.Description)));
+            }
+
+            if (!await users.IsInRoleAsync(user, roleName))
+            {
+                var ar = await users.AddToRoleAsync(user, roleName);
+                if (!ar.Succeeded)
+                    return SetupProblem(StatusCodes.Status400BadRequest, string.Join(" ", ar.Errors.Select(e => e.Description)));
+            }
         }
 
-        state.CurrentStep = mode == "Single" && req.IsInstanceAdmin ? "TenantAdmin" : "Review";
+        // Single mode needs a workspace administrator too; ask for one only if there is none yet.
+        var needsTenantAdmin = mode == "Single"
+                               && !await db.TenantRoleAssignments.AnyAsync(x => x.TenantId == tenancyOpts.Value.DefaultTenantId && x.RoleName == "TenantAdmin");
+        state.CurrentStep = needsTenantAdmin ? "TenantAdmin" : "Review";
         await db.SaveChangesAsync();
+        await tx.CommitAsync();
+
         return Results.Ok(new {});
     }
 
@@ -467,41 +600,54 @@ public static class SetupEndpoints
     )
     {
         var state = await db.SetupStates.SingleAsync(x => x.Id == 1);
-        if (state.IsInitialized) return Results.Conflict("already_initialized");
+        if (state.IsInitialized)
+            return SetupProblem(StatusCodes.Status409Conflict, "Setup is already complete.");
 
         var mode = state.TenancyMode ?? tenancyOpts.Value.Mode.ToString();
         if (mode is not ("Single" or "Multi"))
-            return Results.BadRequest("Tenancy mode not set.");
+            return SetupProblem(StatusCodes.Status400BadRequest, "Tenancy mode not set.");
 
         // invariants
         if (!await db.ChunkStores.AnyAsync())
-            return Results.BadRequest("At least one chunk-store required.");
+            return SetupProblem(StatusCodes.Status400BadRequest, "At least one chunk store is required.");
 
         if (!await db.StorageClasses.AnyAsync())
-            return Results.BadRequest("At least one storage class required.");
+            return SetupProblem(StatusCodes.Status400BadRequest, "At least one storage class is required.");
 
         if (mode == "Single")
         {
             var tenantId = tenancyOpts.Value.DefaultTenantId;
-            if (tenantId == Guid.Empty) return Results.BadRequest("Single tenant TenantId missing.");
-            if (!await db.Tenants.AnyAsync(x => x.Id == tenantId)) return Results.BadRequest("Tenant missing.");
+            if (tenantId == Guid.Empty) return SetupProblem(StatusCodes.Status400BadRequest, "Single tenant TenantId missing.");
+            if (!await db.Tenants.AnyAsync(x => x.Id == tenantId)) return SetupProblem(StatusCodes.Status400BadRequest, "Tenant missing.");
             if (!await db.StorageClassMappings.AnyAsync(x => x.TenantId == tenantId && x.IsDefault))
-                return Results.BadRequest("Default storage mapping missing for tenant.");
-            if (!await db.TenantRoleAssignments.AnyAsync(x => x.TenantId == tenantId && x.RoleName == "TenantAdmin"))
-                return Results.BadRequest("No tenant admin exists.");
+                return SetupProblem(StatusCodes.Status400BadRequest, "Default storage mapping missing for tenant.");
         }
         else
         {
             if (!await db.StorageClassDefaultMappings.AnyAsync(x => x.IsDefault))
-                return Results.BadRequest("Default storage mapping template missing.");
-            // Instance admin existence check is role-based; optional here
+                return SetupProblem(StatusCodes.Status400BadRequest, "Default storage mapping template missing.");
         }
 
-        // Set some basic config values
-        config["Email:Provider"] = "None";
-        config["Instance:Mode"] = "SelfHosted";
-        
-        
+        // Without an instance administrator nobody can manage the instance once setup is closed,
+        // and setup cannot be reopened. A missing administrator sends the wizard back to that step.
+        var instanceAdminExists = await db.UserRoles.AnyAsync(ur =>
+            db.Roles.Any(r => r.Id == ur.RoleId && r.Name == "InstanceAdmin")
+            && db.Users.Any(u => u.Id == ur.UserId));
+        var tenantAdminMissing = mode == "Single"
+                                 && !await db.TenantRoleAssignments.AnyAsync(x => x.TenantId == tenancyOpts.Value.DefaultTenantId && x.RoleName == "TenantAdmin");
+        if (!instanceAdminExists || tenantAdminMissing)
+        {
+            state.CurrentStep = "InstanceAdmin";
+            await db.SaveChangesAsync();
+            return SetupProblem(StatusCodes.Status400BadRequest, !instanceAdminExists
+                ? "No instance administrator exists. Create the administrator account before finishing setup."
+                : "No workspace administrator exists. Create the administrator account before finishing setup.");
+        }
+
+        // Defaults for a fresh instance — only where nothing is configured yet.
+        SetDefaultIfUnset(config, "Email:Provider", "None");
+        SetDefaultIfUnset(config, "Instance:Mode", "SelfHosted");
+
         state.IsInitialized = true;
         state.CompletedAt = DateTimeOffset.UtcNow;
         state.SetupVersion += 1;
@@ -512,7 +658,35 @@ public static class SetupEndpoints
 
         return Results.Ok(new { ok = true });
     }
-    
+
+    /// <summary>
+    /// A setup refusal as problem+json with the reason in <c>detail</c>, which is what the wizard
+    /// shows; a bare <c>BadRequest("…")</c> reached it only as "Bad Request".
+    /// </summary>
+    private static IResult SetupProblem(int status, string detail)
+        => Results.Problem(detail: detail, statusCode: status);
+
+    private static IResult AccountExistsProblem()
+        => SetupProblem(StatusCodes.Status409Conflict, "An account with this email already exists and cannot be used for setup. Use another email.");
+
+    /// <summary>
+    /// Whether <paramref name="user"/> carries nothing an account in use would: no instance role,
+    /// no tenant membership or role, no repository grant. Only such an account — what an earlier,
+    /// failed admin step left behind — may be taken over by the setup administrator. An account
+    /// without lockout is never taken over: its password could be guessed without limit.
+    /// </summary>
+    private static async Task<bool> IsAdoptableLeftoverAsync(BinStashDbContext db, UserManager<BinStashUser> users, BinStashUser user)
+    {
+        if (!user.LockoutEnabled)
+            return false;
+        if ((await users.GetRolesAsync(user)).Count > 0)
+            return false;
+        if (await db.TenantMembers.AnyAsync(x => x.UserId == user.Id))
+            return false;
+        if (await db.TenantRoleAssignments.AnyAsync(x => x.UserId == user.Id))
+            return false;
+        return !await db.RepositoryRoleAssignments.AnyAsync(x => x.SubjectType == SubjectType.User && x.SubjectId == user.Id);
+    }
     private static async Task<IResult> LogoutSetupAsync(HttpContext http, IConfiguration _)
     {
         await http.SignOutAsync("Setup");
@@ -538,6 +712,22 @@ public static class SetupEndpoints
         }
 
         await db.SaveChangesAsync();
+    }
+
+    /// <summary>
+    /// Writes <paramref name="value"/> only when <paramref name="key"/> has no value in any
+    /// configuration source.
+    /// </summary>
+    /// <remarks>
+    /// The indexer on the configuration root writes to every provider, including environment
+    /// variables and appsettings. Writing a default unconditionally would therefore replace an
+    /// operator's <c>Email__Provider=Smtp</c> in memory with <c>None</c>, so no mail went out until
+    /// the next restart.
+    /// </remarks>
+    internal static void SetDefaultIfUnset(IConfiguration cfg, string key, string value)
+    {
+        if (string.IsNullOrWhiteSpace(cfg[key]))
+            cfg[key] = value;
     }
 
     private static void ReloadConfig(IConfiguration cfg)

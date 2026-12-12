@@ -4,7 +4,7 @@ BinStash is available under the GNU Affero General Public License v3 (AGPLv3) fo
 
 For commercial or SaaS use without AGPLv3 obligations (such as the requirement to provide source code for network-interacted versions), a commercial license is available.
 
-Contact: lukas.essmann@example.com
+Contact: contact-binstash@allanonmail.com
 
 Copyright © Lukas Eßmann. All rights reserved.
 

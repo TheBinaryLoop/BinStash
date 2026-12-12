@@ -19,7 +19,8 @@ public static class TenantRoles
 {
     public const string Member = "TenantMember";
     public const string Admin = "TenantAdmin";
-    
+    public const string BillingAdmin = "TenantBillingAdmin";
+
     public static bool Allows(string role, TenantPermission perm) => perm switch
     {
         TenantPermission.Member => role is Member or Admin,

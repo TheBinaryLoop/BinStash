@@ -149,7 +149,7 @@ public class BufferedTrafficRecorderSpecs
                 drained.AddRange(recorder.Drain());
                 await Task.Yield();
             }
-        });
+        }, TestContext.Current.CancellationToken);
 
         await Task.WhenAll(Enumerable.Range(0, writers).Select(_ => Task.Run(() =>
         {

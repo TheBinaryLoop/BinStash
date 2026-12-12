@@ -43,7 +43,7 @@ public sealed class BrevoEmailProvider : IEmailProvider
         _isSetup = true;
     }
     
-    public async Task SendEmailAsync(string senderName, string senderEmail, string recipientEmail, string subject, string htmlContent, string replyToEmail)
+    public async Task SendEmailAsync(string senderName, string senderEmail, string recipientEmail, string subject, string htmlContent, string replyToEmail, CancellationToken cancellationToken = default)
     {
         if (!_isSetup)
         {
@@ -68,7 +68,7 @@ public sealed class BrevoEmailProvider : IEmailProvider
             }
         };
 
-        var response = await _httpClient.PostAsJsonAsync("smtp/email", payload);
+        var response = await _httpClient.PostAsJsonAsync("smtp/email", payload, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             var errorContent = await response.Content.ReadAsStringAsync();

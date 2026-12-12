@@ -15,5 +15,16 @@ public class BinStashUser : IdentityUser<Guid>
 public enum UserStatus
 {
     Active,
-    Disabled
+
+    /// <summary>
+    /// Offboarded by an instance admin: no sign-in of any kind, and existing sessions, refresh
+    /// tokens and API keys stop working. Reversible.
+    /// </summary>
+    Disabled,
+
+    /// <summary>
+    /// Personal data erased. The row is kept so that audit entries, invitations and tenants that
+    /// reference the id stay valid, but it can never sign in or be re-enabled.
+    /// </summary>
+    Anonymized
 }

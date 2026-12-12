@@ -16,6 +16,7 @@
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 using BinStash.Contracts.Hashing;
+using BinStash.Infrastructure.Storage.Durability;
 
 namespace BinStash.Infrastructure.Storage.Indexing;
 
@@ -271,7 +272,9 @@ internal sealed class SortedIndexSegment : IDisposable
             BinaryPrimitives.WriteUInt32LittleEndian(dest[44..48], (uint)entry.Length);
         }
 
-        await FileAtomicHelper.WriteAtomicAsync(finalPath, buf, ct).ConfigureAwait(false);
+        // Durable on return, directory entry included: callers empty the log or delete the
+        // segments this one replaces right after, and must not do so ahead of it on disk.
+        await DurableFile.WriteAsync(finalPath, buf, ct).ConfigureAwait(false);
     }
 
     // -----------------------------------------------------------------------

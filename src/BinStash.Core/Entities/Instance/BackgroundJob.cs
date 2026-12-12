@@ -83,6 +83,7 @@ public static class BackgroundJobTypes
     public const string ReleaseUpgrade = "ReleaseUpgrade";
     public const string ChunkStoreRebuild = "ChunkStoreRebuild";
     public const string ChunkStoreGc = "ChunkStoreGc";
+    public const string ChunkStoreVerify = "ChunkStoreVerify";
 }
 
 /// <summary>
@@ -274,4 +275,60 @@ public sealed class ChunkStoreRebuildProgressData
     public int TotalBuckets { get; set; }
     public int ProcessedBuckets { get; set; }
     public int FailedBuckets { get; set; }
+
+    /// <summary>
+    /// Damaged pack ranges the rebuild skipped. Every valid entry around them was re-indexed;
+    /// the objects stored in them are unreadable and are listed in the job's error details.
+    /// </summary>
+    public int SkippedEntries { get; set; }
+}
+
+/// <summary>
+/// Typed input payload for a <see cref="BackgroundJobTypes.ChunkStoreVerify"/> job.
+/// </summary>
+public sealed class ChunkStoreVerifyJobData
+{
+    public Guid ChunkStoreId { get; set; }
+}
+
+/// <summary>
+/// Typed progress payload for a <see cref="BackgroundJobTypes.ChunkStoreVerify"/> job: a read-only
+/// scan of every pack entry (phase <c>Packs</c>), a walk of every release variant on the store to find
+/// the releases the bad objects belong to (phase <c>Releases</c>), then removal of the catalogue rows of
+/// the objects a re-read proves missing or damaged (phase <c>Catalogue</c>).
+/// </summary>
+public sealed class ChunkStoreVerifyProgressData
+{
+    public string Phase { get; set; } = "Pending";
+
+    public int TotalBuckets { get; set; }
+    public int ProcessedBuckets { get; set; }
+
+    /// <summary>Buckets with at least one finding.</summary>
+    public int BucketsWithFindings { get; set; }
+
+    /// <summary>Pack entries read, checksum-verified, decompressed and re-hashed.</summary>
+    public long EntriesVerified { get; set; }
+    public long BytesVerified { get; set; }
+
+    /// <summary>All findings, including damaged unreferenced ranges and degraded buckets.</summary>
+    public int Findings { get; set; }
+
+    /// <summary>Indexed objects that are unreadable or would be served wrong.</summary>
+    public int BadObjects { get; set; }
+
+    public int TotalReleases { get; set; }
+    public int CheckedReleases { get; set; }
+
+    /// <summary>Release variants that reference a bad, missing or unreadable object.</summary>
+    public int AffectedReleases { get; set; }
+
+    /// <summary>Chunks referenced by a release that the index does not resolve at all.</summary>
+    public int MissingChunks { get; set; }
+
+    /// <summary>
+    /// Catalogue rows (chunks and file definitions) removed for objects a re-read proved missing or
+    /// damaged, so the next publish of the same content uploads them again and repairs the store.
+    /// </summary>
+    public int CatalogueRowsRemoved { get; set; }
 }
