@@ -620,10 +620,9 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
         // Eight rounds of the real cycle — write, collect, purge — each of which allocates at
         // least one output pack. Highest-plus-one numbering would leave the names climbing past
         // the number of files the bucket actually holds; drawing from the free set must not.
-        // Sealing is off: a seal deliberately numbers the new append pack above every live pack,
-        // because a reopened bucket adopts the highest live pack as its append target and would
-        // otherwise hand the sealed pack straight back (see A_seal_survives_the_bucket_being_reopened_and_purged).
-        var options = new GarbageCollectionOptions { SealAppendPackForCompaction = false };
+        // Sealing is on (the default): a sealed pack carries a .sealed marker and is never adopted
+        // again, so its successor takes the lowest free number like every other pack.
+        var options = new GarbageCollectionOptions();
         for (var cycle = 0; cycle < 8; cycle++)
         {
             for (var i = 0; i < 8 && next < payloads.Count; i++, next++)
@@ -825,8 +824,9 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
     }
 
     /// <summary>
-    /// With sealing on (the default), only seals may move the numbers up: each takes the number
-    /// above the live packs, so the highest number stays within the pack count plus the seals made.
+    /// With sealing on (the default), seals do not move the numbers up either: a sealed pack is
+    /// marked and never adopted again, so its successor takes the lowest free number. The bound
+    /// below allows for every seal and is the weaker one; the reuse test above pins the tight one.
     /// </summary>
     [Fact]
     public async Task With_sealing_on_pack_numbers_climb_by_at_most_one_per_seal()
@@ -888,7 +888,13 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
             var appendPack = stored.Single(o => o.Hash == HashOf(last)).FileNo;
             doomed = stored.Where(o => o.FileNo == appendPack).ToList();
             doomed.Should().NotBeEmpty();
+            var lowestFree = Enumerable.Range(0, 100).First(n => !File.Exists(PackPath(prefix, n)) && !File.Exists(MarkerPath(prefix, n)));
+
             (await store.GarbageCollector.ReclaimAsync(bucket, doomed, options, GcCompactionBudget.Unlimited, Ct)).PacksSealed.Should().Be(1);
+
+            File.Exists(MarkerPath(prefix, appendPack)).Should().BeTrue("the seal is persisted");
+            File.Exists(PackPath(prefix, lowestFree)).Should().BeTrue("the successor takes the lowest free number again");
+            lowestFree.Should().BeLessThan(appendPack, "the shape that used to hand the sealed pack back on reopen");
         }
 
         await using (var reopened = NewStore(TinyPackSize))
@@ -898,6 +904,181 @@ public sealed class ObjectStoreGarbageCollectorTests : IDisposable
 
             result.PacksSealed.Should().Be(0, "the sealed pack is no longer the append target");
             result.ReclaimedHashes.Should().BeEquivalentTo(doomed.Select(static d => d.Hash));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The .sealed marker: legacy stores, crashes and stale markers
+
+    private string MarkerPath(string prefix, int no) => Path.Combine(BucketDir(prefix), $"chunks{prefix}-{no}.sealed");
+
+    private static async Task<int> PackOfAsync(ObjectStore store, GcBucketId bucket, byte[] payload)
+        => (await StoredObjectsAsync(store, bucket)).Single(o => o.Hash == HashOf(payload)).FileNo;
+
+    [Fact]
+    public async Task Packs_that_stop_being_the_append_target_are_marked_sealed_and_never_appended_to_again()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(30);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        var next = 0;
+
+        await using (var store = NewStore(TinyPackSize))
+            while (Packs(prefix).Length < 3)
+                await store.WriteChunkAsync(payloads[next++]);
+
+        // Every pack but the append target was full at rollover and carries a marker.
+        var markers = Directory.GetFiles(BucketDir(prefix), $"chunks{prefix}-*.sealed").Length;
+        markers.Should().Be(Packs(prefix).Length - 1);
+        var lengths = Packs(prefix).ToDictionary(static p => p, static p => new FileInfo(p).Length);
+
+        await using (var reopened = NewStore(TinyPackSize))
+        {
+            await reopened.WriteChunkAsync(payloads[next]);
+            var pack = await PackOfAsync(reopened, bucket, payloads[next]);
+            File.Exists(MarkerPath(prefix, pack)).Should().BeFalse("writes go to the one unsealed pack");
+        }
+
+        foreach (var (pack, length) in lengths.Where(kv => File.Exists(Path.ChangeExtension(kv.Key, ".sealed"))))
+            new FileInfo(pack).Length.Should().Be(length, $"{Path.GetFileName(pack)} is sealed");
+    }
+
+    /// <summary>
+    /// A store written before markers existed has none. It opens, adopts its highest live pack as
+    /// before, and a full one is sealed on the first append instead of being appended to.
+    /// </summary>
+    [Fact]
+    public async Task A_store_without_markers_opens_and_works_and_seals_a_full_pack_on_first_append()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(30);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+        var next = 0;
+
+        await using (var store = NewStore(TinyPackSize))
+            while (Packs(prefix).Length < 3)
+                await store.WriteChunkAsync(payloads[next++]);
+
+        foreach (var marker in Directory.GetFiles(BucketDir(prefix), "*.sealed"))
+            File.Delete(marker);
+
+        var highest = Packs(prefix).Select(static p => int.Parse(Path.GetFileNameWithoutExtension(p).Split('-')[^1])).Max();
+        var highestLength = new FileInfo(PackPath(prefix, highest)).Length;
+
+        await using (var legacy = NewStore(TinyPackSize))
+        {
+            for (var i = 0; i < next; i++)
+                (await legacy.ReadChunkAsync(HashOf(payloads[i]).ToHexString())).Should().Equal(payloads[i]);
+
+            await legacy.WriteChunkAsync(payloads[next]);
+            var landed = await PackOfAsync(legacy, bucket, payloads[next]);
+
+            if (highestLength >= TinyPackSize)
+            {
+                File.Exists(MarkerPath(prefix, highest)).Should().BeTrue("a full legacy append pack is sealed, as the rollover would have");
+                landed.Should().NotBe(highest);
+            }
+            else
+            {
+                landed.Should().Be(highest, "a legacy store adopts its highest live pack, as before");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A crash after the marker is durable but before the successor exists leaves every pack
+    /// sealed. The next append allocates a new append target and leaves the sealed pack alone.
+    /// </summary>
+    [Fact]
+    public async Task A_crash_between_the_marker_and_the_successor_leaves_the_sealed_pack_untouched()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(4);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+
+        await using (var store = NewStore(OnePackSize))
+        {
+            await store.WriteChunkAsync(payloads[0]);
+            await store.WriteChunkAsync(payloads[1]);
+        }
+
+        File.WriteAllText(MarkerPath(prefix, 0), DateTimeOffset.UtcNow.ToString("O"));
+        var sealedLength = new FileInfo(PackPath(prefix, 0)).Length;
+
+        await using (var reopened = NewStore(OnePackSize))
+        {
+            await reopened.WriteChunkAsync(payloads[2]);
+            (await PackOfAsync(reopened, bucket, payloads[2])).Should().Be(1);
+            new FileInfo(PackPath(prefix, 0)).Length.Should().Be(sealedLength);
+            for (var i = 0; i < 3; i++)
+                (await reopened.ReadChunkAsync(HashOf(payloads[i]).ToHexString())).Should().Equal(payloads[i]);
+        }
+    }
+
+    /// <summary>
+    /// A crash before the marker became durable leaves only the atomic write's temp file. The
+    /// store removes it at open; the pack is unsealed, exactly as if the seal never happened, and
+    /// the next collection seals it again.
+    /// </summary>
+    [Fact]
+    public async Task A_crash_before_the_marker_was_durable_leaves_the_pack_unsealed_and_the_next_run_seals_it()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(4);
+        var bucket = new GcBucketId(GcObjectCategory.Chunk, prefix);
+
+        await using (var store = NewStore(OnePackSize))
+        {
+            await store.WriteChunkAsync(payloads[0]);
+            await store.WriteChunkAsync(payloads[1]);
+        }
+
+        var temp = MarkerPath(prefix, 0) + $".{Guid.NewGuid():N}{BinStash.Infrastructure.Storage.Durability.DurableFile.TempSuffix}";
+        File.WriteAllText(temp, "partial");
+
+        await using var reopened = NewStore(OnePackSize);
+        File.Exists(temp).Should().BeFalse("orphan temp files are removed when the store opens");
+        File.Exists(MarkerPath(prefix, 0)).Should().BeFalse();
+
+        await reopened.WriteChunkAsync(payloads[2]);
+        (await PackOfAsync(reopened, bucket, payloads[2])).Should().Be(0, "the unsealed pack is still the append target");
+
+        var doomed = (await StoredObjectsAsync(reopened, bucket)).Where(o => o.Hash == HashOf(payloads[0])).ToList();
+        var result = await reopened.GarbageCollector.ReclaimAsync(bucket, doomed, new GarbageCollectionOptions { MinimumPackGarbageRatio = 0 }, GcCompactionBudget.Unlimited, Ct);
+        result.PacksSealed.Should().Be(1);
+        File.Exists(MarkerPath(prefix, 0)).Should().BeTrue();
+    }
+
+    /// <summary>
+    /// A marker whose pack is gone keeps its number out of the allocator, so a new append target
+    /// can never be born looking sealed, until the purge removes the marker.
+    /// </summary>
+    [Fact]
+    public async Task A_stale_marker_keeps_its_number_taken_until_the_purge_removes_it()
+    {
+        var (prefix, payloads) = PayloadsInOneBucket(40);
+
+        await using (var store = NewStore(TinyPackSize))
+            await store.WriteChunkAsync(payloads[0]);
+
+        File.WriteAllText(MarkerPath(prefix, 1), "stale");
+        File.WriteAllText(MarkerPath(prefix, 2), "stale");
+
+        await using (var reopened = NewStore(TinyPackSize))
+        {
+            var next = 1;
+            while (Packs(prefix).Length < 3)
+                await reopened.WriteChunkAsync(payloads[next++]);
+
+            File.Exists(PackPath(prefix, 1)).Should().BeFalse("number 1 is held by its stale marker");
+            File.Exists(PackPath(prefix, 2)).Should().BeFalse("number 2 is held by its stale marker");
+
+            await reopened.GarbageCollector.PurgeObsoletePacksAsync(TimeSpan.Zero, Ct);
+            File.Exists(MarkerPath(prefix, 1)).Should().BeFalse("the purge removes a marker without a pack");
+            File.Exists(MarkerPath(prefix, 2)).Should().BeFalse();
+
+            for (var i = 0; i < next; i++)
+                (await reopened.ReadChunkAsync(HashOf(payloads[i]).ToHexString())).Should().Equal(payloads[i]);
+
+            while (!File.Exists(PackPath(prefix, 1)) && next < payloads.Count)
+                await reopened.WriteChunkAsync(payloads[next++]);
+            File.Exists(PackPath(prefix, 1)).Should().BeTrue("the freed number is reused");
         }
     }
 

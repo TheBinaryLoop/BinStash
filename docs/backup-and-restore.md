@@ -14,7 +14,7 @@ Restore goes into an empty database and empty folders *before* the server is sta
 | What | Where | Why it matters |
 |------|-------|----------------|
 | **PostgreSQL database** | `ConnectionStrings:BinStashDb` | Tenants, users, repos, releases, the chunk/file-definition catalogue, GC tombstones, API keys (hashed), audit log, instance settings (`DbConfigurationSource`), the tenancy mode, the **ASP.NET Data Protection key ring** (`PersistKeysToDbContext`, `Program.cs`), and the **chunk-store root path** (`ChunkStores."BackendSettings"`, jsonb). |
-| **Every chunk-store root folder** | the `path` in each `ChunkStores` row (e.g. `/opt/binstash`) | `Chunks/` and `FileDefs/` pack files (`*.pack`), their LSM index (`*.log`, `*.seg-NNN.idx`, `*.seg-NNN.bloom`), `*.retired` markers, and `Releases/<3 hex>/<hash>.rdef` release definitions. |
+| **Every chunk-store root folder** | the `path` in each `ChunkStores` row (e.g. `/opt/binstash`) | `Chunks/` and `FileDefs/` pack files (`*.pack`), their LSM index (`*.log`, `*.seg-NNN.idx`, `*.seg-NNN.bloom`), `*.retired` and `*.sealed` markers, and `Releases/<3 hex>/<hash>.rdef` release definitions. |
 | **Config outside the database** | `appsettings.json` / `appsettings.Production.json`, the systemd unit or service environment, env files | `Auth:Jwt:Key` (JWT signing key) and `Auth:Jwt:Issuer` if set, the connection string, `Storage:AllowedRootPath`, Kestrel/TLS settings and certificate, `BINSTASH_BILLING_PLUGIN_PATH` and the plugin itself, if one is used. None of this is in the database. |
 
 Not needed: the `.gc` folder inside a store root. It is scratch space for GC mark spills and

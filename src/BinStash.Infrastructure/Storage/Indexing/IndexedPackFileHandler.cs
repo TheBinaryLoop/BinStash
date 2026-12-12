@@ -92,6 +92,33 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// <summary>Filename suffix marking a pack file that copy-forward compaction has superseded.</summary>
     internal const string RetiredMarkerSuffix = ".retired";
 
+    /// <summary>
+    /// Filename suffix marking a pack file that will never be appended to again (sealed).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>&lt;category&gt;&lt;prefix&gt;-&lt;N&gt;.sealed</c> next to <c>&lt;category&gt;&lt;prefix&gt;-&lt;N&gt;.pack</c>. Its
+    /// presence is the whole signal; the content (a UTC timestamp) is informational. It is written
+    /// through <see cref="DurableFile"/> (temp file, flush, atomic rename, directory flush) when a
+    /// pack stops being the append target: when it fills up and the bucket rolls over, when a
+    /// collection seals it so it can be compacted, and before a compaction output is published.
+    /// A bucket opened later adopts the highest live pack <em>without</em> a marker as its append
+    /// target (<see cref="AdoptableAppendPack"/>), so a sealed pack is never appended to again,
+    /// whatever its number. That is what lets a seal's successor take the lowest free number.
+    /// </para>
+    /// <para>
+    /// Fail-safe rules. A marker is written before the successor exists, so a crash in between
+    /// leaves a sealed pack and no append target, and the next append allocates one. A crash before
+    /// the marker is durable leaves the pack unsealed, as if the seal never happened. When in doubt
+    /// a pack is treated as sealed: a marker is never removed from a live pack. A marker whose pack
+    /// is gone (a crash between writing an output's marker and publishing the output) keeps its
+    /// number out of the allocator until the purge removes it. A store written before markers
+    /// existed has none: it adopts its highest live pack as before, and that pack is sealed when it
+    /// fills up or a collection seals it.
+    /// </para>
+    /// </remarks>
+    internal const string SealedMarkerSuffix = ".sealed";
+
     /// <summary>Filename suffix of a compaction output that has not been published yet.</summary>
     internal const string CompactionTempSuffix = ".packtmp";
 
@@ -526,7 +553,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
         // torn one cannot be trusted: without a record checksum a misaligned parse produces
         // plausible-looking garbage (the audit saw an entry pointing at "-773720.pack").
         var dropped = bytes.Length - parse.ValidLength;
-        var appendPack = packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))).DefaultIfEmpty(int.MinValue).Max();
+        var appendPack = AdoptableAppendPack(packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))));
         var benign = IndexLogParser.IsBenignTail(bytes.AsSpan((int)parse.ValidLength), appendPack, packLengths.GetValueOrDefault(appendPack), HeaderSizeOfPackEntry);
 
         if (parse.Rejected is { } rejected && !map.ContainsKey(rejected.Hash))
@@ -601,7 +628,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
     {
         _pending.TailValidationOutstanding = false;
 
-        var appendPack = packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))).DefaultIfEmpty(int.MinValue).Max();
+        var appendPack = AdoptableAppendPack(packLengths.Keys.Where(n => !File.Exists(RetiredMarkerPath(n))));
         if (appendPack == int.MinValue)
             return;
 
@@ -1837,7 +1864,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
             // Every pack and its length, not just the highest-numbered one: numbers are allocated
             // lowest-free, so the pack appended to next can carry any number (audit F08).
             var lengths = new Dictionary<int, long>(numbers.Length);
-            var appendTarget = _currentFileNumber != int.MinValue ? _currentFileNumber : numbers.Max();
+            var appendTarget = _currentFileNumber != int.MinValue ? _currentFileNumber : AdoptableAppendPack(numbers);
 
             foreach (var number in numbers)
             {
@@ -1999,7 +2026,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
         {
             appendFileNo = _currentFileNumber;
             if (appendFileNo == int.MinValue)
-                appendFileNo = EnumeratePackFileNumbers(includeRetired: false).DefaultIfEmpty(int.MinValue).Max();
+                appendFileNo = AdoptableAppendPack(EnumeratePackFileNumbers(includeRetired: false));
         }
         finally
         {
@@ -2181,10 +2208,10 @@ internal sealed class IndexedPackFileHandler : IDisposable
     /// </summary>
     /// <remarks>
     /// The seal has to survive a restart, or the next process would simply adopt the same pack
-    /// again and the deferral would resume. It does, because opening the successor creates it on
-    /// disk: <see cref="OpenCurrentWritableFileAsync"/> picks the highest non-retired pack, which
-    /// is now the new one. No existing entry is read, moved or rewritten, so a crash anywhere in
-    /// here leaves the bucket exactly as it was, minus at most one empty pack file.
+    /// again and the deferral would resume. It does through the pack's <c>.sealed</c> marker
+    /// (<see cref="SealedMarkerSuffix"/>): <see cref="OpenCurrentWritableFileAsync"/> never adopts a
+    /// sealed pack. No existing entry is read, moved or rewritten, so a crash anywhere in here
+    /// leaves the bucket as it was, plus at most a marker and one empty pack file.
     /// </remarks>
     private async Task<bool> TrySealAppendPackAsync(int fileNo, CancellationToken ct)
     {
@@ -2195,7 +2222,7 @@ internal sealed class IndexedPackFileHandler : IDisposable
             // the unlocked read at the top of the pass and now.
             var current = _currentFileNumber != int.MinValue
                 ? _currentFileNumber
-                : EnumeratePackFileNumbers(includeRetired: false).DefaultIfEmpty(int.MinValue).Max();
+                : AdoptableAppendPack(EnumeratePackFileNumbers(includeRetired: false));
 
             if (current != fileNo)
                 return false;
@@ -2206,11 +2233,12 @@ internal sealed class IndexedPackFileHandler : IDisposable
             _currentStream?.Dispose();
             _currentStream = null;
 
-            // Above every existing pack, not lowest-free: a reopened handler adopts the highest
-            // non-retired pack as its append target, so a successor numbered below the sealed pack
-            // would hand the sealed pack straight back on the next open (an LRU eviction is enough)
-            // and its garbage would be deferred, and the pack re-sealed, on every run.
-            _currentFileNumber = AllocatePackFileNumberAboveHighestUnderLock();
+            // The marker is durable before the successor exists, so a reopened bucket never adopts
+            // the sealed pack again (an LRU eviction is enough to reopen it), whatever number the
+            // successor gets. That is what lets the successor take the lowest free number.
+            await SealPackUnderLockAsync(fileNo, ct).ConfigureAwait(false);
+
+            _currentFileNumber = AllocatePackFileNumberUnderLock();
             await OpenSpecificWritableFileAsync(_currentFileNumber).ConfigureAwait(false);
             return true;
         }
@@ -2432,8 +2460,13 @@ internal sealed class IndexedPackFileHandler : IDisposable
             }
 
             // The pack's directory entry must be durable before the index that points into it.
+            // A compaction output is never an append target, so it is sealed before it appears:
+            // a crash in between leaves only a marker without a pack, which the purge removes.
             if (relocations.Count > 0)
+            {
+                await SealPackUnderLockAsync(outputFileNo, ct).ConfigureAwait(false);
                 DurableFile.Replace(tempPath, outputPath);
+            }
             else
                 TryDeleteFile(tempPath);
 
@@ -2659,14 +2692,23 @@ internal sealed class IndexedPackFileHandler : IDisposable
             var referencedPacks = index.Values.Select(static e => e.FileNo).ToHashSet();
 
             // A handler that has not appended yet has no append target of its own; the pack it
-            // would adopt is the highest live one. Purging that pack because nothing references it
-            // yet — typically the empty successor a seal created — hands the sealed pack back as
-            // the append target, and the seal is undone (its garbage deferred on every run).
+            // would adopt is never purged as unreferenced (typically the empty successor a seal
+            // created).
             var appendFileNo = _currentFileNumber != int.MinValue
                 ? _currentFileNumber
-                : EnumeratePackFileNumbers(includeRetired: false).DefaultIfEmpty(int.MinValue).Max();
+                : AdoptableAppendPack(EnumeratePackFileNumbers(includeRetired: false));
             var cutoff = DateTime.UtcNow - drainWindow;
             var packNumbers = EnumeratePackFileNumbers(includeRetired: true).ToArray();
+
+            // A sealed marker whose pack is gone: a crash between writing a compaction output's
+            // marker and publishing the output, or a pack removed by hand. Under the write lock no
+            // marker is ever in that state legitimately, so it goes, and its number is free again.
+            foreach (var marker in Directory.EnumerateFiles(_directory, $"{Path.GetFileName(_dataFilePrefix)}-*{SealedMarkerSuffix}").ToArray())
+            {
+                var number = marker.EndsWith(SealedMarkerSuffix, StringComparison.OrdinalIgnoreCase) ? ParsePackFileNumber(marker) : -1;
+                if (number >= 0 && !File.Exists(PackFilePath(number)))
+                    TryDeleteFile(marker);
+            }
 
             // "Nothing references this pack" is only evidence of garbage if the index that was
             // consulted actually loaded. A corrupt or missing segment is skipped silently on
@@ -2712,6 +2754,11 @@ internal sealed class IndexedPackFileHandler : IDisposable
                 TryDeleteFile(packPath);
                 if (hasMarker)
                     TryDeleteFile(markerPath);
+
+                // The sealed marker goes only once the pack is gone, so a pack that could not be
+                // deleted keeps it and is never adopted as an append target.
+                if (!File.Exists(packPath))
+                    TryDeleteFile(SealedMarkerPath(fileNo));
 
                 if (!File.Exists(packPath))
                 {
@@ -3029,6 +3076,10 @@ internal sealed class IndexedPackFileHandler : IDisposable
         {
             _currentStream.Dispose();
             _currentStream = null;
+
+            // A full pack is never appended to again; marking it makes that survive a reopen, so
+            // the successor may take the lowest free number.
+            await SealPackUnderLockAsync(_currentFileNumber).ConfigureAwait(false);
             _currentFileNumber = AllocatePackFileNumberUnderLock();
             await OpenSpecificWritableFileAsync(_currentFileNumber).ConfigureAwait(false);
         }
@@ -3039,28 +3090,46 @@ internal sealed class IndexedPackFileHandler : IDisposable
         return _currentStream!;
     }
 
+    /// <summary>
+    /// Picks the append target of a bucket that has not appended yet. Must be called under
+    /// <see cref="_writeLock"/>.
+    /// </summary>
     private async Task OpenCurrentWritableFileAsync()
     {
-        // A retired pack is scheduled for deletion, so it must never be adopted as the
-        // append target even when it happens to carry the highest number on disk.
-        var existing = EnumeratePackFileNumbers(includeRetired: false)
-            .OrderBy(static n => n)
-            .ToArray();
+        // A retired pack is scheduled for deletion and a sealed one is closed for appends, so
+        // neither is ever adopted, whatever its number (AdoptableAppendPack).
+        var adopt = AdoptableAppendPack(EnumeratePackFileNumbers(includeRetired: false));
 
-        if (existing.Length == 0)
+        if (adopt != int.MinValue && new FileInfo(PackFilePath(adopt)).Length >= _maxPackFileSize)
         {
-            _currentFileNumber = AllocatePackFileNumberUnderLock();
-            await OpenSpecificWritableFileAsync(_currentFileNumber).ConfigureAwait(false);
-            return;
+            // Full but unsealed: a store written before sealed markers existed, or a crash between
+            // the last append and the rollover. Seal it now, as the rollover would have.
+            await SealPackUnderLockAsync(adopt).ConfigureAwait(false);
+            adopt = int.MinValue;
         }
 
-        var highest     = existing[^1];
-        var highestPath = $"{_dataFilePrefix}-{highest}.pack";
-        var highestLen  = new FileInfo(highestPath).Length;
-
-        _currentFileNumber = highestLen < _maxPackFileSize ? highest : AllocatePackFileNumberUnderLock();
+        _currentFileNumber = adopt != int.MinValue ? adopt : AllocatePackFileNumberUnderLock();
         await OpenSpecificWritableFileAsync(_currentFileNumber).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The pack a bucket appends to when it has no append target in memory: the highest-numbered
+    /// of <paramref name="liveNumbers"/> (non-retired packs) without a <c>.sealed</c> marker, or
+    /// <see cref="int.MinValue"/> when every live pack is sealed. On a store written before
+    /// markers existed this is the highest live pack, the rule that applied then.
+    /// </summary>
+    private int AdoptableAppendPack(IEnumerable<int> liveNumbers)
+        => liveNumbers.Where(n => !File.Exists(SealedMarkerPath(n))).DefaultIfEmpty(int.MinValue).Max();
+
+    /// <summary>
+    /// Marks <paramref name="fileNo"/> as never to be appended to again, durably (temp file, flush,
+    /// atomic rename, directory flush). Must be called under <see cref="_writeLock"/>.
+    /// </summary>
+    private Task SealPackUnderLockAsync(int fileNo, CancellationToken ct = default)
+        => DurableFile.WriteAsync(
+            SealedMarkerPath(fileNo),
+            System.Text.Encoding.UTF8.GetBytes(DateTimeOffset.UtcNow.ToString("O")),
+            ct);
 
     /// <summary>
     /// Reserves the next unused pack file number for this bucket.
@@ -3072,60 +3141,32 @@ internal sealed class IndexedPackFileHandler : IDisposable
         // Lowest free rather than highest-plus-one, so the numbers a merge frees are handed out
         // again and a bucket's file names stay in a range the size of its pack count however
         // many times it is consolidated. Monotonic numbering would climb for the life of the
-        // store, which is a lot of digits to describe two files. The one exception is a seal's new
-        // append pack (AllocatePackFileNumberAboveHighestUnderLock), which must stay above every
-        // live pack, so a bucket that is sealed repeatedly drifts up by one number per seal.
+        // store, which is a lot of digits to describe two files. A lower number than the sealed
+        // and full packs is safe for the append target, because those carry .sealed markers and
+        // are never adopted again (AdoptableAppendPack).
         //
-        // A number counts as free only once its pack, its retirement marker and any half-written
-        // compaction output have all gone. For a retired pack that is after the drain window has
-        // elapsed and PurgeObsoletePacksAsync has unlinked it — the same moment the design
+        // A number counts as free only once its pack, its retirement and sealed markers and any
+        // half-written compaction output have all gone. A sealed marker without a pack (a crash
+        // before an output was published) keeps its number taken until the purge removes it:
+        // reusing it would make a new append target look sealed after the next reopen.
+        //
+        // For a retired pack that is after the drain window has elapsed and PurgeObsoletePacksAsync has unlinked it — the same moment the design
         // already accepts that no reader can still be holding an address into it.
         var taken = new HashSet<int>(EnumeratePackFileNumbers(includeRetired: true));
 
-        foreach (var temp in Directory.EnumerateFiles(_directory, $"{Path.GetFileName(_dataFilePrefix)}-*{CompactionTempSuffix}"))
+        foreach (var pattern in new[] { $"-*{CompactionTempSuffix}", $"-*{SealedMarkerSuffix}" })
+        foreach (var file in Directory.EnumerateFiles(_directory, Path.GetFileName(_dataFilePrefix) + pattern))
         {
-            var number = ParsePackFileNumber(temp);
+            // Exact suffix only: a pattern can over-match on Windows short names.
+            var number = file.EndsWith(CompactionTempSuffix, StringComparison.OrdinalIgnoreCase) || file.EndsWith(SealedMarkerSuffix, StringComparison.OrdinalIgnoreCase)
+                ? ParsePackFileNumber(file)
+                : -1;
             if (number >= 0)
                 taken.Add(number);
         }
 
         var candidate = 0;
         while (taken.Contains(candidate) || _reservedFileNumbers.Contains(candidate) || candidate == _currentFileNumber)
-            candidate++;
-
-        _reservedFileNumbers.Add(candidate);
-        return candidate;
-    }
-
-    /// <summary>
-    /// Reserves the lowest free pack number above every live (non-retired) pack of this bucket.
-    /// For the append target only, which must stay the highest-numbered live pack (see
-    /// <see cref="OpenCurrentWritableFileAsync"/>). Retired packs do not count: they are purged once
-    /// drained and never adopted, so numbers stay near the live pack count. Must be called under
-    /// <see cref="_writeLock"/>.
-    /// </summary>
-    private int AllocatePackFileNumberAboveHighestUnderLock()
-    {
-        var highestLive = EnumeratePackFileNumbers(includeRetired: false)
-            .Append(_currentFileNumber)
-            .DefaultIfEmpty(-1)
-            .Max();
-
-        var taken = new HashSet<int>(EnumeratePackFileNumbers(includeRetired: true));
-        foreach (var temp in Directory.EnumerateFiles(_directory, $"{Path.GetFileName(_dataFilePrefix)}-*{CompactionTempSuffix}"))
-        {
-            var number = ParsePackFileNumber(temp);
-            if (number >= 0)
-                taken.Add(number);
-        }
-
-        // A reserved number is a compaction output still being written: once published it is a
-        // live pack, so the append target must be above it too.
-        foreach (var reserved in _reservedFileNumbers)
-            highestLive = Math.Max(highestLive, reserved);
-
-        var candidate = Math.Max(highestLive, -1) + 1;
-        while (taken.Contains(candidate) || _reservedFileNumbers.Contains(candidate))
             candidate++;
 
         _reservedFileNumbers.Add(candidate);
@@ -3178,6 +3219,8 @@ internal sealed class IndexedPackFileHandler : IDisposable
     private string PackFilePath(int fileNo) => $"{_dataFilePrefix}-{fileNo}.pack";
 
     private string RetiredMarkerPath(int fileNo) => $"{_dataFilePrefix}-{fileNo}{RetiredMarkerSuffix}";
+
+    private string SealedMarkerPath(int fileNo) => $"{_dataFilePrefix}-{fileNo}{SealedMarkerSuffix}";
 
     private Task OpenSpecificWritableFileAsync(int fileNumber)
     {

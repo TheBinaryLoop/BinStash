@@ -110,12 +110,67 @@ enforced by the store lock, so an in-process reader–writer gate is enough.
 
 **Two sealing defects found by the end-to-end test** (not data loss; they kept garbage forever):
 - A sealed append pack came back as the append target whenever the bucket was reopened, for
-  example after an LRU eviction. The seal now numbers the successor above every live pack
-  (`IndexedPackFileHandler.cs:2213`). Before, the successor was numbered lowest-free, below the
-  sealed pack, and a reopened bucket adopts the highest live pack.
-- Purge on a freshly opened handler deleted the empty successor as unreferenced
-  (`IndexedPackFileHandler.cs:2665`).
+  example after an LRU eviction. The successor was numbered lowest-free, below the sealed pack,
+  and a reopened bucket adopted the highest live pack. Sealed packs now carry a persisted
+  `.sealed` marker and are never adopted again; see "The sealed marker" below.
+- Purge on a freshly opened handler deleted the empty successor as unreferenced. Purge now
+  protects the pack a reopened bucket would adopt (`IndexedPackFileHandler.cs:2697`).
 - In both cases the same garbage was sealed and deferred on every run.
+
+### The sealed marker (store-format addition)
+
+This is an addition to the store layout. The `.pack`, `.idx`, `.log`, `.bloom` and `.rdef`
+formats are unchanged.
+
+- **File.** `<category><prefix>-<N>.sealed` sits next to `<category><prefix>-<N>.pack`, as the
+  `.retired` marker does. Only its presence carries meaning. The content, a UTC ISO-8601
+  timestamp, is informational. Constant: `IndexedPackFileHandler.SealedMarkerSuffix`
+  (`IndexedPackFileHandler.cs:120`).
+- **Meaning.** The pack is never appended to again.
+- **When it is written.** It goes through `DurableFile.WriteAsync` (temp file, fsync, atomic
+  rename, directory fsync), always under the bucket's write lock, in four cases:
+  - at rollover, when a pack is full (`:3082`);
+  - when a collection seals the append pack so it can be compacted (`:2239`);
+  - before a compaction output is published (`:2467`);
+  - when a bucket opens with a full but unsealed pack, as legacy stores have (`:3107`).
+- **Append target.** A bucket without an append target in memory adopts the highest-numbered live
+  (not retired) pack that has **no** marker (`AdoptableAppendPack`, `:3121`). Because sealed packs
+  are never adopted, every new pack — a seal's successor included — takes the lowest free number
+  again, as in `a4bd618`.
+- **Same rule everywhere.** Load-time tail validation, the watermark, reclaim and purge use the
+  same rule. Crash recovery therefore validates the tail of the pack that was really being
+  appended to, even when it is not the highest-numbered one.
+- **Legacy stores** (no markers). They behave as before: the highest live pack is adopted. If it
+  is full at the first append, it is sealed and a new pack is allocated. Markers accumulate as
+  packs fill or are sealed. An older server that opens a store with markers ignores them. It then
+  behaves as it did before this change, so a downgrade loses nothing; only the seal can be
+  undone.
+- **Crashes and disagreement** (fail safe; when in doubt a pack is sealed):
+  - **Crash before the marker is durable:** only a `.bstmp` temp file is left. The store deletes
+    it when it opens, and the pack is unsealed, as if the seal never happened. The next run seals
+    it again.
+  - **Crash after the marker, before the successor exists:** every live pack is sealed, so the
+    next append allocates a new pack. The sealed pack is never touched.
+  - **Marker names a missing pack** (a crash between an output's marker and its publication, or a
+    pack removed by hand): its number counts as taken in the allocator, so a new append target
+    can never be created looking sealed. Purge removes the marker under the write lock
+    (`:2703`).
+  - Markers are never removed from an existing live pack. A retired pack loses its marker only
+    after the pack itself is deleted (`:2761`).
+- **Tools.**
+  - `BinStash.StoreMigration` deletes a pack's marker together with the pack.
+  - Backup and restore copy the whole store tree, so markers are included (see
+    backup-and-restore.md).
+  - Dry runs write nothing.
+- **Tests** (`ObjectStoreGarbageCollectorTests`):
+  - `Packs_that_stop_being_the_append_target_are_marked_sealed_…`
+  - `A_seal_survives_the_bucket_being_reopened_and_purged` (the successor takes the lowest free
+    number)
+  - `A_store_without_markers_opens_and_works_…`
+  - `A_crash_between_the_marker_and_the_successor_…`
+  - `A_crash_before_the_marker_was_durable_…`
+  - `A_stale_marker_keeps_its_number_taken_until_the_purge_removes_it`
+  - `Pack_numbers_are_reused_…`, now run with sealing **on**: 0 failures in 25 runs.
 
 **Dry run** now also reports what the reclaim phase would drop (`reclaimedObjects` /
 `reclaimedBytes`, with `gcDryRun` set). Its quarantine count no longer counts objects an earlier
@@ -213,15 +268,10 @@ Steps:
 - **One process per store.** The single-process assumption (store lock) is what makes an
   in-process gate correct. The design must change before two servers share a store.
 - **Unchanged.** F20 (upgrade gating) and F24 (NAS). F18 for new packs.
-- **Pack numbers.** This partly reverses `a4bd618` ("bound a bucket's pack count and its pack
-  numbers").
-  - A seal now numbers the new append pack above every live pack, because a reopened bucket adopts
-    the highest live pack as its append target. In a bucket that is sealed repeatedly, the numbers
-    can drift up by one per seal. Merges still reuse freed numbers.
-  - `Pack_numbers_are_reused_so_they_do_not_climb_with_every_cycle` now runs with sealing off.
-  - `With_sealing_on_pack_numbers_climb_by_at_most_one_per_seal` pins the new bound.
-  - The alternative that keeps numbers bounded is a persisted "sealed" marker, a new on-disk
-    artifact. It was not chosen, to avoid a store-format change; it is a decision to take.
+- **Pack numbers.** Resolved by the sealed marker; pack numbers stay bounded with sealing on, as
+  `a4bd618` intended. The marker is a store-layout addition (see "The sealed marker"). An older
+  server ignores it, so after a downgrade a seal can be undone and the old perpetual re-seal can
+  recur; nothing is lost.
 - **Upgrade.** An instance that stored a retention below 24 h, or a configuration that sets one,
   makes every run fail with a clear message until the retention is raised or
   `MinimumRetentionWindow` is lowered (never below 1 h). The scheduler does not loop on this: it
@@ -1037,7 +1087,7 @@ written separately.
     Compaction creates new packs and later deletes retired ones.
   - `*.log`: appended and **truncated in place**, so a live copy can be torn.
   - `*.seg-*.idx`, `*.bloom`: replaced via rename.
-  - `*.retired`: markers.
+  - `*.retired`, `*.sealed`: markers (written atomically; `.sealed` since 2026-12-12).
   - `Releases/**.rdef`: write-once, but deleted by upgrade or GC.
   - A file-by-file copy of a live store is therefore not consistent. Use a snapshot or quiesce.
   - A concrete hazard (it matches a finding of the backup work and is consistent with E11 and

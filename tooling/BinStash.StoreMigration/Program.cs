@@ -383,8 +383,13 @@ async Task<BucketResult> ConvertBucketAsync(
         DurableFile.Replace(newPackPath, targetPath);
 
         // Entries from higher-numbered packs were consolidated into -0.
+        // A pack's .sealed marker (IndexedPackFileHandler.SealedMarkerSuffix) goes with it; one left
+        // behind would keep its number out of the allocator until the next purge.
         foreach (var fileNo in bucket.Index.Values.Select(static v => v.FileNo).Distinct().Where(static n => n != 0))
+        {
             File.Delete(Path.Combine(bucket.Directory, $"fileDefs{bucket.Prefix}-{fileNo}.pack"));
+            File.Delete(Path.Combine(bucket.Directory, $"fileDefs{bucket.Prefix}-{fileNo}.sealed"));
+        }
 
         File.Delete(bucket.LegacyIndexPath);
 
